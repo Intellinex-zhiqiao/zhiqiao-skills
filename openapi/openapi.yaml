@@ -122,11 +122,11 @@ paths:
       operationId: queryData
       summary: 按指标 ID 批量查询因子库时序
       description: |
-        收费操作：每次请求扣 1 次算力（全失败自动释放）。
+        收费操作：按查询规模阶梯扣算力（起步 2 算力，全失败自动退还）。
         单次区间（含首尾）最多 30 天、ids 最多 10 个、codes 最多 20 个。
       x-availability: available
       x-required-scopes: [data:factor:read]
-      x-cost: 1 unit per request
+      x-cost: tiered by query scale (starts at 2 units; auto-refunded on total failure)
       parameters:
         - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
@@ -259,7 +259,7 @@ paths:
       tags: [Selection]
       operationId: createSelection
       summary: 创建文本选股任务
-      description: 收费操作（1 算力/任务，失败释放）；MCP 工具待后续接入。
+      description: 收费操作（按任务计费，全失败自动退还）；MCP 工具待后续接入。
       x-availability: planned
       x-required-scopes: [strategy:selection:run]
       parameters:

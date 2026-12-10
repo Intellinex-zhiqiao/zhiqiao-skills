@@ -30,7 +30,7 @@ description: 通过智桥开放技能（优先 MCP `zhiqiao-open-mcp`，无 MCP 
 |---|---|---|---|---|
 | `list-catalog` (`list_data_catalog`) | `GET /quant/data/catalog/` | 免费 | `data:factor:read` | `python3 scripts/zhiqiao_api.py list-catalog` |
 | `list-strategies` (`list_strategies`) | `POST /quant/listStrategiesBySession/` | 免费 | `strategy:config:read` | `python3 scripts/zhiqiao_api.py list-strategies` |
-| `query-data` (`query_data`) | `POST /quant/data/query/` | 收费（1 次算力/请求） | `data:factor:read` | `python3 scripts/zhiqiao_api.py query-data --ids close,pe_ttm --start 2025-01-02 --end 2025-01-10 --codes 600519.SH --confirm` |
+| `query-data` (`query_data`) | `POST /quant/data/query/` | 收费（按查询规模阶梯扣算力，起步 2 算力，全失败自动退还） | `data:factor:read` | `python3 scripts/zhiqiao_api.py query-data --ids close,pe_ttm --start 2025-01-02 --end 2025-01-10 --codes 600519.SH --confirm` |
 | `extract-data` (`extract_data`) | `POST /zhiqiaoAgent/api/data/extract` | 收费（扣算力，全失败释放） | `data:factor:read` 或 `ai:report:run` | `python3 scripts/zhiqiao_api.py extract-data --query "贵州茅台近5个交易日收盘价" --confirm` |
 | `get-extract-detail` (`get_extract_detail`) | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | 免费 | `data:factor:read` / `ai:report:run` / `ai:report:read` | `python3 scripts/zhiqiao_api.py get-extract-detail --task-id <id> --item-key <key> --page 2 --page-size 50` |
 | `generate-report` (`generate_analysis_report`) | `POST /zhiqiaoAgent/api/task/create` + `GET /zhiqiaoAgent/api/task/{task_id}/status` | 收费（扣算力） | `ai:report:run` | `python3 scripts/zhiqiao_api.py generate-report --query "分析白酒板块估值" --speed-mode normal --confirm` |

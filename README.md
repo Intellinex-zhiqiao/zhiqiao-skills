@@ -1,49 +1,87 @@
-# 智桥开放技能套件（zhiqiao-skills）
+<div align="center">
 
-> 智桥官网：[https://www.zhiqiaoai.com](https://www.zhiqiaoai.com) · 官方仓库：[https://github.com/Intellinex-zhiqiao/zhiqiao-skills](https://github.com/Intellinex-zhiqiao/zhiqiao-skills)
+# Zhiqiao Skills
 
-给 AI Agent 与开发者使用的智桥公网开放技能（Agent Skill）、零依赖 Python 直调脚本、MCP Server、OpenAPI 契约与调用示例。  
-所有客户端统一通过公网域名 `https://api.zhiqiaocaijing.com` 发起调用，默认使用 `X-Api-Key: sk-...` 鉴权（同时兼容 `Authorization: Bearer sk-...`），不包含任何内网地址、内部端口、数据库结构或真实凭据。
+**让 AI Agent 30 秒直连 A 股行情、财务、因子库与 AI 投研分析**
 
-## 1. 快速开始：10 秒上手 Agent Skill（零第三方依赖）
+支持 **Agent Skills（零依赖 Python CLI）** 与 **原生 MCP Server** 双模式 · 全程公网直连 `api.zhiqiaocaijing.com`
 
-先前往 [智桥官网](https://www.zhiqiaoai.com) 登录后创建按最小权限勾选的 `sk-` API Key；克隆本仓库并将 `skills/zhiqiao-skills/` 载入支持 Agent Skills 规范的客户端（如 Claude Code、Cursor、Codex、OpenClaw 等），无需 `pip install` 任何第三方依赖，仅凭 Python 3 标准库即可直接调用 6 个已上线公网接口：
+[![Website](https://img.shields.io/badge/Website-zhiqiaoai.com-2563EB?style=flat-square&logo=googlechrome&logoColor=white)](https://www.zhiqiaoai.com)
+[![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![MCP Ready](https://img.shields.io/badge/MCP-Ready-7C3AED?style=flat-square)](mcp-server)
+
+[真实场景](#-真实场景) · [30 秒上手](#-30-秒极速上手) · [能力清单](#-能力清单) · [文档与契约](#-文档与项目结构) · [安全策略](#-安全与许可证)
+
+</div>
+
+---
+
+## ✨ 真实场景
+
+只需用自然语言提问，Agent 即可自动完成目录检索、参数确认与结构化取数：
+
+- 💬 *“查一下宝钢股份（600019）2026-11-13 至 2026-12-10 的日线 OHLC（开盘/最高/最低/收盘）与最新估值（PE_TTM、PB_MRQ）。”*
+- 💬 *“智桥因子库里有哪些一级数据大类？帮我列出估值与财务相关分类。”*
+- 💬 *“基于最新财报与估值数据，生成一份钢铁龙头基本面对比分析报告。”*
+
+### 返回效果预览
+
+| 交易日期 | 证券代码 | 证券简称 | 开盘价（元） | 最高价（元） | 最低价（元） | 收盘价（元） |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `2026-11-13` | `600019.SH` | 宝钢股份 | `6.05` | `6.19` | `6.01` | `6.18` |
+| `2026-11-16` | `600019.SH` | 宝钢股份 | `6.17` | `6.25` | `6.16` | `6.25` |
+| `2026-11-17` | `600019.SH` | 宝钢股份 | `6.26` | `6.29` | `6.16` | `6.24` |
+| `...` | `...` | *（区间省略）* | `...` | `...` | `...` | `...` |
+| `2026-12-10` | `600019.SH` | 宝钢股份 | `6.10` | `6.12` | `6.05` | `6.07` |
+
+- **最新估值**：`PE_TTM = 14.56` · `PB_MRQ = 0.65`
+
+> **说明**：以上为公网接口实测返回片段（`600019.SH` 宝钢股份 `2026-11-13 ~ 2026-12-10` 日线 OHLC 与最新估值，中间区间已省略）。实际返回以接口实时数据为准，不构成投资建议。
+
+---
+
+## ⚡ 30 秒极速上手
+
+### 第一步：获取 API Key
+
+前往 **[智桥官网（www.zhiqiaoai.com）](https://www.zhiqiaoai.com)** 登录后，在开发者控制台按**最小权限原则**勾选所需 Scope，生成以 `sk-` 开头的 API Key。
+
+---
+
+### 方式 A：Claude Code / OpenClaw（Agent Skill · 零第三方依赖）
+
+将 `skills/zhiqiao-skills/` 加载到支持 Agent Skills 的客户端，仅靠 Python 3 标准库即可运行，**无需 `pip install`**：
 
 ```bash
 git clone https://github.com/Intellinex-zhiqiao/zhiqiao-skills.git
 cd zhiqiao-skills
 export ZHIQIAO_API_KEY=sk-REPLACE_ME
 
-# 1) 免费查询因子库一级大类目录
+# 1. 免费查询因子库大类目录
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py list-catalog
 
-# 2) 收费接口默认先预览参数与计费说明（不发请求）
-python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "贵州茅台近5个交易日收盘价"
+# 2. 收费接口默认仅预览参数与计费说明（不会扣费）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "宝钢股份近5个交易日收盘价"
 
-# 3) 用户明确确认后追加 --confirm 执行（自动附带唯一 Idempotency-Key）
-python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "贵州茅台近5个交易日收盘价" --confirm
+# 3. 确认后追加 --confirm 正式执行（自动附带唯一 Idempotency-Key）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "宝钢股份近5个交易日收盘价" --confirm
 ```
 
-- 宿主机已配置 `zhiqiao-open-mcp` 时优先走 MCP 工具；未配置 MCP 时自动回退到 `skills/zhiqiao-skills/scripts/zhiqiao_api.py`。
-- 完整双模式操作指南与 6 子命令速查见 [skills/zhiqiao-skills/SKILL.md](skills/zhiqiao-skills/SKILL.md)。
+> 宿主机已挂载 `zhiqiao-open-mcp` 时会自动优先走 MCP 工具；未挂载时无缝回退到内置 CLI 脚本。详见 [skills/zhiqiao-skills/SKILL.md](skills/zhiqiao-skills/SKILL.md)。
 
-## 2. 配置 MCP Server（Claude Desktop / Cherry Studio / Cursor）
+---
 
-如需在支持 MCP 的客户端中以原生工具形式挂载（包名与 CLI 保持 `zhiqiao-open-mcp` 向下兼容）：
+### 方式 B：Cursor / Claude Desktop / Cherry Studio（MCP Server）
+
+安装本地 MCP Server（需 Python 3.10+）：
 
 ```bash
-cp .env.example .env          # 填入在智桥官网（https://www.zhiqiaoai.com）创建的 sk- 开头 API Key
-cd mcp-server
-python -m venv .venv
-# Linux / macOS:
-.venv/bin/python -m pip install -e ".[test]"
-.venv/bin/zhiqiao-open-mcp
-# Windows (PowerShell):
-# .venv\Scripts\python -m pip install -e ".[test]"
-# .venv\Scripts\zhiqiao-open-mcp
+cd mcp-server && python -m venv .venv
+.venv/bin/python -m pip install -e .    # Windows: .venv\Scripts\python -m pip install -e .
 ```
 
-在 Claude Desktop / Cherry Studio / Cursor 中配置 stdio 命令：
+将以下配置添加到客户端的 MCP 配置文件即可：
 
 ```json
 {
@@ -58,31 +96,40 @@ python -m venv .venv
 }
 ```
 
-## 3. OpenAPI 契约与代码示例
+---
 
-- `skills/zhiqiao-skills/`：Agent Skill 指南（`SKILL.md`）与零依赖直调脚本（`scripts/zhiqiao_api.py`）。
-- `mcp-server/`：基于 Python 官方 MCP SDK 的 stdio MCP Server（包名 `zhiqiao-open-mcp`）。
-- `openapi/openapi.yaml`：智桥公网开放 API 契约（OpenAPI 2.0.0）与 13 项三段式 Scope 定义。
-- `examples/`：curl、Python 与 TypeScript 调用示例。
-- `scripts/scan_secrets.py`：公开前敏感信息与合规词扫描。
+## 🧰 能力清单
 
-详细步骤见 [docs/quickstart.md](docs/quickstart.md)，完整公网契约见 [openapi/openapi.yaml](openapi/openapi.yaml)。
+当前已上线 **6 个公网核心工具**（默认直连 `https://api.zhiqiaocaijing.com`，鉴权头 `X-Api-Key: sk-...`，同时兼容 `Authorization: Bearer sk-...`）：
 
-## 已上线 6 个公网能力
+| 工具 | 功能说明 | 计费 |
+| --- | --- | --- |
+| `extract_data` | 自然语言一步提取行情、财务与因子结构化数据 | 按量扣算力（全失败/超时自动退还） |
+| `get_extract_detail` | 分页拉取 `extract_data` 返回的大表明细 | 免费 |
+| `list_data_catalog` | 查询因子库一级数据大类清单与条数 | 免费 |
+| `list_strategies` | 读取当前 API Key 归属用户的策略列表 | 免费 |
+| `query_data` | 按指标 ID 批量查询因子库时序（最多 30 天 / 10 指标 / 20 标的） | 按查询规模阶梯扣算力（起步 2 算力，全失败自动退还） |
+| `generate_analysis_report` | 创建并轮询 AI 投研分析报告任务 | 按次扣算力 |
 
-| 能力（MCP 工具 / CLI 子命令） | 公网接口（`https://api.zhiqiaocaijing.com`） | 所需 Scope | 计费 |
-|------|------|------|------|
-| `extract_data` / `extract-data` | `POST /zhiqiaoAgent/api/data/extract` | `data:factor:read` 或 `ai:report:run` | 是（扣算力，全失败/超时释放） |
-| `get_extract_detail` / `get-extract-detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | `data:factor:read` / `ai:report:run` / `ai:report:read` | 否（大表免费分页） |
-| `list_data_catalog` / `list-catalog` | `GET /quant/data/catalog/` | `data:factor:read` | 否 |
-| `list_strategies` / `list-strategies` | `POST /quant/listStrategiesBySession/` | `strategy:config:read` | 否 |
-| `query_data` / `query-data` | `POST /quant/data/query/` | `data:factor:read` | 是（1 次算力/请求，全失败释放） |
-| `generate_analysis_report` / `generate-report` | `POST /zhiqiaoAgent/api/task/create` + `GET /zhiqiaoAgent/api/task/{task_id}/status` | `ai:report:run` | 是（扣算力） |
+<details>
+<summary><b>展开查看：完整 HTTP 路径映射与 CLI 子命令</b></summary>
 
-## 13 项三段式 Scope 白名单
+| MCP 工具 | CLI 子命令 | 公网接口（`https://api.zhiqiaocaijing.com`） | 所需 Scope |
+| --- | --- | --- | --- |
+| `extract_data` | `extract-data` | `POST /zhiqiaoAgent/api/data/extract` | `data:factor:read` 或 `ai:report:run` |
+| `get_extract_detail` | `get-extract-detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | `data:factor:read` / `ai:report:run` / `ai:report:read` |
+| `list_data_catalog` | `list-catalog` | `GET /quant/data/catalog/` | `data:factor:read` |
+| `list_strategies` | `list-strategies` | `POST /quant/listStrategiesBySession/` | `strategy:config:read` |
+| `query_data` | `query-data` | `POST /quant/data/query/` | `data:factor:read` |
+| `generate_analysis_report` | `generate-report` | `POST /zhiqiaoAgent/api/task/create` + `GET .../status` | `ai:report:run` |
+
+</details>
+
+<details>
+<summary><b>展开查看：13 项三段式 Scope 最小权限白名单</b></summary>
 
 | Scope | 说明 | 是否扣算力 |
-|------|------|------|
+| --- | --- | :---: |
 | `strategy:config:read` | 读取策略（默认权限） | 否 |
 | `data:factor:read` | 查询因子库数据 | 是 |
 | `strategy:selection:run` | 文本选股 | 是 |
@@ -97,22 +144,36 @@ python -m venv .venv
 | `user:watchlist:read` | 读取自选股 | 否 |
 | `user:watchlist:write` | 修改自选股 | 否 |
 
-## 安全原则与漏洞联络
+</details>
 
-- API Key 只从环境变量 `ZHIQIAO_API_KEY`（兼容 `ZHIQIAO_OPEN_API_KEY`）读取，禁止通过命令行参数传递或写入对话、日志、错误信息与代码。
-- 收费操作（`extract-data` / `query-data` / `generate-report`）默认拒绝执行，必须先展示完整参数与费用、获得用户明确确认后再传 `--confirm` 或 `require_confirm=true`，并自动附带唯一 `Idempotency-Key` 防重扣。
-- 安全漏洞私密联络邮箱：`jakelin@zhiqiaoai.com`，详见 [SECURITY.md](SECURITY.md)。
+---
 
-## 本地验证
+## 📚 文档与项目结构
+
+- **[docs/quickstart.md](docs/quickstart.md)**：完整安装指南、环境变量优先级与常见错误码速查
+- **[skills/zhiqiao-skills/SKILL.md](skills/zhiqiao-skills/SKILL.md)**：Agent 双模式 SOP、6 子命令速查与防重扣规范
+- **[openapi/openapi.yaml](openapi/openapi.yaml)**：智桥公网开放 API 契约（OpenAPI 2.0.0）与 13 项 Scope 定义
+- **[examples/](examples/)**：curl、Python 与 TypeScript 调用示例
+- **[SECURITY.md](SECURITY.md)**：凭据边界、网络约束与漏洞私密上报指引
+
+---
+
+## 🔒 安全与许可证
+
+- **凭据隔离**：API Key 仅从 `ZHIQIAO_API_KEY`（兼容 `ZHIQIAO_OPEN_API_KEY`）读取，严禁命令行传参或写入对话、日志与代码。
+- **二次确认与幂等护栏**：所有收费操作默认拒绝执行，需先展示完整参数与计费说明并获用户明确同意后再传 `--confirm` / `require_confirm=true`，并自动附带唯一 `Idempotency-Key` 防重扣。
+- **安全漏洞联络**：请勿公开提 Issue，私密上报至 `jakelin@zhiqiaoai.com` 或 GitHub Security Advisories，详见 [SECURITY.md](SECURITY.md)。
+
+<details>
+<summary><b>展开查看：本地测试与公开前安全扫描命令</b></summary>
 
 ```bash
-python -m pytest mcp-server/tests -q
-python -m pytest skills/zhiqiao-skills/tests -q
+python -m pytest mcp-server/tests skills/zhiqiao-skills/tests -q
 python -m py_compile mcp-server/src/zhiqiao_open_mcp/*.py skills/zhiqiao-skills/scripts/zhiqiao_api.py
 python -X utf8 scripts/scan_secrets.py
 python -c "import yaml; yaml.safe_load(open('openapi/openapi.yaml', encoding='utf-8'))"
 ```
 
-## 许可证
+</details>
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT License](LICENSE) 开源 · 官网：[https://www.zhiqiaoai.com](https://www.zhiqiaoai.com)

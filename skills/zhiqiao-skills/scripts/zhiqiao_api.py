@@ -415,7 +415,7 @@ def run_cli(
         if not args.confirm:
             return 2, _confirmation_payload(
                 operation="query-data", method="POST", path="/quant/data/query/",
-                required_scopes=["data:factor:read"], billing_notice="收费操作：1 次算力/请求（全失败自动释放）。", parameters=payload,
+                required_scopes=["data:factor:read"], billing_notice="收费操作：按查询规模阶梯扣算力（起步 2 算力，全失败自动退还）。", parameters=payload,
             )
 
     elif args.command == "extract-data":

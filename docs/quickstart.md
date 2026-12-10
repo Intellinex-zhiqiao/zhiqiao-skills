@@ -61,7 +61,7 @@ python -m venv .venv
 | `get_extract_detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | 否（大表免费分页） |
 | `list_data_catalog` | `GET /quant/data/catalog/` | 否 |
 | `list_strategies` | `POST /quant/listStrategiesBySession/` | 否 |
-| `query_data` | `POST /quant/data/query/` | 是（1 次算力/请求） |
+| `query_data` | `POST /quant/data/query/` | 是（按查询规模阶梯扣算力，起步 2 算力，全失败自动退还） |
 | `generate_analysis_report` | `POST /zhiqiaoAgent/api/task/create` + `GET /zhiqiaoAgent/api/task/{task_id}/status` | 是 |
 
 在支持 MCP 的客户端中配置 stdio 命令：

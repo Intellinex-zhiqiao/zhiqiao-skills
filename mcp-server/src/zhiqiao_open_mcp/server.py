@@ -143,7 +143,7 @@ async def query_data(
     idempotency_key: str | None = None,
     require_confirm: bool = False,
 ) -> dict[str, Any]:
-    """按指标 ID 批量查询因子库时序（收费，1 次算力/请求，需 data:factor:read）。
+    """按指标 ID 批量查询因子库时序（收费，按查询规模阶梯扣算力（起步 2 算力，全失败自动退还），需 data:factor:read）。
 
     单次区间（含首尾）最多 30 天、ids 最多 10 个、codes 最多 20 个；
     必须先展示参数与费用并获得用户明确确认后再传 require_confirm=true。
