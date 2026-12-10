@@ -1,5 +1,7 @@
 # 快速开始
 
+> 智桥官网：[https://www.zhiqiaoai.com](https://www.zhiqiaoai.com)
+
 ## 1. 克隆仓库并保存 API Key
 
 ```bash
@@ -7,7 +9,7 @@ git clone https://github.com/Intellinex-zhiqiao/zhiqiao-skills.git
 cd zhiqiao-skills
 ```
 
-在智桥开发者控制台创建按最小权限勾选的 API Key（以 `sk-` 开头）。将仓库根目录的 `.env.example` 复制为 `.env`，仅在本机填写：
+前往 [智桥官网](https://www.zhiqiaoai.com) 登录后，在开发者控制台创建按最小权限勾选的 API Key（以 `sk-` 开头）。将仓库根目录的 `.env.example` 复制为 `.env`，仅在本机填写：
 
 ```dotenv
 ZHIQIAO_BASE_URL=https://api.zhiqiaocaijing.com

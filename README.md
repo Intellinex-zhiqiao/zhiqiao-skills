@@ -1,13 +1,13 @@
 # 智桥开放技能套件（zhiqiao-skills）
 
-> 官方仓库：[https://github.com/Intellinex-zhiqiao/zhiqiao-skills](https://github.com/Intellinex-zhiqiao/zhiqiao-skills)
+> 智桥官网：[https://www.zhiqiaoai.com](https://www.zhiqiaoai.com) · 官方仓库：[https://github.com/Intellinex-zhiqiao/zhiqiao-skills](https://github.com/Intellinex-zhiqiao/zhiqiao-skills)
 
 给 AI Agent 与开发者使用的智桥公网开放技能（Agent Skill）、零依赖 Python 直调脚本、MCP Server、OpenAPI 契约与调用示例。  
 所有客户端统一通过公网域名 `https://api.zhiqiaocaijing.com` 发起调用，默认使用 `X-Api-Key: sk-...` 鉴权（同时兼容 `Authorization: Bearer sk-...`），不包含任何内网地址、内部端口、数据库结构或真实凭据。
 
-## 1. 10 秒上手 Agent Skill（零第三方依赖）
+## 1. 快速开始：10 秒上手 Agent Skill（零第三方依赖）
 
-克隆本仓库并将 `skills/zhiqiao-skills/` 载入支持 Agent Skills 规范的客户端（如 Claude Code、Cursor、Codex、OpenClaw 等），无需 `pip install` 任何第三方依赖，仅凭 Python 3 标准库即可直接调用 6 个已上线公网接口：
+先前往 [智桥官网](https://www.zhiqiaoai.com) 登录后创建按最小权限勾选的 `sk-` API Key；克隆本仓库并将 `skills/zhiqiao-skills/` 载入支持 Agent Skills 规范的客户端（如 Claude Code、Cursor、Codex、OpenClaw 等），无需 `pip install` 任何第三方依赖，仅凭 Python 3 标准库即可直接调用 6 个已上线公网接口：
 
 ```bash
 git clone https://github.com/Intellinex-zhiqiao/zhiqiao-skills.git
@@ -32,7 +32,7 @@ python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "贵�
 如需在支持 MCP 的客户端中以原生工具形式挂载（包名与 CLI 保持 `zhiqiao-open-mcp` 向下兼容）：
 
 ```bash
-cp .env.example .env          # 填入控制台创建的 sk- 开头 API Key
+cp .env.example .env          # 填入在智桥官网（https://www.zhiqiaoai.com）创建的 sk- 开头 API Key
 cd mcp-server
 python -m venv .venv
 # Linux / macOS:

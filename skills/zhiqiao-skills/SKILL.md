@@ -39,11 +39,11 @@ description: 通过智桥开放技能（优先 MCP `zhiqiao-open-mcp`，无 MCP 
 - `generate-report` 支持 `--speed-mode normal|fast`、`--enable-search` / `--no-search`、`--poll-interval`、`--timeout`、`--no-wait`。
 - 文本选股、回测、因子 IC/IR 研究、机器学习模型与自选股目前在 OpenAPI 中标记为 `planned`，不注册为工具或子命令，不得假装可用。
 
-完整公网契约见 [openapi/openapi.yaml](../../openapi/openapi.yaml)，安全边界见 [SECURITY.md](../../SECURITY.md)，官方仓库见 `https://github.com/Intellinex-zhiqiao/zhiqiao-skills`。
+完整公网契约见 [openapi/openapi.yaml](../../openapi/openapi.yaml)，安全边界见 [SECURITY.md](../../SECURITY.md)，智桥官网见 [https://www.zhiqiaoai.com](https://www.zhiqiaoai.com)，官方仓库见 `https://github.com/Intellinex-zhiqiao/zhiqiao-skills`。
 
 ## API Key 与网络边界
 
-- API Key 以 `sk-` 开头，仅从 `ZHIQIAO_API_KEY`（兼容 `ZHIQIAO_OPEN_API_KEY`）环境变量读取；**禁止通过命令行参数传入明文 Key**（脚本不提供 `--api-key` 参数）。
+- API Key 以 `sk-` 开头（可前往 [智桥官网](https://www.zhiqiaoai.com) 登录后创建），仅从 `ZHIQIAO_API_KEY`（兼容 `ZHIQIAO_OPEN_API_KEY`）环境变量读取；**禁止通过命令行参数传入明文 Key**（脚本不提供 `--api-key` 参数）。
 - 默认发送 `X-Api-Key: sk-...`（设置 `ZHIQIAO_AUTH_SCHEME=bearer` 可切换为 `Authorization: Bearer sk-...`）。
 - 禁止把 API Key 写入对话、提示词、工具参数、文件、错误信息或日志。
 - 禁止索取、保存或转发用户主站 JWT 与验证码。

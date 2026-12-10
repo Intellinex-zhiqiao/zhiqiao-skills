@@ -38,7 +38,7 @@ RULES = {
         + "172"
         + r"\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?![\d.])"
     ),
-    "internal domain": re.compile("gitlab" + r"\.zhiqiaoai\.com", re.IGNORECASE),
+    "internal domain": re.compile("(?:" + "gitlab|" + "platform" + r")\.zhiqiaoai\.com", re.IGNORECASE),
     "deprecated gateway domain": re.compile("open" + r"\.zhiqiaocaijing\.com", re.IGNORECASE),
     "local absolute path": re.compile(
         r"(?:[Ee]:[/\\]" + "workcode" + r"|[Cc]:[/\\]" + "Users" + r")(?=$|[/\\])"
