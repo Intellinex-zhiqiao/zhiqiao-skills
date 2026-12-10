@@ -1,0 +1,733 @@
+openapi: 3.1.0
+info:
+  title: Zhiqiao Open API
+  version: 2.0.0
+  description: |
+    智桥公网开放 API 契约（`https://api.zhiqiaocaijing.com`）。
+    运行时 API 使用 `sk-` 前缀 API Key，默认通过 `X-Api-Key: sk-...` 传递
+    （同时兼容 `Authorization: Bearer sk-...`），并按 13 项三段式 Scope 授权。
+    Console 密钥管理接口仅接受主站用户 JWT（`Authorization: Bearer <JWT>`）。
+    标记为 `x-availability: planned` 的接口尚未纳入 MCP 工具集。
+servers:
+  - url: https://api.zhiqiaocaijing.com
+    description: Zhiqiao Public API
+tags:
+  - name: DataExtract
+  - name: Data
+  - name: Strategies
+  - name: Analysis
+  - name: Selection
+  - name: Backtests
+  - name: Factors
+  - name: Console
+x-planned-capabilities:
+  - scope: strategy:factor:read
+    summary: 读取因子定义（规划中，具体路径待上线后补充）
+  - scope: ml:model:read
+    summary: 读取机器学习模型（规划中，具体路径待上线后补充）
+  - scope: ml:task:run
+    summary: 运行机器学习任务（规划中，具体路径待上线后补充）
+  - scope: user:watchlist:read
+    summary: 读取自选股（规划中，具体路径待上线后补充）
+  - scope: user:watchlist:write
+    summary: 修改自选股（规划中，具体路径待上线后补充）
+security:
+  - ApiKeyHeader: []
+  - ApiKeyBearer: []
+paths:
+  /zhiqiaoAgent/api/data/extract:
+    post:
+      tags: [DataExtract]
+      operationId: extractData
+      summary: 自然语言一步提取结构化行情/财务/因子数据
+      description: |
+        收费操作：复用主站算力账本（reserve -> settle / release 原子幂等；全失败或超时自动释放）。
+        同步返回首屏结构化分组数据；大表返回 `task_id` / `item_key` / `detail_url`，可免费分页查询明细。
+      x-availability: available
+      x-required-scopes: [data:factor:read, ai:report:run]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DataExtractRequest'
+      responses:
+        '200':
+          description: 结构化分组数据与分页元信息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DataExtractEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
+  /zhiqiaoAgent/api/task/{task_id}/extract_detail:
+    get:
+      tags: [DataExtract]
+      operationId: getExtractDetail
+      summary: 分页查询 extract_data 产出的大表明细
+      description: 免费只读接口；强校验任务归属当前 API Key 对应用户。
+      x-availability: available
+      x-required-scopes: [data:factor:read, ai:report:run, ai:report:read]
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - name: round
+          in: query
+          schema: {type: integer, minimum: 0, default: 1}
+        - name: task_index
+          in: query
+          schema: {type: integer, minimum: 0, default: 0}
+        - name: item_key
+          in: query
+          schema: {type: string, default: ''}
+        - name: page
+          in: query
+          schema: {type: integer, minimum: 1, default: 1}
+        - name: page_size
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+        - name: include_preset
+          in: query
+          schema: {type: boolean, default: false}
+      responses:
+        '200':
+          description: 单项分页明细
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtractDetailResponse'
+        default:
+          $ref: '#/components/responses/Error'
+  /quant/data/catalog/:
+    get:
+      tags: [Data]
+      operationId: listDataCatalog
+      summary: 获取因子库一级数据大类清单
+      description: 只返回大类名称与条数；免费只读。
+      x-availability: available
+      x-required-scopes: [data:factor:read]
+      responses:
+        '200':
+          description: 数据大类清单
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuantDataCatalogEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
+  /quant/data/query/:
+    post:
+      tags: [Data]
+      operationId: queryData
+      summary: 按指标 ID 批量查询因子库时序
+      description: |
+        收费操作：每次请求扣 1 次算力（全失败自动释放）。
+        单次区间（含首尾）最多 30 天、ids 最多 10 个、codes 最多 20 个。
+      x-availability: available
+      x-required-scopes: [data:factor:read]
+      x-cost: 1 unit per request
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DataQueryRequest'
+      responses:
+        '200':
+          description: 紧凑表、缺失交易日区间与失败项
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuantDataQueryEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
+  /quant/listStrategiesBySession/:
+    post:
+      tags: [Strategies]
+      operationId: listStrategies
+      summary: 获取当前用户的策略列表
+      description: 免费只读；服务端以 API Key 绑定的身份查询，传入空对象 `{}` 即可。
+      x-availability: available
+      x-required-scopes: [strategy:config:read]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        '200':
+          description: 策略列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuantEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
+  /zhiqiaoAgent/api/task/create:
+    post:
+      tags: [Analysis]
+      operationId: createAnalysisTask
+      summary: 创建 AI 投研分析报告任务
+      description: 收费操作；创建异步任务并返回 `task_id`，需轮询 `/zhiqiaoAgent/api/task/{task_id}/status`。
+      x-availability: available
+      x-required-scopes: [ai:report:run]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAnalysisTaskRequest'
+      responses:
+        '200':
+          description: 已创建的任务句柄
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        default:
+          $ref: '#/components/responses/Error'
+  /zhiqiaoAgent/api/task/{task_id}/status:
+    get:
+      tags: [Analysis]
+      operationId: getAnalysisTaskStatus
+      summary: 查询 AI 投研分析任务状态与结果
+      x-availability: available
+      x-required-scopes: [ai:report:run]
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: 任务详情与终态结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskDetailResponse'
+        default:
+          $ref: '#/components/responses/Error'
+  /zhiqiaoAgent/api/reports:
+    get:
+      tags: [Analysis]
+      operationId: listReports
+      summary: 获取当前用户的历史分析报告列表
+      x-availability: available
+      x-required-scopes: [ai:report:read]
+      parameters:
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+      responses:
+        '200':
+          description: 报告摘要列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+        default:
+          $ref: '#/components/responses/Error'
+  /zhiqiaoAgent/api/reports/{report_id}:
+    get:
+      tags: [Analysis]
+      operationId: getReport
+      summary: 获取单份历史分析报告正文
+      x-availability: available
+      x-required-scopes: [ai:report:read]
+      parameters:
+        - name: report_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: 报告完整记录
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        default:
+          $ref: '#/components/responses/Error'
+  /quant/selection/create/:
+    post:
+      tags: [Selection]
+      operationId: createSelection
+      summary: 创建文本选股任务
+      description: 收费操作（1 算力/任务，失败释放）；MCP 工具待后续接入。
+      x-availability: planned
+      x-required-scopes: [strategy:selection:run]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SelectionRequest'
+      responses:
+        '202':
+          description: 已入队的选股任务
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuantEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
+  /quant/selection/status/:
+    get:
+      tags: [Selection]
+      operationId: getSelectionStatus
+      summary: 查询文本选股任务状态与结果
+      x-availability: planned
+      x-required-scopes: [strategy:selection:run]
+      parameters:
+        - name: job_id
+          in: query
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: 选股任务状态与分项结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuantEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
+  /quant/backtest/start/:
+    post:
+      tags: [Backtests]
+      operationId: startBacktest
+      summary: 发起或轮询策略回测任务
+      description: 收费操作；需完整策略树 `config_dict`，返回 202 排队中或 200 结果。MCP 工具待后续封装。
+      x-availability: planned
+      x-required-scopes: [strategy:backtest:run]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: 回测结果或进度
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '202':
+          description: 已入队等待轮询
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        default:
+          $ref: '#/components/responses/Error'
+  /quant/backtest/history/list/:
+    post:
+      tags: [Backtests]
+      operationId: listBacktestHistory
+      summary: 分页查询回测历史摘要
+      x-availability: planned
+      x-required-scopes: [strategy:backtest:read]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                page: {type: integer, minimum: 1, default: 1}
+                page_size: {type: integer, minimum: 1, maximum: 100, default: 20}
+      responses:
+        '200':
+          description: 回测历史列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuantEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
+  /quant/calIcr/:
+    post:
+      tags: [Factors]
+      operationId: calculateFactorIcir
+      summary: 发起因子研究（IC / IR）计算
+      x-availability: planned
+      x-required-scopes: [strategy:factor:run]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: 计算结果或进度
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuantEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
+  /financeProgram/apiKeyApply/:
+    post:
+      tags: [Console]
+      operationId: applyApiKey
+      summary: 申领新的 API Key（明文仅本次返回）
+      security:
+        - JwtAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApplyApiKeyRequest'
+      responses:
+        '200':
+          description: 申领成功，data 为 sk- 前缀明文 Key
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  msg: {type: boolean}
+                  data: {type: string, writeOnly: true}
+        default:
+          $ref: '#/components/responses/Error'
+  /financeProgram/apiKeyList/:
+    post:
+      tags: [Console]
+      operationId: listApiKeys
+      summary: 列出当前用户的 API Key 元数据（不含明文）
+      security:
+        - JwtAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                include_revoked: {type: boolean, default: false}
+      responses:
+        '200':
+          description: API Key 列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  msg: {type: boolean}
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ApiKeyMetadata'
+        default:
+          $ref: '#/components/responses/Error'
+  /financeProgram/apiKeyDelete/:
+    post:
+      tags: [Console]
+      operationId: deleteApiKey
+      summary: 按 64 位 hex token_hash 吊销 API Key
+      security:
+        - JwtAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token_hash]
+              properties:
+                token_hash:
+                  type: string
+                  pattern: '^[0-9a-fA-F]{64}$'
+      responses:
+        '200':
+          description: 吊销成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  msg: {type: boolean}
+        default:
+          $ref: '#/components/responses/Error'
+components:
+  securitySchemes:
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: 默认鉴权头，填写 `sk-...` 开头的 API Key。
+    ApiKeyBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: API Key
+      description: "兼容鉴权头：`Authorization: Bearer sk-...`。"
+    JwtAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 仅开发者控制台使用；MCP 与外部 Agent 不得索取或保存用户 JWT。
+  parameters:
+    OptionalIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 80
+        pattern: '^[A-Za-z0-9_.:-]{1,80}$'
+    TaskId:
+      name: task_id
+      in: path
+      required: true
+      schema:
+        type: string
+  responses:
+    Error:
+      description: 错误响应（兼容 AI 服务 detail/error 与量化服务 statusCode/data.error）
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: true
+  schemas:
+    Scope:
+      type: string
+      description: 13 项三段式权限白名单。
+      enum:
+        - strategy:config:read
+        - data:factor:read
+        - strategy:selection:run
+        - strategy:backtest:run
+        - strategy:backtest:read
+        - ai:report:run
+        - ai:report:read
+        - strategy:factor:read
+        - strategy:factor:run
+        - ml:model:read
+        - ml:task:run
+        - user:watchlist:read
+        - user:watchlist:write
+    DataExtractRequest:
+      type: object
+      required: [query]
+      additionalProperties: false
+      properties:
+        query:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: 自然语言取数指令
+        as_of_date:
+          type: string
+          format: date
+          description: 可选截止基准日（YYYY-MM-DD）
+        max_rows:
+          type: integer
+          minimum: 1
+          maximum: 200
+          description: 单分组预览最大行数（1~200）
+        page_size:
+          type: integer
+          minimum: 1
+          maximum: 200
+          description: 单分组预览行数别名（1~200，同时传时优先 max_rows）
+    DataExtractEnvelope:
+      type: object
+      required: [code, message, data]
+      properties:
+        code: {type: integer}
+        message: {type: string}
+        data:
+          type: object
+          required: [task_id, as_of_date, truncated, groups, meta]
+          properties:
+            task_id: {type: string}
+            extract_id: {type: string}
+            as_of: {type: string}
+            as_of_date: {type: string}
+            truncated: {type: boolean}
+            groups:
+              type: array
+              items:
+                type: object
+                additionalProperties: true
+            meta:
+              type: object
+              additionalProperties: true
+    ExtractDetailResponse:
+      type: object
+      required: [task_id, columns, rows, total_rows, page, page_size, has_more]
+      additionalProperties: true
+      properties:
+        task_id: {type: string}
+        round: {type: integer}
+        task_index: {type: integer}
+        item_key: {type: string}
+        columns:
+          type: array
+          items: {type: string}
+        rows:
+          type: array
+          items: {}
+        total_rows: {type: integer}
+        stored_rows: {type: integer}
+        page: {type: integer}
+        page_size: {type: integer}
+        has_more: {type: boolean}
+    QuantEnvelope:
+      type: object
+      required: [statusCode, data]
+      properties:
+        statusCode: {type: integer}
+        data: {}
+    QuantDataCatalogEnvelope:
+      type: object
+      required: [statusCode, data]
+      properties:
+        statusCode: {type: integer}
+        data:
+          type: object
+          required: [categories]
+          properties:
+            categories:
+              type: array
+              items:
+                type: object
+                required: [category, count]
+                properties:
+                  category: {type: string}
+                  count: {type: integer}
+    DataQueryRequest:
+      type: object
+      required: [ids, start, end]
+      additionalProperties: false
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          maxItems: 10
+          uniqueItems: true
+          items: {type: string}
+        start: {type: string, format: date}
+        end: {type: string, format: date}
+        codes:
+          type: array
+          maxItems: 20
+          items: {type: string}
+    QuantDataQueryEnvelope:
+      type: object
+      required: [statusCode, data]
+      properties:
+        statusCode: {type: integer}
+        data:
+          type: object
+          required: [columns, rows, missing, failed]
+          properties:
+            columns:
+              type: array
+              items: {type: string}
+            rows:
+              type: array
+              items: {type: array, items: {}}
+            missing:
+              type: array
+              items: {type: object, additionalProperties: true}
+            failed:
+              type: array
+              items: {type: object, additionalProperties: true}
+    CreateAnalysisTaskRequest:
+      type: object
+      required: [query]
+      additionalProperties: false
+      properties:
+        query:
+          type: string
+          minLength: 1
+          maxLength: 50000
+        speed_mode:
+          type: string
+          enum: [normal, fast]
+          default: normal
+        enable_search:
+          type: boolean
+          default: true
+    TaskResponse:
+      type: object
+      required: [task_id, status, query]
+      additionalProperties: true
+      properties:
+        task_id: {type: string}
+        status:
+          type: string
+          enum: [pending, dispatching, executing, reviewing, awaiting_confirm, planning_revise, reporting, completed, partial, failed, cancelled]
+        query: {type: string}
+        created_at: {type: string}
+    TaskDetailResponse:
+      allOf:
+        - $ref: '#/components/schemas/TaskResponse'
+        - type: object
+          additionalProperties: true
+          properties:
+            final_result: {type: [string, 'null']}
+            error_message: {type: [string, 'null']}
+    SelectionRequest:
+      type: object
+      required: [text, returns]
+      additionalProperties: false
+      properties:
+        text: {type: string, minLength: 1, maxLength: 200}
+        returns:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+            enum: [card, picks, data]
+    ApplyApiKeyRequest:
+      type: object
+      required: [scopes]
+      properties:
+        name: {type: string, maxLength: 20}
+        description: {type: string, maxLength: 128}
+        scopes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Scope'
+        ttl: {type: integer, minimum: 1}
+    ApiKeyMetadata:
+      type: object
+      required: [token_hash, key_prefix, scopes, status]
+      properties:
+        token_hash: {type: string}
+        name: {type: string}
+        description: {type: string}
+        key_prefix: {type: string}
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Scope'
+        status:
+          type: string
+          enum: [active, paused, expired, revoked]
+        created_at: {}
+        expires_at: {}
+        last_used_at: {}
+        uses: {type: integer}

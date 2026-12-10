@@ -1,0 +1,101 @@
+# 快速开始
+
+## 1. 克隆仓库并保存 API Key
+
+```bash
+git clone https://github.com/Intellinex-zhiqiao/zhiqiao-skills.git
+cd zhiqiao-skills
+```
+
+在智桥开发者控制台创建按最小权限勾选的 API Key（以 `sk-` 开头）。将仓库根目录的 `.env.example` 复制为 `.env`，仅在本机填写：
+
+```dotenv
+ZHIQIAO_BASE_URL=https://api.zhiqiaocaijing.com
+ZHIQIAO_API_KEY=sk-REPLACE_ME
+```
+
+> 向下兼容：`ZHIQIAO_OPEN_BASE_URL` 与 `ZHIQIAO_OPEN_API_KEY` 仍可识别，优先读取 `ZHIQIAO_BASE_URL` / `ZHIQIAO_API_KEY`。
+
+不要把 `.env` 提交到版本控制，不要在聊天、日志或命令历史中打印明文 Key。
+
+## 2. 直接调用公网 API（零依赖 Skill 脚本 / 示例）
+
+公网 API 统一基址：
+
+```text
+https://api.zhiqiaocaijing.com
+```
+
+鉴权方式：默认通过 `X-Api-Key: sk-...` 传递（后端同时兼容 `Authorization: Bearer sk-...`）。
+收费接口建议带唯一 `Idempotency-Key`（1~80 位字母、数字及 `._:-`）以支持幂等重试、防止重复扣费。
+
+推荐优先使用零第三方依赖的 Skill 直调脚本 `skills/zhiqiao-skills/scripts/zhiqiao_api.py`（仅用 Python 3 标准库）：
+
+```bash
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py list-catalog
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "贵州茅台近5个交易日收盘价" --confirm
+```
+
+也可直接运行 `examples/curl/extract-data.sh`、`examples/curl/list-strategies.sh`、`examples/curl/list-backtest-history.sh`、`examples/python/quickstart.py` 或 `examples/typescript/quickstart.ts`。
+
+## 3. 安装与配置 MCP Server
+
+需要 Python 3.10 及以上版本：
+
+```bash
+cd mcp-server
+python -m venv .venv
+# Linux / macOS:
+.venv/bin/python -m pip install -e ".[test]"
+# Windows (PowerShell):
+# .venv\Scripts\python -m pip install -e ".[test]"
+```
+
+当前注册的 6 个 MCP 工具：
+
+| 工具 | 公网路径 | 计费 |
+|------|------|------|
+| `extract_data` | `POST /zhiqiaoAgent/api/data/extract` | 是（自然语言一步取数，全失败释放） |
+| `get_extract_detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | 否（大表免费分页） |
+| `list_data_catalog` | `GET /quant/data/catalog/` | 否 |
+| `list_strategies` | `POST /quant/listStrategiesBySession/` | 否 |
+| `query_data` | `POST /quant/data/query/` | 是（1 次算力/请求） |
+| `generate_analysis_report` | `POST /zhiqiaoAgent/api/task/create` + `GET /zhiqiaoAgent/api/task/{task_id}/status` | 是 |
+
+在支持 MCP 的客户端中配置 stdio 命令：
+
+```json
+{
+  "command": "zhiqiao-open-mcp",
+  "env": {
+    "ZHIQIAO_API_KEY": "${env:ZHIQIAO_API_KEY}"
+  }
+}
+```
+
+收费工具默认拒绝执行。Agent 必须先展示完整参数与费用，再向用户发起第二次确认；仅在本次得到明确同意后才传 `require_confirm=true`。
+
+## 4. 本地验证
+
+```bash
+cd mcp-server
+python -m pytest -q
+python -m py_compile src/zhiqiao_open_mcp/*.py
+cd ..
+python -X utf8 scripts/scan_secrets.py
+python -c "import yaml; yaml.safe_load(open('openapi/openapi.yaml', encoding='utf-8'))"
+```
+
+## 常见错误分类
+
+客户端已将 AI 服务（`/zhiqiaoAgent`）与量化服务（`/quant`）的错误体统一归类为 `ApiError.category`：
+
+- `401 invalid`：Key 缺失、格式错误、无效、过期、冻结或已吊销；请检查环境变量，切勿回显明文 Key。
+- `403 scope_denied`：缺少所需三段式 Scope；请在控制台按最小权限重新签发 Key。
+- `403 ip_denied`：来源 IP 不在白名单内。
+- `403 route_not_allowed`：该接口未向 API Key 开放。
+- `403 forbidden`：资源归属不匹配或无权访问该任务/明细（非 Scope 问题，请检查 `task_id` 是否属于当前用户）。
+- `422 validation_error`：请求参数校验失败，错误信息包含具体字段与原因。
+- `402 quota_insufficient`（含 `quota_code=4001`）：算力余额不足；停止调用，请补充算力后再试。
+- `429 rate_limited`：触发分钟限流、日配额或并发上限；遵循 `Retry-After` 退避重试。
+- `503 upstream_unavailable`：上游校验或算力服务暂不可用（严格 fail-closed）；稍后重试。
