@@ -50,9 +50,21 @@ description: 通过智桥开放技能（优先 MCP `zhiqiao-open-mcp`，无 MCP 
 
 完整公网契约见 [openapi/openapi.yaml](../../openapi/openapi.yaml)，安全边界见 [SECURITY.md](../../SECURITY.md)，智桥官网见 [https://www.zhiqiaoai.com](https://www.zhiqiaoai.com)，官方仓库见 `https://github.com/Intellinex-zhiqiao/zhiqiao-skills`。
 
+## 本地凭据配置（一次性引导）
+
+1. **获取 API Key**：前往 [智桥官网](https://www.zhiqiaoai.com) 注册/登录，进入 **「我的」→「开发者 / API Key」**（直达 `https://www.zhiqiaoai.com/developer/api-keys`），点击 **「新建 API Key」**，可直接点击 **「Skill / MCP 推荐」**（一次精准配齐全部 8 个公开工具所需权限）或 **「一键全选」**（也支持按需勾选），创建后完整密钥（`sk-...`）**仅显示一次**，请立即点击「复制」妥善保存。
+2. **加密保存 Key（零明文落盘）**：
+   - 桌面环境运行仓库根目录 `python3 setup_key.py`（或 `python3 scripts/zhiqiao_api.py login`），在弹出的原生小窗口中粘贴保存，底层通过 Windows DPAPI / macOS Keychain / Linux Secret Service 自动加密存储。
+   - 无桌面 / SSH 环境运行 `python3 setup_key.py --cli` 或 `python3 scripts/zhiqiao_api.py login --cli`（终端隐藏输入，不回显）。
+   - 加密存好后，MCP 配置（`zhiqiao-open-mcp`）无需填写任何明文环境变量即可直接运行；仍 100% 兼容显式设置 `ZHIQIAO_API_KEY`（或 `ZHIQIAO_OPEN_API_KEY`）环境变量覆盖。
+3. **本机凭据管理子命令**（仅操作本地加密凭据，不发网络请求）：
+   - `python3 scripts/zhiqiao_api.py login [--cli]`：弹窗或终端隐藏输入并加密保存 API Key。
+   - `python3 scripts/zhiqiao_api.py key-status`：查看当前生效来源，**仅展示脱敏掩码与存储后端**，绝不输出明文。
+   - `python3 scripts/zhiqiao_api.py logout`：清除本机系统加密凭据库中已保存的 API Key。
+
 ## API Key 与网络边界
 
-- API Key 以 `sk-` 开头（可前往 [智桥官网](https://www.zhiqiaoai.com) 登录后创建），仅从 `ZHIQIAO_API_KEY`（兼容 `ZHIQIAO_OPEN_API_KEY`）环境变量读取；**禁止通过命令行参数传入明文 Key**（脚本不提供 `--api-key` 参数）。
+- API Key 以 `sk-` 开头，读取优先级为：`ZHIQIAO_API_KEY` > `ZHIQIAO_OPEN_API_KEY` > 本机系统加密凭据库；**禁止通过命令行参数传入明文 Key**（脚本不提供 `--api-key` 参数）。
 - 默认发送 `X-Api-Key: sk-...`（设置 `ZHIQIAO_AUTH_SCHEME=bearer` 可切换为 `Authorization: Bearer sk-...`）。
 - 禁止把 API Key 写入对话、提示词、工具参数、文件、错误信息或日志。
 - 禁止索取、保存或转发用户主站 JWT 与验证码。

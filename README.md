@@ -43,21 +43,46 @@
 
 ## ⚡ 30 秒极速上手
 
-### 第一步：获取 API Key
+### 第一步：注册智桥并获取 API Key
 
-前往 **[智桥官网（www.zhiqiaoai.com）](https://www.zhiqiaoai.com)** 登录后，在开发者控制台按**最小权限原则**勾选所需 Scope，生成以 `sk-` 开头的 API Key。
+1. 前往 **[智桥官网（www.zhiqiaoai.com）](https://www.zhiqiaoai.com)** 注册或登录账号；
+2. 进入 **「我的」→「开发者 / API Key」**（已登录用户也可直达 **[https://www.zhiqiaoai.com/developer/api-keys](https://www.zhiqiaoai.com/developer/api-keys)**）；
+3. 点击 **「新建 API Key」**，填写备注名并选择权限——可直接点击 **「Skill / MCP 推荐」**（一次精准配齐全部 8 个公开工具所需权限，推荐）或 **「一键全选」**（也支持「仅只读（不扣算力）」「量化投研」预设或按需勾选），选择有效期后点击 **「创建」**；
+4. 生成的完整密钥（以 `sk-` 开头）**仅显示一次**，关闭弹窗后无法找回，请立即点击 **「复制」** 并在下一步加密保存，再点击「我已保存」。
+
+---
+
+### 第二步：一行命令弹出小窗口加密保存 Key（零明文落盘）
+
+克隆仓库后，在终端运行一行命令即可弹出本地小窗口粘贴保存 API Key——底层自动调用系统原生加密存储（**Windows DPAPI / macOS Keychain / Linux Secret Service**），**全程零明文落盘**：
+
+```bash
+git clone https://github.com/Intellinex-zhiqiao/zhiqiao-skills.git
+cd zhiqiao-skills
+
+# 桌面环境：弹出小窗口加密保存 API Key（推荐）
+python3 setup_key.py
+
+# 无桌面 / SSH / 容器环境：使用终端隐藏输入模式
+python3 setup_key.py --cli
+# 或直接通过内置 CLI 登录：
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py login --cli
+```
+
+> **凭据管理命令**：支持 `key-status` 查看配置状态（仅展示脱敏掩码与存储后端，绝不输出明文）与 `logout` 一键清除本地加密凭据：
+> ```bash
+> python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py key-status
+> python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py logout
+> ```
+> **环境变量优先覆盖**：读取顺序为 `ZHIQIAO_API_KEY`（兼容 `ZHIQIAO_OPEN_API_KEY`）> 本机加密凭据库；CI 或多账号场景仍可直接 `export ZHIQIAO_API_KEY=sk-...` 覆盖。
 
 ---
 
 ### 方式 A：Claude Code / OpenClaw（Agent Skill · 零第三方依赖）
 
-将 `skills/zhiqiao-skills/` 加载到支持 Agent Skills 的客户端，仅靠 Python 3 标准库即可运行，**无需 `pip install`**：
+将 `skills/zhiqiao-skills/` 加载到支持 Agent Skills 的客户端，仅靠 Python 3 标准库即可运行，**无需 `pip install`**（完成上方第二步保存 Key 后，无需再手动配置环境变量）：
 
 ```bash
-git clone https://github.com/Intellinex-zhiqiao/zhiqiao-skills.git
-cd zhiqiao-skills
-export ZHIQIAO_API_KEY=sk-REPLACE_ME
-
 # 1. 免费查询可用算力余额与月度额度
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py balance
 
@@ -90,20 +115,19 @@ cd mcp-server && python -m venv .venv
 .venv/bin/python -m pip install -e .    # Windows: .venv\Scripts\python -m pip install -e .
 ```
 
-将以下配置添加到客户端的 MCP 配置文件即可：
+完成第二步加密保存 Key 后，MCP JSON 配置**无需写入任何明文环境变量**即可直接运行：
 
 ```json
 {
   "mcpServers": {
     "zhiqiao-skills": {
-      "command": "zhiqiao-open-mcp",
-      "env": {
-        "ZHIQIAO_API_KEY": "${env:ZHIQIAO_API_KEY}"
-      }
+      "command": "zhiqiao-open-mcp"
     }
   }
 }
 ```
+
+> **兼容环境变量覆盖**：如需在特定客户端、CI 或多账号场景显式覆盖，仍 100% 兼容在 `env` 中传入 `"ZHIQIAO_API_KEY": "${env:ZHIQIAO_API_KEY}"`（优先级高于本地加密凭据库）。
 
 ---
 
@@ -175,7 +199,7 @@ cd mcp-server && python -m venv .venv
 
 ## 🔒 安全与许可证
 
-- **凭据隔离**：API Key 仅从 `ZHIQIAO_API_KEY`（兼容 `ZHIQIAO_OPEN_API_KEY`）读取，严禁命令行传参或写入对话、日志与代码。
+- **凭据隔离与系统级加密**：优先读取 `ZHIQIAO_API_KEY`（兼容 `ZHIQIAO_OPEN_API_KEY`），未配置时自动从本机系统加密凭据库（Windows DPAPI / macOS Keychain / Linux Secret Service）读取，零明文落盘；严禁命令行传参或写入对话、日志与代码。
 - **二次确认与幂等护栏**：所有收费操作默认拒绝执行，需先展示完整参数与计费说明并获用户明确同意后再传 `--confirm` / `require_confirm=true`，并自动附带唯一 `Idempotency-Key` 防重扣。
 - **安全漏洞联络**：请勿公开提 Issue，私密上报至 `jakelin@zhiqiaoai.com` 或 GitHub Security Advisories，详见 [SECURITY.md](SECURITY.md)。
 

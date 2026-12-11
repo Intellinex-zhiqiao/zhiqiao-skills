@@ -12,7 +12,7 @@
   - export-report      (免费) GET  /zhiqiaoAgent/api/reports/{report_id}/(pdf|docx) 或 Markdown 展表落盘
 
 安全约束：
-  - API Key 仅从 ZHIQIAO_API_KEY（兼容 ZHIQIAO_OPEN_API_KEY）环境变量读取，禁止 CLI 传入。
+  - API Key 优先从 ZHIQIAO_API_KEY（兼容 ZHIQIAO_OPEN_API_KEY）环境变量读取，未设置时自动从本机系统加密保险箱读取，禁止 CLI 传入明文。
   - 收费命令默认拒绝执行，输出确认参数与计费说明，仅在显式传 --confirm 后发起请求。
   - 所有错误与日志均自动脱敏，严禁回显 sk-... 明文。
   - 报告落盘严禁路径穿越、符号链接逃逸与扩展名不匹配，采用同目录临时文件原子替换。
@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import re
@@ -34,6 +35,12 @@ import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import key_store  # noqa: E402
 
 DEFAULT_BASE_URL = "https://api.zhiqiaocaijing.com"
 DEFAULT_AUTH_SCHEME = "x-api-key"
@@ -148,12 +155,56 @@ def resolve_base_url() -> str:
 
 
 def resolve_api_key() -> str:
-    key = (os.getenv("ZHIQIAO_API_KEY") or os.getenv("ZHIQIAO_OPEN_API_KEY") or "").strip()
+    key, _, _ = key_store.resolve_api_key_with_source()
     if not key:
-        raise CliError("invalid", "API_KEY_MISSING", "未检测到环境变量 ZHIQIAO_API_KEY（或 ZHIQIAO_OPEN_API_KEY），请配置后重试。")
-    if not key.startswith("sk-"):
-        raise CliError("invalid", "API_KEY_FORMAT_INVALID", "API Key 格式无效：必须以 sk- 开头（请检查环境变量，切勿在命令行传明文）。")
-    return key
+        raise CliError("invalid", "API_KEY_MISSING", key_store.missing_api_key_guidance())
+    try:
+        return key_store.validate_api_key(key)
+    except key_store.InvalidApiKeyError:
+        raise CliError(
+            "invalid",
+            "API_KEY_FORMAT_INVALID",
+            "API Key 格式无效：必须以 sk- 开头且仅包含字母、数字、点(.)、下划线(_)与短横线(-)（切勿在命令行传明文）。",
+        ) from None
+
+
+def verify_api_key_balance(
+    api_key: str,
+    *,
+    base_url: str | None = None,
+    auth_scheme: str | None = None,
+    timeout: float = 15.0,
+    opener: Callable[..., Any] = _NO_REDIRECT_OPENER,
+) -> dict[str, Any]:
+    """免费调用 GET /vip/open/balance 验证 API Key 有效性并返回余额信息。"""
+    cleaned = key_store.validate_api_key(api_key)
+    resolved_url = base_url or resolve_base_url()
+    resolved_scheme = auth_scheme or resolve_auth_scheme()
+    resp = http_request(
+        "GET",
+        "/vip/open/balance",
+        base_url=resolved_url,
+        api_key=cleaned,
+        auth_scheme=resolved_scheme,
+        timeout=timeout,
+        opener=opener,
+    )
+    return _unwrap_data(resp)
+
+
+def format_balance_brief(data: Mapping[str, Any]) -> str:
+    remaining = data.get("remaining_quota") if data.get("remaining_quota") is not None else data.get("quota")
+    monthly_used = data.get("monthly_used")
+    monthly_limit = data.get("monthly_limit")
+    plan_name = str(data.get("plan_name") or "").strip()
+    parts: list[str] = []
+    if remaining is not None:
+        parts.append(f"可用算力 {remaining}")
+    if monthly_used is not None and monthly_limit is not None:
+        parts.append(f"本月已用 {monthly_used}/{monthly_limit}")
+    if plan_name:
+        parts.append(f"会员等级：{plan_name}")
+    return "；".join(parts) if parts else "已验证可用"
 
 
 def resolve_auth_scheme() -> str:
@@ -855,9 +906,18 @@ def _confirmation_payload(
 def _build_parser() -> argparse.ArgumentParser:
     parser = _SafeArgumentParser(
         prog="zhiqiao_api.py",
-        description="智桥公网开放 API 零第三方依赖直调工具（API Key 仅从 ZHIQIAO_API_KEY 环境变量读取）。",
+        description="智桥公网开放 API 零第三方依赖直调工具（API Key 优先读环境变量，未设时自动读本机加密保险箱）。",
     )
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_SafeArgumentParser)
+
+    p_login = sub.add_parser("login", help="加密保存 API Key 至本机系统保险箱（默认校验余额，绝不明文落盘）")
+    p_login.add_argument("--cli", action="store_true", help="强制使用终端掩码输入（无桌面环境自动降级）")
+    p_login.add_argument("--skip-verify", action="store_true", help="跳过在线余额校验，仅做格式校验后直接加密保存")
+    p_login.add_argument("--timeout", type=float, default=15.0, help="在线校验超时秒数（默认 15s）")
+
+    sub.add_parser("logout", help="清除本机加密保险箱中保存的 API Key")
+
+    sub.add_parser("key-status", help="查看当前 API Key 来源、存储后端与脱敏掩码（严禁输出明文）")
 
     p_bal = sub.add_parser("balance", help="免费查询当前 API Key 归属账号的可用算力余额与本月用量")
     p_bal.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
@@ -924,12 +984,35 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _try_launch_setup_gui(*, skip_verify: bool = False) -> bool:
+    """尝试拉起仓库根目录 setup_key.py 弹窗；不可用或无桌面环境返回 False 以无感降级到 CLI。"""
+    repo_root = _SCRIPT_DIR.parents[2] if len(_SCRIPT_DIR.parents) >= 3 else None
+    setup_path = (repo_root / "setup_key.py") if repo_root else None
+    if not setup_path or not setup_path.is_file():
+        return False
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_zhiqiao_setup_key_gui", setup_path)
+        if not spec or not spec.loader:
+            return False
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        launch = getattr(mod, "launch_gui", None)
+        if callable(launch):
+            return bool(launch(skip_verify=skip_verify))
+    except Exception:
+        return False
+    return False
+
+
 def run_cli(
     argv: list[str] | None = None,
     *,
     opener: Callable[..., Any] = _NO_REDIRECT_OPENER,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
+    prompt_fn: Callable[[str], str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -937,6 +1020,109 @@ def run_cli(
     default_timeout = _read_env_float(
         "ZHIQIAO_TIMEOUT_SECONDS", "ZHIQIAO_OPEN_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS
     )
+
+    # 密钥管理子命令（无需预置 API Key）
+    if args.command == "key-status":
+        status = key_store.get_key_status()
+        if status["configured"]:
+            summary = f"已配置 API Key（{status['masked_key']}），来源：{status['source']}，存储后端：{status['backend_label']}。"
+        else:
+            summary = f"未配置 API Key（可用后端：{status['keystore_backend_label']}）。请运行 `python3 setup_key.py` 或 `zhiqiao_api.py login` 加密保存。"
+        if status.get("notice"):
+            summary = f"{summary} {status['notice']}"
+        return 0, {
+            "status_summary": summary,
+            "ok": True,
+            "operation": "key-status",
+            **status,
+        }
+
+    if args.command == "logout":
+        try:
+            removed = key_store.delete_api_key()
+        except key_store.KeyStoreError as exc:
+            return 1, CliError("keystore_error", "KEYSTORE_DELETE_FAILED", str(exc)).to_dict()
+        env_still_set = bool((os.getenv("ZHIQIAO_API_KEY") or os.getenv("ZHIQIAO_OPEN_API_KEY") or "").strip())
+        if removed:
+            summary = "已清除本机加密保险箱中保存的 API Key。"
+        else:
+            summary = "本机加密保险箱中未发现已保存的 API Key，无需清除。"
+        if env_still_set:
+            summary += "（注意：当前终端仍设置了环境变量 ZHIQIAO_API_KEY / ZHIQIAO_OPEN_API_KEY，需在终端手动取消。）"
+        return 0, {
+            "status_summary": summary,
+            "ok": True,
+            "operation": "logout",
+            "removed": removed,
+            "env_override": env_still_set,
+        }
+
+    if args.command == "login":
+        if not args.cli and prompt_fn is None:
+            if _try_launch_setup_gui(skip_verify=args.skip_verify):
+                status = key_store.get_key_status()
+                return 0, {
+                    "status_summary": (
+                        f"已通过图形窗口完成密钥配置（{status['masked_key']}，后端：{status['backend_label']}）。"
+                        if status["configured"]
+                        else "已关闭密钥配置窗口。"
+                    ),
+                    "ok": True,
+                    "operation": "login",
+                    "mode": "gui",
+                    **status,
+                }
+
+        ask = prompt_fn or getpass.getpass
+        raw_input_key: str | None = None
+        try:
+            raw_input_key = ask("请输入智桥 API Key（输入内容隐藏，需以 sk- 开头）：")
+        except (EOFError, KeyboardInterrupt):
+            return 1, CliError("cancelled", "LOGIN_CANCELLED", "已取消输入，未修改本机已保存的密钥。").to_dict()
+
+        try:
+            cleaned_key = key_store.validate_api_key(raw_input_key or "")
+            balance_data: dict[str, Any] | None = None
+            if not args.skip_verify:
+                balance_data = verify_api_key_balance(
+                    cleaned_key,
+                    timeout=args.timeout if args.timeout is not None else 15.0,
+                    opener=opener,
+                )
+            saved = key_store.save_api_key(cleaned_key)
+        except key_store.InvalidApiKeyError as exc:
+            return 1, CliError("invalid", "API_KEY_FORMAT_INVALID", str(exc)).to_dict(raw_input_key)
+        except CliError as exc:
+            err = exc.to_dict(raw_input_key)
+            err["operation"] = "login"
+            err["hint"] = "在线校验未通过，未覆盖本机已有有效密钥；如需离线保存可追加 --skip-verify。"
+            return 1, err
+        except key_store.KeyStoreError as exc:
+            return 1, CliError("keystore_error", "KEYSTORE_SAVE_FAILED", str(exc)).to_dict(raw_input_key)
+
+        summary_parts = [f"已加密保存 API Key（{saved['masked_key']}）至 {saved['backend_label']}"]
+        if balance_data is not None:
+            summary_parts.append(format_balance_brief(balance_data))
+        else:
+            summary_parts.append("已跳过在线余额校验")
+        summary = "完整完成：" + "；".join(summary_parts) + "。"
+        if saved.get("notice"):
+            summary += f" {saved['notice']}"
+        out_login: dict[str, Any] = {
+            "status_summary": summary,
+            "ok": True,
+            "operation": "login",
+            "mode": "cli",
+            "verified": not args.skip_verify,
+            "masked_key": saved["masked_key"],
+            "backend": saved["backend"],
+            "backend_label": saved["backend_label"],
+            "fallback": saved["fallback"],
+            "notice": saved["notice"],
+        }
+        if balance_data is not None:
+            out_login["balance"] = balance_data
+        return 0, out_login
 
     # 收费命令先过确认门，未传 --confirm 直接返回确认 JSON，不发任何请求。
     if args.command == "query-data":

@@ -84,25 +84,40 @@ async def test_bearer_auth_scheme_and_legacy_sk_zhiqiao_prefix() -> None:
     }
 
 
-def test_env_precedence_and_backward_compatibility(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_env_precedence_and_backward_compatibility(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from zhiqiao_open_mcp import key_store
+
     monkeypatch.delenv("ZHIQIAO_API_KEY", raising=False)
     monkeypatch.delenv("ZHIQIAO_OPEN_API_KEY", raising=False)
     monkeypatch.delenv("ZHIQIAO_BASE_URL", raising=False)
     monkeypatch.delenv("ZHIQIAO_OPEN_BASE_URL", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.setattr(key_store, "load_api_key_with_backend", lambda **_kw: (None, "windows_dpapi"))
 
-    with pytest.raises(ValueError, match="ZHIQIAO_API_KEY"):
+    with pytest.raises(ValueError, match="ZHIQIAO_API_KEY") as exc_missing:
         ZhiqiaoOpenClient()
+    assert "setup_key.py" in str(exc_missing.value)
 
-    # 仅设置旧环境变量时向下兼容
+    # 无环境变量时无感回退至本机系统加密保险箱
+    stored_key = "sk-test-" + "keystore_mcp_0001"
+    monkeypatch.setattr(key_store, "load_api_key_with_backend", lambda **_kw: (stored_key, "windows_dpapi"))
+    c_ks = ZhiqiaoOpenClient()
+    assert c_ks._api_key == stored_key
+
+    # 仅设置旧环境变量时向下兼容且优先于保险箱
     monkeypatch.setenv("ZHIQIAO_OPEN_API_KEY", LEGACY_API_KEY)
     monkeypatch.setenv("ZHIQIAO_OPEN_BASE_URL", "https://fallback.example.test/")
     c1 = ZhiqiaoOpenClient()
+    assert c1._api_key == LEGACY_API_KEY
     assert c1.base_url == "https://fallback.example.test"
 
     # 同时设置新旧环境变量时新变量优先
     monkeypatch.setenv("ZHIQIAO_API_KEY", API_KEY)
     monkeypatch.setenv("ZHIQIAO_BASE_URL", "https://primary.example.test/")
     c2 = ZhiqiaoOpenClient()
+    assert c2._api_key == API_KEY
     assert c2.base_url == "https://primary.example.test"
 
 

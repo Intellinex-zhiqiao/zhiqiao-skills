@@ -15,6 +15,8 @@ from typing import Any, Mapping
 
 import httpx
 
+from . import key_store
+
 DEFAULT_BASE_URL = "https://api.zhiqiaocaijing.com"
 TERMINAL_SUCCESS_STATES = {"succeeded", "completed", "partial"}
 TERMINAL_FAILURE_STATES = {"failed", "cancelled", "expired"}
@@ -248,7 +250,7 @@ class ZhiqiaoOpenClient:
 
     - 默认基址：`https://api.zhiqiaocaijing.com`（支持 `ZHIQIAO_BASE_URL` / `ZHIQIAO_OPEN_BASE_URL`）。
     - 默认鉴权头：`X-Api-Key: sk-...`（可选 `auth_scheme="bearer"` 发送 `Authorization: Bearer sk-...`）。
-    - API Key 环境变量优先读 `ZHIQIAO_API_KEY`，向下兼容 `ZHIQIAO_OPEN_API_KEY`；前缀要求 `sk-`。
+    - API Key 读取优先级：显式参数 > 环境变量 `ZHIQIAO_API_KEY` > 旧环境变量 `ZHIQIAO_OPEN_API_KEY` > 本机加密保险箱；前缀要求 `sk-`。
     """
 
     def __init__(
@@ -261,15 +263,16 @@ class ZhiqiaoOpenClient:
         poll: PollConfig | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self._api_key = (
-            api_key
-            or os.getenv("ZHIQIAO_API_KEY")
-            or os.getenv("ZHIQIAO_OPEN_API_KEY")
-        )
-        if not self._api_key:
-            raise ValueError("ZHIQIAO_API_KEY (or ZHIQIAO_OPEN_API_KEY) is required")
-        if not self._api_key.startswith(API_KEY_PREFIX):
-            raise ValueError("API key must start with sk-")
+        if api_key is not None and api_key != "":
+            resolved_key: str | None = api_key.strip()
+        else:
+            resolved_key, _, _ = key_store.resolve_api_key_with_source()
+        if not resolved_key:
+            raise ValueError(key_store.missing_api_key_guidance())
+        try:
+            self._api_key = key_store.validate_api_key(resolved_key)
+        except key_store.InvalidApiKeyError as exc:
+            raise ValueError(str(exc)) from None
 
         scheme = (
             auth_scheme

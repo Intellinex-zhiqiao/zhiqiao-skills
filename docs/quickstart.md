@@ -2,23 +2,30 @@
 
 > 智桥官网：[https://www.zhiqiaoai.com](https://www.zhiqiaoai.com)
 
-## 1. 克隆仓库并保存 API Key
+## 1. 获取 API Key 并加密保存
+
+1. 前往 **[智桥官网（www.zhiqiaoai.com）](https://www.zhiqiaoai.com)** 注册或登录，进入 **「我的」→「开发者 / API Key」**（直达 **[https://www.zhiqiaoai.com/developer/api-keys](https://www.zhiqiaoai.com/developer/api-keys)**）。
+2. 点击 **「新建 API Key」**，权限区可直接点击 **「Skill / MCP 推荐」**（一次精准配齐全部 8 个公开工具所需权限）或 **「一键全选」**（也支持「仅只读（不扣算力）」「量化投研」预设或按最小权限原则单独勾选），创建后完整密钥（以 `sk-` 开头）**仅显示一次**，关闭弹窗后无法找回，请立即点击「复制」。
+3. 克隆仓库并运行一行命令，弹出本地小窗口加密保存 Key（自动调用 Windows DPAPI / macOS Keychain / Linux Secret Service，**零明文落盘**）：
 
 ```bash
 git clone https://github.com/Intellinex-zhiqiao/zhiqiao-skills.git
 cd zhiqiao-skills
+
+# 桌面环境：弹出小窗口加密保存（推荐）
+python3 setup_key.py
+
+# 无桌面 / SSH / 容器环境：终端隐藏输入模式
+python3 setup_key.py --cli
+# 或使用内置 CLI：
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py login --cli
+
+# 查看凭据状态（仅展示脱敏掩码与存储后端） / 清除本地凭据
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py key-status
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py logout
 ```
 
-前往 [智桥官网](https://www.zhiqiaoai.com) 登录后，在开发者控制台创建按最小权限勾选的 API Key（以 `sk-` 开头）。将仓库根目录的 `.env.example` 复制为 `.env`，仅在本机填写：
-
-```dotenv
-ZHIQIAO_BASE_URL=https://api.zhiqiaocaijing.com
-ZHIQIAO_API_KEY=sk-REPLACE_ME
-```
-
-> 向下兼容：`ZHIQIAO_OPEN_BASE_URL` 与 `ZHIQIAO_OPEN_API_KEY` 仍可识别，优先读取 `ZHIQIAO_BASE_URL` / `ZHIQIAO_API_KEY`。
-
-不要把 `.env` 提交到版本控制，不要在聊天、日志或命令历史中打印明文 Key。
+> **环境变量优先覆盖（兼容模式）**：凭据读取顺序为 `ZHIQIAO_API_KEY` > `ZHIQIAO_OPEN_API_KEY` > 本机系统加密凭据库；`ZHIQIAO_BASE_URL`（兼容 `ZHIQIAO_OPEN_BASE_URL`）默认指向 `https://api.zhiqiaocaijing.com`。如需通过 `.env`（复制 `.env.example`）或环境变量显式覆盖，切勿将 `.env` 提交到版本控制，也不要在聊天、日志或命令历史中打印明文 Key。
 
 ## 2. 直接调用公网 API（零依赖 Skill 脚本 / 示例）
 
@@ -81,16 +88,15 @@ python -m venv .venv
 
 > 每次核心调用均在首行返回统一 `status_summary`（完整完成 / 部分完成 / 无可用数据 0 行扣 0 算力）与 `billing_summary`（`total_quota` / `search_quota` / `search_calls` / `balance_after`），调用收费工具前可先免费调用 `get_quota_balance` 核对余额。
 
-在支持 MCP 的客户端中配置 stdio 命令：
+在支持 MCP 的客户端中配置 stdio 命令（完成第 1 步加密保存 Key 后，**无需填写明文环境变量**即可直接运行）：
 
 ```json
 {
-  "command": "zhiqiao-open-mcp",
-  "env": {
-    "ZHIQIAO_API_KEY": "${env:ZHIQIAO_API_KEY}"
-  }
+  "command": "zhiqiao-open-mcp"
 }
 ```
+
+> 如需在特定客户端或 CI 中显式覆盖，仍 100% 兼容在 `env` 中传入 `"ZHIQIAO_API_KEY": "${env:ZHIQIAO_API_KEY}"`。
 
 收费工具默认拒绝执行。Agent 必须先展示完整参数与费用，再向用户发起第二次确认；仅在本次得到明确同意后才传 `require_confirm=true`。
 
