@@ -32,9 +32,20 @@ TEST_KEY = "sk-test-" + "unit_key_0001"
 
 
 class FakeResponse:
-    def __init__(self, payload: Any, status: int = 200) -> None:
+    def __init__(
+        self,
+        payload: Any = None,
+        status: int = 200,
+        *,
+        raw_bytes: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.status = status
-        self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.headers = headers or {}
+        if raw_bytes is not None:
+            self._raw = raw_bytes
+        else:
+            self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     def read(self) -> bytes:
         return self._raw
@@ -148,7 +159,7 @@ def test_get_extract_detail_and_bearer_fallback_env(monkeypatch: pytest.MonkeyPa
 @pytest.mark.parametrize(
     "argv, expected_op, expected_path",
     [
-        (["query-data", "--ids", "close,pe_ttm", "--start", "2025-01-01", "--end", "2025-01-10"], "query-data", "/quant/data/query/"),
+        (["query-data", "--ids", "30c51cfd8cc2fe09,3c37a33fc7959e45", "--start", "2025-01-01", "--end", "2025-01-10"], "query-data", "/quant/data/query/"),
         (["extract-data", "--query", "茅台收盘价"], "extract-data", "/zhiqiaoAgent/api/data/extract"),
         (["generate-report", "--query", "分析白酒行业"], "generate-report", "/zhiqiaoAgent/api/task/create"),
     ],
@@ -169,6 +180,9 @@ def test_billable_commands_refuse_without_confirm(argv: list[str], expected_op: 
     assert out["operation"] == expected_op
     assert out["path"] == expected_path
     assert "--confirm" in out["hint"]
+    assert "balance" in out["hint"]
+    if expected_op == "generate-report":
+        assert "联网搜索" in out["billing_notice"]
 
 
 def test_query_data_and_extract_data_with_confirm_and_idempotency(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -177,13 +191,34 @@ def test_query_data_and_extract_data_with_confirm_and_idempotency(monkeypatch: p
 
     def fake_opener(req, timeout=None):
         calls.append((req, timeout))
-        return FakeResponse({"data": {"rows": [{"val": 1}]}})
+        if "/quant/data/query/" in req.full_url:
+            return FakeResponse({
+                "statusCode": 200,
+                "data": {
+                    "columns": ["id", "name", "date", "code", "value"],
+                    "rows": [["30c51cfd8cc2fe09", "收盘价(不复权)", "2025-01-02", "600519", 1500.0]],
+                    "missing": [],
+                    "failed": [],
+                    "quota_cost": 2,
+                },
+            })
+        return FakeResponse({
+            "code": 0,
+            "message": "ok",
+            "data": {
+                "task_id": "ext_001",
+                "extract_id": "ext_001",
+                "truncated": False,
+                "groups": [{"group_idx": 0, "columns": ["code", "close"], "results": [{"code": "600519", "close": 1500.0}]}],
+                "meta": {"quota_charged": 1},
+            },
+        })
 
     code, out = cli.run_cli(
         [
             "query-data",
             "--ids",
-            "close,pe_ttm",
+            "30c51cfd8cc2fe09,3c37a33fc7959e45",
             "--start",
             "2025-01-02",
             "--end",
@@ -196,11 +231,13 @@ def test_query_data_and_extract_data_with_confirm_and_idempotency(monkeypatch: p
     )
     assert code == 0
     assert out["ok"] is True
+    assert "完整完成" in out["status_summary"]
+    assert out["billing_summary"]["total_quota"] == 2
     req0, _ = calls[0]
     assert req0.get_header("Idempotency-key")
     body0 = json.loads(req0.data.decode("utf-8"))
     assert body0 == {
-        "ids": ["close", "pe_ttm"],
+        "ids": ["30c51cfd8cc2fe09", "3c37a33fc7959e45"],
         "start": "2025-01-02",
         "end": "2025-01-10",
         "codes": ["600519.SH", "000858.SZ"],
@@ -225,6 +262,9 @@ def test_query_data_and_extract_data_with_confirm_and_idempotency(monkeypatch: p
     )
     assert code2 == 0
     assert out2["ok"] is True
+    assert "完整完成" in out2["status_summary"]
+    assert "ext_001" in out2["status_summary"]
+    assert out2["billing_summary"]["total_quota"] == 1
     req1, timeout1 = calls[1]
     assert timeout1 >= 70.0
     assert req1.get_header("Idempotency-key") == "fixed-key-001"
@@ -396,15 +436,25 @@ def test_request_timeout_classification(monkeypatch: pytest.MonkeyPatch) -> None
 def test_generate_report_poll_success_and_no_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
     calls: list[tuple[str, str]] = []
-    responses = [
-        FakeResponse({"task_id": "rep_001", "status": "pending"}),
+    status_responses = [
         FakeResponse({"task_id": "rep_001", "status": "executing"}),
-        FakeResponse({"task_id": "rep_001", "status": "completed", "final_result": "# 投研报告"}),
+        FakeResponse({
+            "task_id": "rep_001",
+            "status": "completed",
+            "final_result": "# 投研报告",
+            "quota_consumed": {"amount": 8, "search_quota": 0, "search_calls": 0, "remaining": 92},
+        }),
     ]
 
     def fake_opener(req, timeout=None):
         calls.append((req.get_method(), req.full_url))
-        return responses.pop(0)
+        if req.full_url.endswith("/zhiqiaoAgent/api/task/create"):
+            return FakeResponse({"task_id": "rep_001", "status": "pending"})
+        if "/zhiqiaoAgent/api/task/rep_001/status" in req.full_url:
+            return status_responses.pop(0)
+        if "/zhiqiaoAgent/api/reports" in req.full_url:
+            return FakeResponse([])
+        raise AssertionError(f"unexpected url: {req.full_url}")
 
     clock = [0.0]
 
@@ -434,7 +484,14 @@ def test_generate_report_poll_success_and_no_wait(monkeypatch: pytest.MonkeyPatc
     assert out["task_id"] == "rep_001"
     assert out["status"] == "completed"
     assert out["data"]["final_result"] == "# 投研报告"
-    assert [m for m, _ in calls] == ["POST", "GET", "GET"]
+    assert "完整完成" in out["status_summary"]
+    assert out["billing_summary"] == {
+        "total_quota": 8,
+        "search_quota": 0,
+        "search_calls": 0,
+        "balance_after": 92,
+    }
+    assert [m for m, _ in calls[:3]] == ["POST", "GET", "GET"]
 
     # --no-wait 仅创建不轮询
     no_wait_calls: list[str] = []
@@ -587,3 +644,268 @@ def test_scan_secrets_allows_public_security_email_and_blocks_internal_domain() 
     internal_hits = scan_secrets.scan_text("https://" + "gitlab" + ".zhiqiaoai.com/group/repo", "doc.md")
     assert any("internal domain" in hit for hit in internal_hits)
     assert scan_secrets.scan() == []
+
+
+def test_balance_command_free_and_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+    seen: list[str] = []
+
+    def fake_opener(req, timeout=None):
+        seen.append(f"{req.get_method()} {req.full_url}")
+        return FakeResponse({
+            "code": 0,
+            "data": {
+                "remaining_quota": 320,
+                "monthly_limit": 500,
+                "monthly_used": 180,
+                "plan_name": "专业版",
+                "vip_level": 2,
+                "api_key_quota_limit": 5,
+                "api_key_quota_used": 2,
+                "as_of": 1765353600,
+            },
+        })
+
+    code, out = cli.run_cli(["balance"], opener=fake_opener)
+    assert code == 0
+    assert out["ok"] is True
+    assert list(out.keys())[0] == "status_summary"
+    assert "320" in out["status_summary"]
+    assert "180/500" in out["status_summary"]
+    assert out["data"]["plan_name"] == "专业版"
+    assert seen == ["GET https://api.zhiqiaocaijing.com/vip/open/balance"]
+
+
+def test_list_catalog_filter_params_and_examples(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+    urls: list[str] = []
+
+    def fake_opener(req, timeout=None):
+        urls.append(req.full_url)
+        return FakeResponse({
+            "statusCode": 200,
+            "data": {
+                "items": [
+                    {"id6": "30c51cfd8cc2fe09", "name": "收盘价(不复权)", "stype": "microscopic"},
+                ]
+            },
+        })
+
+    code, out = cli.run_cli(
+        ["list-catalog", "--keyword", "收盘价", "--category", "行情技术", "--stype", "microscopic", "--limit", "5"],
+        opener=fake_opener,
+    )
+    assert code == 0
+    assert "30c51cfd8cc2fe09" in out["status_summary"]
+    assert "30c51cfd8cc2fe09" in out["query_example"]
+    assert "600519.SH" in out["code_format_hint"]
+    assert "keyword=" in urls[0] and "category=" in urls[0] and "stype=microscopic" in urls[0] and "limit=5" in urls[0]
+
+
+def test_query_data_invalid_id_close_zero_rows_and_partial_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+
+    def fake_opener_invalid(req, timeout=None):
+        return FakeResponse({
+            "statusCode": 200,
+            "data": {
+                "columns": ["id", "name", "date", "code", "value"],
+                "rows": [],
+                "missing": [],
+                "failed": [{"id": "close", "name": "", "reason": "库内无此数据ID", "pending": False}],
+                "quota_cost": 0,
+            },
+        })
+
+    code, out = cli.run_cli(
+        ["query-data", "--ids", "close", "--start", "2025-01-02", "--end", "2025-01-05", "--codes", "600519.SH", "--confirm"],
+        opener=fake_opener_invalid,
+    )
+    assert code == 0
+    assert "没有找到指标 close" in out["status_summary"]
+    assert "0 行" in out["status_summary"]
+    assert "0 算力" in out["status_summary"]
+    assert "list-catalog --keyword 收盘价" in out["status_summary"]
+    assert out["billing_summary"]["total_quota"] == 0
+
+    def fake_opener_zero_charged(req, timeout=None):
+        return FakeResponse({
+            "statusCode": 200,
+            "data": {
+                "columns": ["id", "name", "date", "code", "value"],
+                "rows": [],
+                "missing": [{"id": "30c51cfd8cc2fe09", "name": "收盘价(不复权)", "ranges": ["2025-01-01"]}],
+                "failed": [],
+                "quota_cost": 2,
+            },
+        })
+
+    code2, out2 = cli.run_cli(
+        ["query-data", "--ids", "30c51cfd8cc2fe09", "--start", "2025-01-01", "--end", "2025-01-01", "--codes", "600519.SH", "--confirm"],
+        opener=fake_opener_zero_charged,
+    )
+    assert code2 == 0
+    assert "实扣 2 算力" in out2["status_summary"]
+
+
+def test_generate_report_auto_hydrates_cards_and_one_step_export(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+    monkeypatch.chdir(tmp_path)
+    create_bodies: list[dict[str, Any]] = []
+
+    def fake_opener(req, timeout=None):
+        if req.full_url.endswith("/zhiqiaoAgent/api/task/create"):
+            create_bodies.append(json.loads(req.data.decode("utf-8")))
+            return FakeResponse({"task_id": "tsk_exp_1", "status": "pending"})
+        if "/zhiqiaoAgent/api/task/tsk_exp_1/status" in req.full_url:
+            return FakeResponse({
+                "task_id": "tsk_exp_1",
+                "status": "completed",
+                "final_result": "# 简版正文",
+                "quota_consumed": {"amount": 12, "search_quota": 3, "search_calls": 2, "remaining": 88},
+            })
+        if "/zhiqiaoAgent/api/reports?limit=20" in req.full_url:
+            return FakeResponse([{"report_id": "rpt_888", "task_id": "tsk_exp_1"}])
+        if req.full_url.endswith("/zhiqiaoAgent/api/reports/rpt_888"):
+            return FakeResponse({
+                "report_id": "rpt_888",
+                "final_result": "# 完整研报\n\n[[CARD:1]]\n\n[[CARD:2]]\n\n[[CARD:99]]",
+                "cards": [
+                    {"id": 1, "type": "table", "title": "核心估值", "columns": ["股票", "PE"], "rows": [["茅台", "22.5"]]},
+                    {"id": 2, "type": "kpi", "title": "关键指标", "items": [{"label": "ROE", "value": "31%", "delta": "+1.2%"}]},
+                ],
+            })
+        if req.full_url.endswith("/zhiqiaoAgent/api/reports/rpt_888/pdf"):
+            return FakeResponse(raw_bytes=b"%PDF-1.7\n%mock pdf content\n")
+        raise AssertionError(f"unexpected url: {req.full_url}")
+
+    code, out = cli.run_cli(
+        [
+            "generate-report",
+            "--query",
+            "分析茅台",
+            "--export-format",
+            "pdf",
+            "--output-path",
+            "out/report.pdf",
+            "--confirm",
+        ],
+        opener=fake_opener,
+        sleep_fn=lambda _: None,
+        monotonic_fn=lambda: 0.0,
+    )
+    assert code == 0
+    assert create_bodies == [{"query": "分析茅台", "speed_mode": "normal", "enable_search": True}]
+    assert out["report_id"] == "rpt_888"
+    assert "[[CARD:" not in out["data"]["final_result"]
+    assert "| 股票 | PE |" in out["data"]["final_result"]
+    assert "| ROE | 31% | +1.2% |" in out["data"]["final_result"]
+    assert len(out["data"]["cards"]) == 2
+    assert out["billing_summary"] == {
+        "total_quota": 12,
+        "search_quota": 3,
+        "search_calls": 2,
+        "balance_after": 88,
+    }
+    assert "联网搜索 3 算力/2 次" in out["status_summary"]
+    pdf_file = tmp_path / "out/report.pdf"
+    assert pdf_file.exists() and pdf_file.read_bytes().startswith(b"%PDF-")
+
+
+def test_export_report_pdf_docx_markdown_and_security_guards(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+    monkeypatch.chdir(tmp_path)
+
+    def fake_opener(req, timeout=None):
+        if req.full_url.endswith("/pdf"):
+            return FakeResponse(raw_bytes=b"%PDF-1.4\nbody")
+        if req.full_url.endswith("/docx"):
+            return FakeResponse(raw_bytes=b"PK\x03\x04docx-bytes")
+        if req.full_url.endswith("/rpt_md1"):
+            return FakeResponse({
+                "report_id": "rpt_md1",
+                "final_result": "# 标题\n\n[[CARD:0]]",
+                "cards": [{"type": "kv", "title": "概况", "items": [{"k": "评级", "v": "买入"}]}],
+            })
+        raise AssertionError(f"unexpected url: {req.full_url}")
+
+    c_pdf, o_pdf = cli.run_cli(["export-report", "--report-id", "rpt_pdf1", "--format", "pdf", "--output", "a.pdf"], opener=fake_opener)
+    assert c_pdf == 0 and o_pdf["bytes_written"] == len(b"%PDF-1.4\nbody")
+    c_docx, o_docx = cli.run_cli(["export-report", "--report-id", "rpt_doc1", "--format", "docx", "--output", "b.docx"], opener=fake_opener)
+    assert c_docx == 0 and (tmp_path / "b.docx").read_bytes().startswith(b"PK\x03\x04")
+    c_md, o_md = cli.run_cli(["export-report", "--report-id", "rpt_md1", "--format", "markdown", "--output", "c.md"], opener=fake_opener)
+    assert c_md == 0 and "| 评级 | 买入 |" in (tmp_path / "c.md").read_text(encoding="utf-8")
+
+    # 魔数错误拒绝落盘
+    def bad_pdf_opener(req, timeout=None):
+        return FakeResponse(raw_bytes=b"<html>not a pdf</html>")
+
+    c_bad, o_bad = cli.run_cli(["export-report", "--report-id", "rpt_bad", "--format", "pdf", "--output", "bad.pdf"], opener=bad_pdf_opener)
+    assert c_bad == 1 and o_bad["code"] == "INVALID_EXPORT_CONTENT"
+    assert not (tmp_path / "bad.pdf").exists()
+
+    # 路径穿越 / 驱动器相对路径 / 尾斜杠 / 已有目录 / 扩展名不匹配 / 非法 report_id 均拒绝且不发网络请求
+    def never_opener(req, timeout=None):
+        raise AssertionError("should not make network call")
+
+    (tmp_path / "dir.pdf").mkdir()
+    for bad_out in ("../escape.pdf", "C:" + "escape.pdf", "out.pdf/", "dir.pdf", "bad\n.pdf"):
+        c_tr, o_tr = cli.run_cli(["export-report", "--report-id", "rpt_1", "--format", "pdf", "--output", bad_out], opener=never_opener)
+        assert c_tr == 1 and o_tr["category"] == "validation_error", (bad_out, o_tr)
+
+    c_ext, o_ext = cli.run_cli(["export-report", "--report-id", "rpt_1", "--format", "pdf", "--output", "wrong.txt"], opener=never_opener)
+    assert c_ext == 1 and o_ext["code"] == "INVALID_OUTPUT_EXTENSION"
+
+    for bad_rid in ("../evil", "rpt_1\r\n", "rpt%2f1", "%2e%2e", "a/b", "a\\b"):
+        c_rid, o_rid = cli.run_cli(["export-report", "--report-id", bad_rid, "--format", "pdf", "--output", "ok.pdf"], opener=never_opener)
+        assert c_rid == 1 and o_rid["code"] == "INVALID_REPORT_ID", (bad_rid, o_rid)
+
+    # 3xx 重定向拦截（防 API Key 外泄）
+    def redir_opener(req, timeout=None):
+        raise _make_http_error(307, {"detail": "redirect"})
+
+    c_rd, o_rd = cli.run_cli(["export-report", "--report-id", "rpt_1", "--format", "pdf", "--output", "redir.pdf"], opener=redir_opener)
+    assert c_rd == 1 and o_rd["category"] == "redirect_blocked"
+    assert not (tmp_path / "redir.pdf").exists()
+
+    # 符号链接逃逸拒绝（通过模拟 is_symlink 兼容无管理员权限的 Windows 环境）
+    orig_is_symlink = Path.is_symlink
+
+    def fake_is_symlink(self: Path) -> bool:
+        if self.name == "sym_dir":
+            return True
+        return orig_is_symlink(self)
+
+    (tmp_path / "sym_dir").mkdir()
+    monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+    c_sym, o_sym = cli.run_cli(["export-report", "--report-id", "rpt_1", "--format", "pdf", "--output", "sym_dir/out.pdf"], opener=never_opener)
+    assert c_sym == 1 and o_sym["code"] == "SYMLINK_PATH_BLOCKED"
+
+
+def test_generate_report_partial_status_and_crlf_card_expansion(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+    monkeypatch.chdir(tmp_path)
+
+    def fake_opener(req, timeout=None):
+        if req.full_url.endswith("/zhiqiaoAgent/api/task/create"):
+            return FakeResponse({"task_id": "tsk_p2", "status": "pending"})
+        if "/zhiqiaoAgent/api/task/tsk_p2/status" in req.full_url:
+            return FakeResponse({"task_id": "tsk_p2", "status": "partial", "report_id": "rpt_p2", "final_result": ""})
+        if req.full_url.endswith("/zhiqiaoAgent/api/reports/rpt_p2"):
+            return FakeResponse({
+                "report_id": "rpt_p2",
+                "content": "# 局部研报\r\n\r\n[[CARD:1]]",
+                "cards": [{"id": 1, "type": "table", "title": "摘要表", "columns": ["指标", "值"], "rows": [["PE", "15"]]}],
+            })
+        raise AssertionError(f"unexpected url: {req.full_url}")
+
+    code, out = cli.run_cli(
+        ["generate-report", "--query", "测试 partial", "--export-format", "markdown", "--output-path", "p2.md", "--confirm"],
+        opener=fake_opener,
+        sleep_fn=lambda _: None,
+        monotonic_fn=lambda: 0.0,
+    )
+    assert code == 0
+    assert "部分完成" in out["status_summary"]
+    assert "| PE | 15 |" in out["data"]["final_result"]
+    assert "| PE | 15 |" in (tmp_path / "p2.md").read_text(encoding="utf-8")

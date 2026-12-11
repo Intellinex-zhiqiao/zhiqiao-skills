@@ -12,6 +12,7 @@ servers:
   - url: https://api.zhiqiaocaijing.com
     description: Zhiqiao Public API
 tags:
+  - name: Account
   - name: DataExtract
   - name: Data
   - name: Strategies
@@ -35,6 +36,23 @@ security:
   - ApiKeyHeader: []
   - ApiKeyBearer: []
 paths:
+  /vip/open/balance:
+    get:
+      tags: [Account]
+      operationId: getQuotaBalance
+      summary: 查询当前 API Key 归属账号的算力余额与额度明细
+      description: 免费只读接口（0 算力消耗）；返回当前可用算力、月度额度、会员等级及当前 API Key 额度使用情况。
+      x-availability: available
+      x-required-scopes: []
+      responses:
+        '200':
+          description: 算力余额与额度明细
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuotaBalanceEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
   /zhiqiaoAgent/api/data/extract:
     post:
       tags: [DataExtract]
@@ -67,7 +85,7 @@ paths:
       tags: [DataExtract]
       operationId: getExtractDetail
       summary: 分页查询 extract_data 产出的大表明细
-      description: 免费只读接口；强校验任务归属当前 API Key 对应用户。
+      description: 免费只读接口（0 额外算力）；强校验任务归属当前 API Key 对应用户。
       x-availability: available
       x-required-scopes: [data:factor:read, ai:report:run, ai:report:read]
       parameters:
@@ -103,13 +121,36 @@ paths:
     get:
       tags: [Data]
       operationId: listDataCatalog
-      summary: 获取因子库一级数据大类清单
-      description: 只返回大类名称与条数；免费只读。
+      summary: 获取因子库一级数据大类或按关键词检索公开指标 id6
+      description: |
+        免费只读接口（0 算力消耗）。
+        不传过滤参数时返回一级数据大类名称与条数；传入 `keyword`、`category`、`stype`、`limit` 时按条件检索公开指标 `id6`（16 位十六进制，如 `30c51cfd8cc2fe09` 收盘价、`3c37a33fc7959e45` 上证50 PE_TTM）、代码格式与可执行查询样例。
       x-availability: available
       x-required-scopes: [data:factor:read]
+      parameters:
+        - name: keyword
+          in: query
+          required: false
+          description: 中文或英文指标关键词（如「收盘价」「PE_TTM」）
+          schema: {type: string}
+        - name: category
+          in: query
+          required: false
+          description: 按一级数据大类名称过滤
+          schema: {type: string}
+        - name: stype
+          in: query
+          required: false
+          description: 按标的类型过滤（如 stock、index）
+          schema: {type: string}
+        - name: limit
+          in: query
+          required: false
+          description: 返回条数上限（默认 20）
+          schema: {type: integer, minimum: 1, maximum: 200, default: 20}
       responses:
         '200':
-          description: 数据大类清单
+          description: 数据大类清单或指标检索结果
           content:
             application/json:
               schema:
@@ -120,9 +161,10 @@ paths:
     post:
       tags: [Data]
       operationId: queryData
-      summary: 按指标 ID 批量查询因子库时序
+      summary: 按真实 16 位指标 id6 批量查询因子库时序
       description: |
-        收费操作：按查询规模阶梯扣算力（起步 2 算力，全失败自动退还）。
+        收费操作：按查询规模阶梯扣算力（起步 2 算力；全失败/无效指标 0 行自动退还，扣 0 算力）。
+        `ids` 须传入通过 `GET /quant/data/catalog/?keyword=...` 检索到的真实 16 位 `id6`（如 `30c51cfd8cc2fe09` 收盘价、`3c37a33fc7959e45` 上证50 PE_TTM）。
         单次区间（含首尾）最多 30 天、ids 最多 10 个、codes 最多 20 个。
       x-availability: available
       x-required-scopes: [data:factor:read]
@@ -173,7 +215,10 @@ paths:
       tags: [Analysis]
       operationId: createAnalysisTask
       summary: 创建 AI 投研分析报告任务
-      description: 收费操作；创建异步任务并返回 `task_id`，需轮询 `/zhiqiaoAgent/api/task/{task_id}/status`。
+      description: |
+        收费操作；创建异步任务并返回 `task_id`，需轮询 `/zhiqiaoAgent/api/task/{task_id}/status`。
+        若开启 `enable_search=true`，将按实际联网搜索次数额外扣除联网搜索算力。
+        任务完成后可免费调用 `/zhiqiaoAgent/api/reports/{report_id}` 将 `[[CARD:n]]` 展开为真实 Markdown 表格，或调用 `/pdf` / `/docx` 免费导出文件。
       x-availability: available
       x-required-scopes: [ai:report:run]
       requestBody:
@@ -235,8 +280,9 @@ paths:
   /zhiqiaoAgent/api/reports/{report_id}:
     get:
       tags: [Analysis]
-      operationId: getReport
-      summary: 获取单份历史分析报告正文
+      operationId: getReportDetail
+      summary: 获取单份历史分析报告正文与结构化卡片
+      description: 免费只读接口（0 额外算力）；返回 `final_result`、`cards` 等，客户端可将 `[[CARD:n]]` 锚点自动转换为真实 Markdown 表格。
       x-availability: available
       x-required-scopes: [ai:report:read]
       parameters:
@@ -246,12 +292,58 @@ paths:
           schema: {type: string}
       responses:
         '200':
-          description: 报告完整记录
+          description: 报告完整记录（含 `final_result` 与 `cards`）
           content:
             application/json:
               schema:
                 type: object
                 additionalProperties: true
+        default:
+          $ref: '#/components/responses/Error'
+  /zhiqiaoAgent/api/reports/{report_id}/pdf:
+    get:
+      tags: [Analysis]
+      operationId: exportReportPdf
+      summary: 免费导出单份分析报告为 PDF 二进制流
+      description: 免费只读接口（0 额外算力）；返回 `application/pdf` 二进制文件流（`%PDF-` 魔数），仅允许访问当前 API Key 归属用户的报告。
+      x-availability: available
+      x-required-scopes: [ai:report:read]
+      parameters:
+        - name: report_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: PDF 二进制文件流
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        default:
+          $ref: '#/components/responses/Error'
+  /zhiqiaoAgent/api/reports/{report_id}/docx:
+    get:
+      tags: [Analysis]
+      operationId: exportReportDocx
+      summary: 免费导出单份分析报告为 DOCX 二进制流
+      description: 免费只读接口（0 额外算力）；返回 Word OOXML 二进制文件流，仅允许访问当前 API Key 归属用户的报告。
+      x-availability: available
+      x-required-scopes: [ai:report:read]
+      parameters:
+        - name: report_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: DOCX 二进制文件流
+          content:
+            application/vnd.openxmlformats-officedocument.wordprocessingml.document:
+              schema:
+                type: string
+                format: binary
         default:
           $ref: '#/components/responses/Error'
   /quant/selection/create/:
@@ -523,6 +615,23 @@ components:
         - ml:task:run
         - user:watchlist:read
         - user:watchlist:write
+    QuotaBalanceEnvelope:
+      type: object
+      required: [code, data]
+      properties:
+        code: {type: integer}
+        data:
+          type: object
+          required: [remaining_quota, monthly_used, monthly_limit, plan_name, vip_level, api_key_quota_used, api_key_quota_limit, as_of]
+          properties:
+            remaining_quota: {type: integer, description: 当前剩余可用算力}
+            monthly_used: {type: integer, description: 本月已用算力}
+            monthly_limit: {type: integer, description: 本月总额度}
+            plan_name: {type: string, description: 会员方案名称}
+            vip_level: {type: integer, description: 会员等级}
+            api_key_quota_used: {type: integer, description: 当前 API Key 已用算力}
+            api_key_quota_limit: {type: integer, description: 当前 API Key 算力上限}
+            as_of: {type: integer, description: 统计时间戳（秒）}
     DataExtractRequest:
       type: object
       required: [query]
@@ -603,7 +712,7 @@ components:
         statusCode: {type: integer}
         data:
           type: object
-          required: [categories]
+          additionalProperties: true
           properties:
             categories:
               type: array
@@ -613,6 +722,12 @@ components:
                 properties:
                   category: {type: string}
                   count: {type: integer}
+            items:
+              type: array
+              description: 按条件检索时返回的公开指标明细（含 16 位 id6、代码格式与可执行样例）
+              items:
+                type: object
+                additionalProperties: true
     DataQueryRequest:
       type: object
       required: [ids, start, end]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -14,6 +15,10 @@ from zhiqiao_open_mcp.client import (
     JobTimeoutError,
     PollConfig,
     ZhiqiaoOpenClient,
+    build_billing_summary,
+    expand_report_cards,
+    validate_export_path,
+    validate_report_id,
 )
 
 # 测试用占位 Key（sk-test- 前缀，符合 scan_secrets 白名单）。
@@ -353,15 +358,33 @@ async def test_poll_job_raises_on_failed_and_timeout() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_tools_end_to_end_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_mcp_tools_end_to_end_mocked(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from zhiqiao_open_mcp import server
 
+    monkeypatch.chdir(tmp_path)
     calls: list[tuple[str, str, dict | None, str | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content) if request.content else None
         calls.append((request.method, request.url.path, body, request.headers.get("Idempotency-Key")))
         path = request.url.path
+        if path == "/vip/open/balance":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "remaining_quota": 250,
+                        "monthly_limit": 500,
+                        "monthly_used": 250,
+                        "plan_name": "专业版",
+                        "vip_level": 2,
+                        "api_key_quota_limit": 5,
+                        "api_key_quota_used": 1,
+                        "as_of": 1765353600,
+                    },
+                },
+            )
         if path == "/zhiqiaoAgent/api/data/extract":
             return httpx.Response(
                 200,
@@ -370,6 +393,7 @@ async def test_mcp_tools_end_to_end_mocked(monkeypatch: pytest.MonkeyPatch) -> N
                     "message": "ok",
                     "data": {
                         "task_id": "ext_20261208_abc123",
+                        "extract_id": "ext_20261208_abc123",
                         "as_of_date": "2026-12-08",
                         "truncated": False,
                         "groups": [{"group_idx": 0, "columns": ["code", "close"], "results": [{"code": "600519", "close": 1500.0}]}],
@@ -391,61 +415,245 @@ async def test_mcp_tools_end_to_end_mocked(monkeypatch: pytest.MonkeyPatch) -> N
                 },
             )
         if path == "/quant/data/catalog/":
+            if request.url.params.get("keyword"):
+                return httpx.Response(
+                    200,
+                    json={"statusCode": 200, "data": {"items": [{"id6": "30c51cfd8cc2fe09", "name": "收盘价(不复权)"}]}},
+                )
             return httpx.Response(200, json={"statusCode": 200, "data": {"categories": [{"category": "行情", "count": 42}]}})
         if path == "/quant/listStrategiesBySession/":
             return httpx.Response(200, json={"statusCode": 200, "data": [{"id501": "s1", "name": "策略A"}]})
         if path == "/quant/data/query/":
+            if body and body.get("ids") == ["close"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "statusCode": 200,
+                        "data": {
+                            "columns": ["id", "name", "date", "code", "value"],
+                            "rows": [],
+                            "missing": [],
+                            "failed": [{"id": "close", "name": "", "reason": "库内无此数据ID", "pending": False}],
+                            "quota_cost": 0,
+                        },
+                    },
+                )
             return httpx.Response(
                 200,
-                json={"statusCode": 200, "data": {"columns": ["id", "name", "date", "code", "value"], "rows": [], "missing": [], "failed": []}},
+                json={
+                    "statusCode": 200,
+                    "data": {
+                        "columns": ["id", "name", "date", "code", "value"],
+                        "rows": [["30c51cfd8cc2fe09", "收盘价(不复权)", "2026-12-08", "600519", 1500.0]],
+                        "missing": [],
+                        "failed": [],
+                        "quota_cost": 2,
+                    },
+                },
             )
         if path == "/zhiqiaoAgent/api/task/create":
             return httpx.Response(200, json={"task_id": "tsk_9", "status": "pending", "query": "分析茅台"})
         if path == "/zhiqiaoAgent/api/task/tsk_9/status":
-            return httpx.Response(200, json={"task_id": "tsk_9", "status": "completed", "final_result": "报告正文"})
+            return httpx.Response(
+                200,
+                json={
+                    "task_id": "tsk_9",
+                    "status": "completed",
+                    "final_result": "报告正文",
+                    "quota_consumed": {"amount": 10, "search_quota": 2, "search_calls": 1, "remaining": 240},
+                },
+            )
+        if path == "/zhiqiaoAgent/api/reports":
+            return httpx.Response(200, json=[{"report_id": "rpt_9", "task_id": "tsk_9"}])
+        if path == "/zhiqiaoAgent/api/reports/rpt_9":
+            return httpx.Response(
+                200,
+                json={
+                    "report_id": "rpt_9",
+                    "final_result": "# 茅台研报\n\n[[CARD:1]]",
+                    "cards": [{"id": 1, "type": "table", "title": "财务概览", "columns": ["年度", "营收"], "rows": [["2025", "1700亿"]]}],
+                },
+            )
+        if path == "/zhiqiaoAgent/api/reports/rpt_9/pdf":
+            return httpx.Response(200, content=b"%PDF-1.7\nmock", headers={"Content-Type": "application/pdf"})
+        if path == "/zhiqiaoAgent/api/reports/rpt_9/docx":
+            return httpx.Response(200, content=b"PK\x03\x04mock", headers={"Content-Type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"})
         raise AssertionError(f"unexpected path: {path}")
 
     async with make_client(handler) as client:
         monkeypatch.setattr(server, "gateway", lambda: client)
 
-        # 收费工具未确认不得出站
-        with pytest.raises(ConfirmationRequiredError):
+        # 收费工具未确认不得出站，且提示可先查余额/联网搜索扣费
+        with pytest.raises(ConfirmationRequiredError, match="get_quota_balance"):
             await server.extract_data(query="贵州茅台最新收盘价", require_confirm=False)
-        with pytest.raises(ConfirmationRequiredError):
-            await server.query_data(ids=["id_1"], start="2026-12-01", end="2026-12-08", require_confirm=False)
-        with pytest.raises(ConfirmationRequiredError):
-            await server.generate_analysis_report(query="分析茅台", require_confirm=False)
+        with pytest.raises(ConfirmationRequiredError, match="get_quota_balance"):
+            await server.query_data(ids=["30c51cfd8cc2fe09"], start="2026-12-01", end="2026-12-08", require_confirm=False)
+        with pytest.raises(ConfirmationRequiredError, match="联网搜索"):
+            await server.generate_analysis_report(query="分析茅台", enable_search=True, require_confirm=False)
         assert calls == []
 
-        # 1. extract_data（显式透传 idempotency_key）
+        # 1. get_quota_balance（免费）
+        bal = await server.get_quota_balance()
+        assert bal["remaining_quota"] == 250
+        assert "250" in bal["status_summary"]
+
+        # 2. extract_data（显式透传 idempotency_key）
         ext = await server.extract_data(
             query="贵州茅台最新收盘价", max_rows=5, idempotency_key="idem-ext-1", require_confirm=True
         )
         assert ext["task_id"] == "ext_20261208_abc123"
+        assert "完整完成" in ext["status_summary"]
+        assert ext["billing_summary"]["total_quota"] == 1
         assert calls[-1] == ("POST", "/zhiqiaoAgent/api/data/extract", {"query": "贵州茅台最新收盘价", "max_rows": 5}, "idem-ext-1")
 
-        # 1b. extract_data（不传 idempotency_key 时自动生成非空 Idempotency-Key）
+        # 2b. extract_data（不传 idempotency_key 时自动生成非空 Idempotency-Key）
         await server.extract_data(query="贵州茅台最新收盘价", require_confirm=True)
         assert calls[-1][3] and len(calls[-1][3]) >= 16
 
-        # 2. get_extract_detail
-        detail = await server.get_extract_detail(task_id="ext_20261208_abc123", item_key="g0_r0")
+        # 3. get_extract_detail（支持 extract_id 与旧 task_id 别名）
+        detail = await server.get_extract_detail(extract_id="ext_20261208_abc123", item_key="g0_r0")
         assert detail["total_rows"] == 1
+        detail_legacy = await server.get_extract_detail(task_id="ext_20261208_abc123", item_key="g0_r0")
+        assert detail_legacy["total_rows"] == 1
 
-        # 3. list_data_catalog
+        # 4. list_data_catalog（无过滤与带 keyword 过滤）
         cat = await server.list_data_catalog()
         assert cat["categories"][0]["count"] == 42
+        cat_kw = await server.list_data_catalog(keyword="收盘价", limit=5)
+        assert "30c51cfd8cc2fe09" in cat_kw["status_summary"]
 
-        # 4. list_strategies
+        # 5. list_strategies
         strats = await server.list_strategies()
         assert strats["result"][0]["id501"] == "s1"
 
-        # 5. query_data
-        qd = await server.query_data(ids=["id_1"], start="2026-12-01", end="2026-12-08", codes=["600519"], require_confirm=True)
-        assert qd["columns"] == ["id", "name", "date", "code", "value"]
+        # 6. query_data（有效真实 id6 + 无效 ID close 负例）
+        qd = await server.query_data(ids=["30c51cfd8cc2fe09"], start="2026-12-01", end="2026-12-08", codes=["600519"], require_confirm=True)
+        assert "完整完成" in qd["status_summary"]
+        assert qd["billing_summary"]["total_quota"] == 2
+        qd_bad = await server.query_data(ids=["close"], start="2026-12-01", end="2026-12-08", codes=["600519"], require_confirm=True)
+        assert "没有找到指标 close" in qd_bad["status_summary"]
+        assert qd_bad["billing_summary"]["total_quota"] == 0
 
-        # 6. generate_analysis_report
-        rpt = await server.generate_analysis_report(query="分析茅台", speed_mode="fast", require_confirm=True)
+        # 7. generate_analysis_report（自动展开 [[CARD:1]] + 一步落盘且不把 export 参数发给 /task/create）
+        rpt = await server.generate_analysis_report(
+            query="分析茅台",
+            speed_mode="fast",
+            require_confirm=True,
+            export_format="pdf",
+            output_path="out/mt.pdf",
+        )
         assert rpt["task_id"] == "tsk_9"
-        assert rpt["status"] == "completed"
-        assert rpt["final_result"] == "报告正文"
+        assert rpt["report_id"] == "rpt_9"
+        assert "[[CARD:" not in rpt["final_result"]
+        assert "| 年度 | 营收 |" in rpt["final_result"]
+        assert rpt["billing_summary"] == {"total_quota": 10, "search_quota": 2, "search_calls": 1, "balance_after": 240}
+        assert (tmp_path / "out/mt.pdf").read_bytes().startswith(b"%PDF-")
+        create_call = [c for c in calls if c[1] == "/zhiqiaoAgent/api/task/create"][-1]
+        assert create_call[2] == {"query": "分析茅台", "speed_mode": "fast", "enable_search": True}
+
+        # 8. export_report（docx & markdown）
+        exp_docx = await server.export_report(report_id="rpt_9", format="docx", output_path="mt.docx")
+        assert exp_docx["bytes_written"] == len(b"PK\x03\x04mock")
+        exp_md = await server.export_report(report_id="rpt_9", format="markdown", output_path="mt.md")
+        assert "| 2025 | 1700亿 |" in (tmp_path / "mt.md").read_text(encoding="utf-8")
+        assert "0 额外算力" in exp_md["status_summary"]
+
+
+def test_expand_report_cards_and_billing_summary_helpers() -> None:
+    md = "开头\r\n\r\n[[CARD:1]]\r\n\r\n[[CARD:2]]\r\n\r\n[[CARD:3]]\r\n\r\n[[CARD:99]]"
+    cards = [
+        {"id": 1, "type": "pie", "title": "收入结构", "items": [{"k": "茅台酒", "v": "85%"}]},
+        {"id": 2, "type": "timeline", "title": "大事记", "items": [{"date": "2026-01", "title": "发布财报", "desc": "超预期"}]},
+        {"id": 3, "type": "line", "title": "趋势", "x_labels": ["Q1", "Q2"], "series": [{"name": "净利", "values": [10, 12]}]},
+    ]
+    out, count = expand_report_cards(md, cards)
+    assert count == 3
+    assert "[[CARD:" not in out
+    assert "| 茅台酒 | 85% |" in out
+    assert "| 2026-01 | 发布财报 | 超预期 |" in out
+    assert "| Q1 | 10 |" in out
+
+    b = build_billing_summary({"quota_consumed": {"amount": 9, "search_quota": 2, "search_calls": 1, "remaining": 91}})
+    assert b == {"total_quota": 9, "search_quota": 2, "search_calls": 1, "balance_after": 91}
+    assert build_billing_summary({"quota_consumed": 7})["total_quota"] == 7
+    assert build_billing_summary({"quota_consumed": "--5"})["total_quota"] is None
+
+
+def test_export_path_and_report_id_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert validate_report_id("rpt_abc-123") == "rpt_abc-123"
+    for bad_rid in ("../secret", "rpt_1\r\n", "rpt%2f1", "%2e%2e", "a/b", "a\\b"):
+        with pytest.raises(ValueError):
+            validate_report_id(bad_rid)
+
+    (tmp_path / "dir.pdf").mkdir()
+    for bad_path in ("../out.pdf", "out.txt", "C:" + "escape.pdf", "out.pdf/", "dir.pdf", "bad\n.pdf"):
+        with pytest.raises(ValueError):
+            validate_export_path(bad_path, "pdf")
+    fmt, resolved = validate_export_path("sub/report.md", "markdown")
+    assert fmt == "markdown" and resolved == (tmp_path / "sub/report.md").resolve()
+
+
+@pytest.mark.asyncio
+async def test_request_and_request_bytes_redact_secrets_and_block_redirect() -> None:
+    leaked_key = "sk-test-" + "secret_redact_007"
+
+    def err_handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"detail": {"code": f"bad_{leaked_key}", "message": f"invalid {leaked_key}"}})
+
+    async with make_client(err_handler, api_key=leaked_key) as client:
+        with pytest.raises(ApiError) as exc1:
+            await client.request("GET", "/vip/open/balance")
+        assert leaked_key not in exc1.value.code and leaked_key not in exc1.value.message
+        assert "[REDACTED]" in exc1.value.message
+
+        with pytest.raises(ApiError) as exc2:
+            await client.request_bytes("GET", "/zhiqiaoAgent/api/reports/rpt_1/pdf")
+        assert leaked_key not in exc2.value.code and leaked_key not in exc2.value.message
+        assert "[REDACTED]" in exc2.value.message
+
+    def redir_handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://evil.example/steal"})
+
+    async with make_client(redir_handler) as client:
+        with pytest.raises(ApiError) as exc:
+            await client.request_bytes("GET", "/zhiqiaoAgent/api/reports/rpt_1/pdf")
+    assert exc.value.category == "redirect_blocked"
+
+
+@pytest.mark.asyncio
+async def test_partial_report_auto_expands_and_markdown_export_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    monkeypatch.chdir(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/zhiqiaoAgent/api/task/create":
+            return httpx.Response(200, json={"task_id": "tsk_p1", "status": "pending"})
+        if path == "/zhiqiaoAgent/api/task/tsk_p1/status":
+            return httpx.Response(200, json={"task_id": "tsk_p1", "status": "partial", "report_id": "rpt_p1", "final_result": ""})
+        if path == "/zhiqiaoAgent/api/reports/rpt_p1":
+            return httpx.Response(
+                200,
+                json={
+                    "report_id": "rpt_p1",
+                    "markdown": "# 部分报告\r\n\r\n[[CARD:1]]",
+                    "cards": [{"id": 1, "type": "kv", "title": "状态", "items": [{"k": "结论", "v": "部分完成"}]}],
+                },
+            )
+        raise AssertionError(f"unexpected path: {path}")
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+        rpt = await server.generate_analysis_report(
+            query="部分研报",
+            require_confirm=True,
+            export_format="markdown",
+            output_path="partial.md",
+        )
+    assert "部分完成" in rpt["status_summary"]
+    assert "| 结论 | 部分完成 |" in rpt["final_result"]
+    assert "| 结论 | 部分完成 |" in (tmp_path / "partial.md").read_text(encoding="utf-8")

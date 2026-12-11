@@ -58,14 +58,23 @@ git clone https://github.com/Intellinex-zhiqiao/zhiqiao-skills.git
 cd zhiqiao-skills
 export ZHIQIAO_API_KEY=sk-REPLACE_ME
 
-# 1. 免费查询因子库大类目录
-python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py list-catalog
+# 1. 免费查询可用算力余额与月度额度
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py balance
 
-# 2. 收费接口默认仅预览参数与计费说明（不会扣费）
+# 2. 免费按中文关键词搜索因子库指标 id6（如收盘价）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py list-catalog --keyword 收盘价 --limit 20
+
+# 3. 收费接口默认仅预览参数与计费说明（不会扣费）
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "宝钢股份近5个交易日收盘价"
 
-# 3. 确认后追加 --confirm 正式执行（自动附带唯一 Idempotency-Key）
+# 4. 确认后追加 --confirm 正式执行（自动附带唯一 Idempotency-Key）
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "宝钢股份近5个交易日收盘价" --confirm
+
+# 5. 使用 list-catalog 查到的真实 16 位 id6 批量取数（如收盘价 30c51cfd8cc2fe09、上证50 PE_TTM 3c37a33fc7959e45）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py query-data --ids 30c51cfd8cc2fe09,3c37a33fc7959e45 --start 2025-01-02 --end 2025-01-10 --codes 600519.SH,000016.SH --confirm
+
+# 6. 免费一键导出已有 AI 研报为 PDF / DOCX / Markdown（0 额外算力）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py export-report --report-id <report_id> --format pdf --output ./report.pdf
 ```
 
 > 宿主机已挂载 `zhiqiao-open-mcp` 时会自动优先走 MCP 工具；未挂载时无缝回退到内置 CLI 脚本。详见 [skills/zhiqiao-skills/SKILL.md](skills/zhiqiao-skills/SKILL.md)。
@@ -100,28 +109,34 @@ cd mcp-server && python -m venv .venv
 
 ## 🧰 能力清单
 
-当前已上线 **6 个公网核心工具**（默认直连 `https://api.zhiqiaocaijing.com`，鉴权头 `X-Api-Key: sk-...`，同时兼容 `Authorization: Bearer sk-...`）：
+当前已上线 **8 个公网核心工具**（默认直连 `https://api.zhiqiaocaijing.com`，鉴权头 `X-Api-Key: sk-...`，同时兼容 `Authorization: Bearer sk-...`）：
 
 | 工具 | 功能说明 | 计费 |
 | --- | --- | --- |
+| `get_quota_balance` | 查询当前账号剩余算力、月度额度、会员等级与 API Key 额度明细 | 免费 |
+| `list_data_catalog` | 查询因子库大类，或按中文 `keyword` / `category` / `stype` 搜索真实 16 位 `id6` 与样例 | 免费 |
+| `list_strategies` | 读取当前 API Key 归属用户的策略列表 | 免费 |
+| `query_data` | 按真实 16 位 `id6` 批量查询因子库时序（最多 30 天 / 10 指标 / 20 标的） | 按查询规模阶梯扣算力（起步 2 算力，全失败/无效指标 0 行自动退还，扣 0 算力） |
 | `extract_data` | 自然语言一步提取行情、财务与因子结构化数据 | 按量扣算力（全失败/超时自动退还） |
 | `get_extract_detail` | 分页拉取 `extract_data` 返回的大表明细 | 免费 |
-| `list_data_catalog` | 查询因子库一级数据大类清单与条数 | 免费 |
-| `list_strategies` | 读取当前 API Key 归属用户的策略列表 | 免费 |
-| `query_data` | 按指标 ID 批量查询因子库时序（最多 30 天 / 10 指标 / 20 标的） | 按查询规模阶梯扣算力（起步 2 算力，全失败自动退还） |
-| `generate_analysis_report` | 创建并轮询 AI 投研分析报告任务 | 按次扣算力 |
+| `generate_analysis_report` | 创建并轮询 AI 投研分析报告，自动将 `[[CARD:n]]` 转为真实 Markdown 表格，支持一步导出落盘 | 按次扣算力（开启联网搜索按次额外扣费） |
+| `export_report` | 将已有分析报告免费导出为 `pdf` / `docx` / `markdown` 本地文件 | 免费（0 额外算力） |
+
+> **统一结果与计费回显**：核心调用均在首行返回 `status_summary`（清晰标明「完整完成」「部分完成」或「无可用数据，0 行扣 0 算力」）与 `billing_summary`（`total_quota` / `search_quota` / `search_calls` / `balance_after`）；`generate_analysis_report` 开启联网搜索时会按实际搜索次数额外扣除联网搜索算力，报告完成后自动将 `[[CARD:n]]` 替换为真实 Markdown 表格，并支持 `export_format` + `output_path` 一步免费落盘。
 
 <details>
 <summary><b>展开查看：完整 HTTP 路径映射与 CLI 子命令</b></summary>
 
 | MCP 工具 | CLI 子命令 | 公网接口（`https://api.zhiqiaocaijing.com`） | 所需 Scope |
 | --- | --- | --- | --- |
-| `extract_data` | `extract-data` | `POST /zhiqiaoAgent/api/data/extract` | `data:factor:read` 或 `ai:report:run` |
-| `get_extract_detail` | `get-extract-detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | `data:factor:read` / `ai:report:run` / `ai:report:read` |
+| `get_quota_balance` | `balance` | `GET /vip/open/balance` | 任意有效 API Key |
 | `list_data_catalog` | `list-catalog` | `GET /quant/data/catalog/` | `data:factor:read` |
 | `list_strategies` | `list-strategies` | `POST /quant/listStrategiesBySession/` | `strategy:config:read` |
 | `query_data` | `query-data` | `POST /quant/data/query/` | `data:factor:read` |
+| `extract_data` | `extract-data` | `POST /zhiqiaoAgent/api/data/extract` | `data:factor:read` 或 `ai:report:run` |
+| `get_extract_detail` | `get-extract-detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | `data:factor:read` / `ai:report:run` / `ai:report:read` |
 | `generate_analysis_report` | `generate-report` | `POST /zhiqiaoAgent/api/task/create` + `GET .../status` | `ai:report:run` |
+| `export_report` | `export-report` | `GET /zhiqiaoAgent/api/reports/{report_id}` 及 `/pdf`、`/docx` | `ai:report:read` |
 
 </details>
 
@@ -151,7 +166,7 @@ cd mcp-server && python -m venv .venv
 ## 📚 文档与项目结构
 
 - **[docs/quickstart.md](docs/quickstart.md)**：完整安装指南、环境变量优先级与常见错误码速查
-- **[skills/zhiqiao-skills/SKILL.md](skills/zhiqiao-skills/SKILL.md)**：Agent 双模式 SOP、6 子命令速查与防重扣规范
+- **[skills/zhiqiao-skills/SKILL.md](skills/zhiqiao-skills/SKILL.md)**：Agent 双模式 SOP、8 子命令速查与防重扣规范
 - **[openapi/openapi.yaml](openapi/openapi.yaml)**：智桥公网开放 API 契约（OpenAPI 2.0.0）与 13 项 Scope 定义
 - **[examples/](examples/)**：curl、Python 与 TypeScript 调用示例
 - **[SECURITY.md](SECURITY.md)**：凭据边界、网络约束与漏洞私密上报指引

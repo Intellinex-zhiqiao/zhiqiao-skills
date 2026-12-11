@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """智桥公网开放 API 零第三方依赖直调脚本（仅使用 Python 3 标准库）。
 
-支持 6 个已上线公网接口：
-  - list-catalog       (免费) GET  /quant/data/catalog/
+支持 8 个已上线公网接口：
+  - balance            (免费) GET  /vip/open/balance
+  - list-catalog       (免费) GET  /quant/data/catalog/（支持 keyword/category/stype/limit）
   - list-strategies    (免费) POST /quant/listStrategiesBySession/
   - query-data         (收费) POST /quant/data/query/
   - extract-data       (收费) POST /zhiqiaoAgent/api/data/extract
   - get-extract-detail (免费) GET  /zhiqiaoAgent/api/task/{task_id}/extract_detail
-  - generate-report    (收费) POST /zhiqiaoAgent/api/task/create + 轮询 /status
+  - generate-report    (收费) POST /zhiqiaoAgent/api/task/create + 轮询 /status + 自动展表/可选落盘
+  - export-report      (免费) GET  /zhiqiaoAgent/api/reports/{report_id}/(pdf|docx) 或 Markdown 展表落盘
 
 安全约束：
   - API Key 仅从 ZHIQIAO_API_KEY（兼容 ZHIQIAO_OPEN_API_KEY）环境变量读取，禁止 CLI 传入。
   - 收费命令默认拒绝执行，输出确认参数与计费说明，仅在显式传 --confirm 后发起请求。
   - 所有错误与日志均自动脱敏，严禁回显 sk-... 明文。
+  - 报告落盘严禁路径穿越、符号链接逃逸与扩展名不匹配，采用同目录临时文件原子替换。
 """
 
 from __future__ import annotations
@@ -23,17 +26,20 @@ import os
 import re
 import socket
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
 DEFAULT_BASE_URL = "https://api.zhiqiaocaijing.com"
 DEFAULT_AUTH_SCHEME = "x-api-key"
 DEFAULT_TIMEOUT_SECONDS = 60.0
 EXTRACT_DEFAULT_TIMEOUT_SECONDS = 70.0
+EXPORT_DEFAULT_TIMEOUT_SECONDS = 120.0
 DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 DEFAULT_POLL_TIMEOUT_SECONDS = 300.0
 
@@ -43,6 +49,31 @@ VALID_AUTH_SCHEMES = {"x-api-key", "bearer"}
 LOCAL_HTTP_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}\b")
 _API_KEY_ARG_RE = re.compile(r"(--api[-_]?key(?:=|\s+))(\S+)", re.IGNORECASE)
+_REPORT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_CARD_ANCHOR_RE = re.compile(r"^[ \t]*\[\[CARD:(\d+)\]\][ \t]*$", re.MULTILINE)
+_INT_STR_RE = re.compile(r"^-?\d+$")
+_DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+
+EXPORT_FORMAT_SPECS: dict[str, dict[str, Any]] = {
+    "pdf": {
+        "extensions": frozenset({".pdf"}),
+        "magic": b"%PDF-",
+        "accept": "application/pdf, application/json",
+        "path": "/zhiqiaoAgent/api/reports/{report_id}/pdf",
+    },
+    "docx": {
+        "extensions": frozenset({".docx"}),
+        "magic": b"PK\x03\x04",
+        "accept": "application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/json",
+        "path": "/zhiqiaoAgent/api/reports/{report_id}/docx",
+    },
+    "markdown": {
+        "extensions": frozenset({".md", ".markdown"}),
+        "magic": None,
+        "accept": "application/json",
+        "path": "/zhiqiaoAgent/api/reports/{report_id}",
+    },
+}
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -214,10 +245,15 @@ def classify_error(status_code: int, raw_code: str, message: str, quota_code: in
         return "validation_error"
     if status_code == 429 or lower in {"rate_limited", "daily_quota_exceeded", "exhausted", "quota_concurrency_limited"}:
         return "rate_limited"
-    if status_code == 503 or lower in {
-        "api_key_verify_unavailable", "quota_service_unavailable",
-        "idempotency_unavailable", "idempotency_service_unavailable", "upstream_unavailable",
-    }:
+    if (
+        status_code == 503
+        or lower in {
+            "api_key_verify_unavailable", "quota_service_unavailable",
+            "idempotency_unavailable", "idempotency_service_unavailable", "upstream_unavailable",
+            "balance_service_unavailable",
+        }
+        or lower.endswith("_redis_unavailable")
+    ):
         return "upstream_unavailable"
     if 300 <= status_code < 400:
         return "redirect_blocked"
@@ -325,13 +361,494 @@ def http_request(
     return parsed if isinstance(parsed, dict) else {"data": parsed}
 
 
+def http_request_bytes(
+    method: str,
+    path: str,
+    *,
+    base_url: str,
+    api_key: str,
+    auth_scheme: str,
+    query_params: Mapping[str, Any] | None = None,
+    accept: str = "*/*",
+    timeout: float = EXPORT_DEFAULT_TIMEOUT_SECONDS,
+    opener: Callable[..., Any] = _NO_REDIRECT_OPENER,
+) -> tuple[bytes, str, str | None]:
+    """下载二进制响应（PDF/DOCX），禁止跟随 3xx 重定向，错误响应按 JSON 解析并脱敏。"""
+    url = f"{base_url}{path}"
+    if query_params:
+        encoded = urllib.parse.urlencode(
+            {k: ("true" if v is True else "false" if v is False else str(v)) for k, v in query_params.items()}
+        )
+        url = f"{url}?{encoded}"
+
+    headers: dict[str, str] = {
+        "Accept": accept,
+        "User-Agent": "zhiqiao-skills-cli/0.2.0",
+    }
+    if auth_scheme == "bearer":
+        headers["Authorization"] = f"Bearer {api_key}"
+    else:
+        headers["X-Api-Key"] = api_key
+
+    req = urllib.request.Request(url, headers=headers, method=method.upper())
+    try:
+        with opener(req, timeout=timeout) as resp:
+            content = resp.read()
+            resp_headers = getattr(resp, "headers", None) or {}
+            ctype = resp_headers.get("Content-Type", "") if hasattr(resp_headers, "get") else ""
+            cdisp = resp_headers.get("Content-Disposition") if hasattr(resp_headers, "get") else None
+            return content, str(ctype or ""), cdisp
+    except urllib.error.HTTPError as exc:
+        raw_headers = exc.headers or {}
+        request_id = raw_headers.get("X-Request-Id")
+        retry_after = _parse_retry_after(raw_headers.get("Retry-After"))
+        try:
+            body_text = exc.read().decode("utf-8", errors="replace")
+            body = json.loads(body_text) if body_text else None
+        except Exception:
+            body = None
+        code, message, quota_code = extract_error_fields(exc.code, body)
+        category = classify_error(exc.code, code, message, quota_code)
+        raise CliError(
+            category,
+            code,
+            redact_secrets(message, api_key),
+            status_code=exc.code,
+            request_id=request_id,
+            retry_after=retry_after,
+            quota_code=quota_code,
+        ) from None
+    except (TimeoutError, socket.timeout):
+        raise CliError("timeout", "REQUEST_TIMEOUT", f"请求超时（>{timeout:g}s）。") from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise CliError("timeout", "REQUEST_TIMEOUT", f"请求超时（>{timeout:g}s）。") from None
+        reason_name = type(exc.reason).__name__ if exc.reason is not None else "URLError"
+        raise CliError("network_error", "NETWORK_ERROR", f"网络传输失败（{reason_name}）。") from None
+
+
+def _to_int_or_none(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if _INT_STR_RE.fullmatch(s):
+            return int(s)
+    return None
+
+
+def build_billing_summary(data: Mapping[str, Any], *, default_search_zero: bool = False) -> dict[str, int | None]:
+    billing = data.get("billing") if isinstance(data.get("billing"), Mapping) else {}
+    raw_qc = data.get("quota_consumed")
+    qc = raw_qc if isinstance(raw_qc, Mapping) else {}
+    scalar_qc = None if isinstance(raw_qc, Mapping) else raw_qc
+    meta = data.get("meta") if isinstance(data.get("meta"), Mapping) else {}
+
+    def _pick(*candidates: Any) -> int | None:
+        for item in candidates:
+            parsed = _to_int_or_none(item)
+            if parsed is not None:
+                return parsed
+        return None
+
+    total_quota = _pick(
+        billing.get("total_quota"), billing.get("quota_charged"), billing.get("quota_cost"), billing.get("amount"),
+        qc.get("total_quota"), qc.get("amount"), scalar_qc,
+        meta.get("quota_charged"), meta.get("total_quota"),
+        data.get("quota_cost"), data.get("quota_charged"), data.get("total_quota"),
+    )
+    search_quota = _pick(billing.get("search_quota"), qc.get("search_quota"), meta.get("search_quota"), data.get("search_quota"))
+    search_calls = _pick(billing.get("search_calls"), qc.get("search_calls"), meta.get("search_calls"), data.get("search_calls"))
+    balance_after = _pick(
+        billing.get("balance_after"), billing.get("remaining"), billing.get("remaining_quota"),
+        qc.get("balance_after"), qc.get("remaining"),
+        meta.get("balance_after"), meta.get("remaining"),
+        data.get("balance_after"), data.get("remaining"),
+    )
+    if default_search_zero:
+        if search_quota is None:
+            search_quota = 0
+        if search_calls is None:
+            search_calls = 0
+    return {
+        "total_quota": total_quota,
+        "search_quota": search_quota,
+        "search_calls": search_calls,
+        "balance_after": balance_after,
+    }
+
+
+def _escape_md_cell(val: Any) -> str:
+    if val is None:
+        return ""
+    return str(val).replace("\r\n", " ").replace("\n", " ").replace("|", "\\|").strip()
+
+
+def _render_md_table(columns: list[Any], rows: list[Any], title: str = "") -> str:
+    cols = [_escape_md_cell(c) or f"列{i + 1}" for i, c in enumerate(columns)]
+    if not cols:
+        return f"**{title}**" if title else ""
+    lines: list[str] = []
+    if title:
+        lines.extend([f"### {title}", ""])
+    lines.append("| " + " | ".join(cols) + " |")
+    lines.append("| " + " | ".join("---" for _ in cols) + " |")
+    for row in rows:
+        if isinstance(row, Mapping):
+            cells = [_escape_md_cell(row.get(str(c), "")) for c in columns]
+        elif isinstance(row, (list, tuple)):
+            padded = list(row[: len(cols)]) + [""] * max(0, len(cols) - len(row))
+            cells = [_escape_md_cell(v) for v in padded]
+        else:
+            cells = [_escape_md_cell(row)] + [""] * (len(cols) - 1)
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def render_card_to_markdown(card: Mapping[str, Any]) -> str:
+    kind = str(card.get("type") or "").strip().lower()
+    title = str(card.get("title") or card.get("name") or "").strip()
+
+    columns = card.get("columns")
+    rows = card.get("rows")
+    if isinstance(columns, list) and columns and isinstance(rows, list):
+        return _render_md_table(columns, rows, title=title)
+
+    items = card.get("items")
+    dict_items = [x for x in items if isinstance(x, Mapping)] if isinstance(items, list) else []
+
+    if kind == "kpi" and dict_items:
+        has_delta = any(x.get("delta") not in (None, "") for x in dict_items)
+        cols = ["指标", "数值", "变化"] if has_delta else ["指标", "数值"]
+        tbl_rows = [
+            [x.get("label") or x.get("k") or x.get("name"), x.get("value") if x.get("value") is not None else x.get("v"), x.get("delta")]
+            if has_delta
+            else [x.get("label") or x.get("k") or x.get("name"), x.get("value") if x.get("value") is not None else x.get("v")]
+            for x in dict_items
+        ]
+        return _render_md_table(cols, tbl_rows, title=title)
+
+    if kind == "pie" and dict_items:
+        tbl_rows = [[x.get("k") or x.get("label") or x.get("name"), x.get("v") if x.get("v") is not None else x.get("value")] for x in dict_items]
+        return _render_md_table(["名称", "数值"], tbl_rows, title=title)
+
+    if kind == "timeline" and dict_items:
+        tbl_rows = [[x.get("date") or x.get("time") or "", x.get("title") or x.get("event") or "", x.get("desc") or x.get("description") or ""] for x in dict_items]
+        return _render_md_table(["日期", "事件", "说明"], tbl_rows, title=title)
+
+    if kind in ("kv", "metrics") and dict_items:
+        tbl_rows = [[x.get("k") or x.get("key") or x.get("label") or x.get("name"), x.get("v") if x.get("v") is not None else x.get("value")] for x in dict_items]
+        return _render_md_table(["指标", "数值"], tbl_rows, title=title)
+
+    if kind == "quote":
+        name_val = str(card.get("name") or "")
+        code_val = str(card.get("code") or "")
+        disp_name = f"{name_val}（{code_val}）" if code_val else name_val
+        tbl_rows: list[list[Any]] = [["名称", disp_name], ["最新价", card.get("price")]]
+        if card.get("change_pct") not in (None, ""):
+            tbl_rows.append(["涨跌幅", card.get("change_pct")])
+        for ex in card.get("extra") or []:
+            if isinstance(ex, Mapping):
+                tbl_rows.append([ex.get("k") or ex.get("label"), ex.get("v") if ex.get("v") is not None else ex.get("value")])
+        return _render_md_table(["项目", "值"], tbl_rows, title=title)
+
+    if isinstance(card.get("metrics"), list) and card["metrics"]:
+        m_items = [x for x in card["metrics"] if isinstance(x, Mapping)]
+        if m_items:
+            if any("today" in x for x in m_items):
+                tbl_rows = [[x.get("label"), x.get("today"), x.get("prev", "")] for x in m_items]
+                return _render_md_table(["指标", "当日", "前值"], tbl_rows, title=title)
+            tbl_rows = [[x.get("label") or x.get("name") or x.get("k"), x.get("value") if x.get("value") is not None else x.get("v")] for x in m_items]
+            return _render_md_table(["指标", "数值"], tbl_rows, title=title)
+
+    x_labels = card.get("x_labels") or card.get("labels") or card.get("categories")
+    series = card.get("series")
+    if isinstance(x_labels, list) and x_labels and isinstance(series, list) and series:
+        s_dicts = [s for s in series if isinstance(s, Mapping)]
+        if s_dicts:
+            cols = ["项目"] + [str(s.get("name") or f"系列{i + 1}") for i, s in enumerate(s_dicts)]
+            tbl_rows = [
+                [x_lbl] + [
+                    (s.get("values") or s.get("data") or [])[idx]
+                    if idx < len(s.get("values") or s.get("data") or [])
+                    else ""
+                    for s in s_dicts
+                ]
+                for idx, x_lbl in enumerate(x_labels)
+            ]
+            return _render_md_table(cols, tbl_rows, title=title)
+
+    if isinstance(card.get("indicators"), list) and isinstance(series, list) and series:
+        inds = [x for x in card["indicators"] if isinstance(x, Mapping)]
+        s_dicts = [s for s in series if isinstance(s, Mapping)]
+        if inds and s_dicts:
+            cols = ["维度"] + [str(s.get("name") or f"系列{i + 1}") for i, s in enumerate(s_dicts)]
+            tbl_rows = [
+                [ind.get("name")] + [(s.get("values") or [])[i] if i < len(s.get("values") or []) else "" for s in s_dicts]
+                for i, ind in enumerate(inds)
+            ]
+            return _render_md_table(cols, tbl_rows, title=title)
+
+    if dict_items:
+        keys: list[str] = []
+        for it in dict_items:
+            for k in it.keys():
+                if k not in keys:
+                    keys.append(str(k))
+        if keys:
+            return _render_md_table(keys, [[it.get(k, "") for k in keys] for it in dict_items], title=title)
+
+    if isinstance(items, list) and items:
+        prefix = f"### {title}\n\n" if title else ""
+        return prefix + "\n".join(f"- {_escape_md_cell(it)}" for it in items)
+
+    if isinstance(card.get("data"), Mapping) and card["data"]:
+        return _render_md_table(["指标", "数值"], [[k, v] for k, v in card["data"].items()], title=title)
+
+    fallback_rows = [
+        [k, v]
+        for k, v in card.items()
+        if k not in {"id", "type", "title"} and not isinstance(v, (dict, list))
+    ]
+    if fallback_rows:
+        return _render_md_table(["字段", "值"], fallback_rows, title=title)
+    return f"> [{title or kind or '数据卡片'}]"
+
+
+def expand_report_cards(markdown: str, cards: list[Mapping[str, Any]] | None) -> tuple[str, int]:
+    text = str(markdown or "").replace("\r\n", "\n").replace("\r", "\n")
+    if "[[CARD:" not in text:
+        return text, 0
+    card_by_key: dict[str, Mapping[str, Any]] = {}
+    card_list = [c for c in (cards or []) if isinstance(c, Mapping)]
+    for card in card_list:
+        if card.get("id") is not None:
+            card_by_key[str(card["id"]).strip()] = card
+    for idx, card in enumerate(card_list):
+        card_by_key.setdefault(str(idx), card)
+    for idx, card in enumerate(card_list):
+        card_by_key.setdefault(str(idx + 1), card)
+
+    replaced = 0
+
+    def _sub(match: re.Match[str]) -> str:
+        nonlocal replaced
+        card = card_by_key.get(match.group(1))
+        if card is None:
+            return ""
+        replaced += 1
+        return render_card_to_markdown(card)
+
+    expanded = _CARD_ANCHOR_RE.sub(_sub, text)
+    expanded = re.sub(r"\n{3,}", "\n\n", expanded).strip()
+    return expanded, replaced
+
+
+def validate_report_id(report_id: str) -> str:
+    raw = str(report_id or "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise CliError("validation_error", "INVALID_REPORT_ID", "report_id 禁止包含控制字符。")
+    cleaned = raw.strip()
+    if not cleaned or ".." in cleaned or cleaned.startswith(".") or not _REPORT_ID_RE.fullmatch(cleaned):
+        raise CliError("validation_error", "INVALID_REPORT_ID", "report_id 格式非法，禁止包含路径分隔符或特殊字符。")
+    return cleaned
+
+
+def validate_export_path(output_path: str, fmt: str) -> tuple[str, Path]:
+    norm_fmt = str(fmt or "").strip().lower()
+    if norm_fmt not in EXPORT_FORMAT_SPECS:
+        raise CliError("validation_error", "INVALID_EXPORT_FORMAT", f"不支持的导出格式：{fmt!r}（仅支持 pdf / docx / markdown）。")
+    raw_input = str(output_path or "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_input):
+        raise CliError("validation_error", "INVALID_OUTPUT_PATH", "output_path 禁止包含控制字符。")
+    raw_str = raw_input.strip()
+    if not raw_str:
+        raise CliError("validation_error", "INVALID_OUTPUT_PATH", "output_path 不能为空。")
+    if raw_str.endswith(("/", "\\")):
+        raise CliError("validation_error", "INVALID_OUTPUT_PATH", "output_path 不能以目录分隔符结尾。")
+    if _DRIVE_REL_RE.match(raw_str):
+        raise CliError("validation_error", "PATH_TRAVERSAL_BLOCKED", "output_path 禁止使用驱动器相对路径。")
+    raw_parts = [p for p in re.split(r"[\\/]+", raw_str) if p]
+    if ".." in raw_parts:
+        raise CliError("validation_error", "PATH_TRAVERSAL_BLOCKED", "output_path 禁止包含 '..' 路径穿越段。")
+
+    raw_path = Path(raw_str)
+    if (raw_path.drive and not raw_path.root) or (os.name == "nt" and not raw_path.drive and bool(raw_path.root)):
+        raise CliError("validation_error", "PATH_TRAVERSAL_BLOCKED", "output_path 必须为明确的相对路径或带盘符绝对路径。")
+    allowed_exts = EXPORT_FORMAT_SPECS[norm_fmt]["extensions"]
+    if raw_path.suffix.lower() not in allowed_exts:
+        raise CliError(
+            "validation_error",
+            "INVALID_OUTPUT_EXTENSION",
+            f"output_path 扩展名与格式 {norm_fmt} 不匹配（仅允许 {sorted(allowed_exts)}）。",
+        )
+
+    cwd_resolved = Path.cwd().resolve()
+    is_relative = not raw_path.is_absolute()
+    candidate = (cwd_resolved / raw_path) if is_relative else raw_path
+    for ancestor in [candidate, *candidate.parents]:
+        if ancestor.exists() or ancestor.is_symlink():
+            if ancestor.is_symlink():
+                raise CliError("validation_error", "SYMLINK_PATH_BLOCKED", f"output_path 包含符号链接，已拒绝写入：{ancestor}")
+        if is_relative and ancestor == cwd_resolved:
+            break
+
+    if candidate.exists() and candidate.is_dir():
+        raise CliError("validation_error", "INVALID_OUTPUT_PATH", "output_path 不能指向已有目录。")
+
+    parent_resolved = candidate.parent.resolve()
+    final_resolved = parent_resolved / candidate.name
+    if is_relative:
+        try:
+            final_resolved.relative_to(cwd_resolved)
+        except ValueError:
+            raise CliError("validation_error", "PATH_TRAVERSAL_BLOCKED", "相对 output_path 解析后越出当前工作目录，已拒绝写入。") from None
+    return norm_fmt, final_resolved
+
+
+def verify_export_magic(content: bytes, fmt: str) -> None:
+    magic = EXPORT_FORMAT_SPECS[fmt]["magic"]
+    if magic is not None and not content.startswith(magic):
+        raise CliError("http_error", "INVALID_EXPORT_CONTENT", f"服务端返回的 {fmt.upper()} 内容未通过文件头魔数校验。")
+
+
+def atomic_write_bytes(target: Path, data: bytes) -> int:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.parent.is_symlink() or target.is_symlink():
+        raise CliError("validation_error", "SYMLINK_PATH_BLOCKED", "目标路径或其父目录为符号链接，已拒绝写入。")
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return len(data)
+
+
+def _suggest_catalog_keyword(bad_ids: list[str]) -> str:
+    joined = " ".join(bad_ids).lower()
+    if "close" in joined:
+        return "收盘价"
+    if "pe" in joined:
+        return "市盈率"
+    if "pb" in joined:
+        return "市净率"
+    return "收盘价"
+
+
+def _summarize_query_data(data: Mapping[str, Any], billing: Mapping[str, int | None]) -> str:
+    rows = data.get("rows") if isinstance(data.get("rows"), list) else []
+    failed = data.get("failed") if isinstance(data.get("failed"), list) else []
+    missing = data.get("missing") if isinstance(data.get("missing"), list) else []
+    cost = billing.get("total_quota")
+    bal = billing.get("balance_after")
+    bal_part = f"，扣后余额 {bal}" if bal is not None else ""
+    bad_ids = [str(f.get("id") or "").strip() for f in failed if isinstance(f, Mapping) and f.get("id")]
+
+    if len(rows) == 0:
+        if bad_ids:
+            kw_hint = _suggest_catalog_keyword(bad_ids)
+            bad_str = "、".join(bad_ids)
+            if cost is None or cost == 0:
+                return f"无可用数据：没有找到指标 {bad_str}，返回 0 行，本次扣 0 算力{bal_part}，可运行 list-catalog --keyword {kw_hint} 查询真实 ID。"
+            return f"无可用数据：指标 {bad_str} 查询失败，返回 0 行，本次实扣 {cost} 算力{bal_part}，可运行 list-catalog --keyword {kw_hint} 查询真实 ID。"
+        if cost is not None and cost > 0:
+            return f"无可用数据（0 行，如非交易日或停牌），本次实扣 {cost} 算力{bal_part}。"
+        return f"无可用数据（0 行，扣 0 算力{bal_part}）。"
+
+    cost_part = f"，本次扣 {cost} 算力" if cost is not None else ""
+    if failed or missing:
+        parts: list[str] = []
+        if bad_ids:
+            parts.append(f"失败项：{'、'.join(bad_ids)}")
+        miss_ids = [str(m.get("id") or m.get("name") or "").strip() for m in missing if isinstance(m, Mapping)]
+        miss_ids = [m for m in miss_ids if m]
+        if miss_ids:
+            parts.append(f"缺失项：{'、'.join(miss_ids)}")
+        return f"部分完成：返回 {len(rows)} 行（{'；'.join(parts)}）{cost_part}{bal_part}。"
+    return f"完整完成：返回 {len(rows)} 行{cost_part}{bal_part}。"
+
+
+def _summarize_extract_data(data: Mapping[str, Any], billing: Mapping[str, int | None]) -> str:
+    groups = data.get("groups") if isinstance(data.get("groups"), list) else []
+    meta = data.get("meta") if isinstance(data.get("meta"), Mapping) else {}
+    partial_errors = meta.get("partial_errors") if isinstance(meta.get("partial_errors"), list) else []
+    extract_id = str(data.get("extract_id") or data.get("task_id") or "").strip()
+    total_rows = sum(
+        len(g.get("results") or [])
+        for g in groups
+        if isinstance(g, Mapping) and isinstance(g.get("results"), list)
+    )
+    cost = billing.get("total_quota")
+    bal = billing.get("balance_after")
+    cost_part = f"，本次扣 {cost} 算力" if cost is not None else ""
+    bal_part = f"，扣后余额 {bal}" if bal is not None else ""
+    ref_part = f"（extract_id={extract_id}，可用 get-extract-detail 免费分页回读）" if extract_id else ""
+
+    if total_rows == 0:
+        if cost is not None and cost > 0:
+            return f"无可用数据（0 行），本次实扣 {cost} 算力{bal_part}{ref_part}。"
+        return f"无可用数据（0 行，扣 0 算力{bal_part}）{ref_part}。"
+    if partial_errors or data.get("truncated"):
+        notes: list[str] = []
+        if partial_errors:
+            err_titles = [str(e.get("title") or e.get("item_key") or "未知项") for e in partial_errors if isinstance(e, Mapping)]
+            notes.append(f"失败项：{'、'.join(err_titles)}")
+        if data.get("truncated"):
+            notes.append("存在大表截断，可分页拉取全量")
+        return f"部分完成：返回 {len(groups)} 组共 {total_rows} 行（{'；'.join(notes)}）{cost_part}{bal_part}{ref_part}。"
+    return f"完整完成：返回 {len(groups)} 组共 {total_rows} 行{cost_part}{bal_part}{ref_part}。"
+
+
+def _summarize_report(
+    data: Mapping[str, Any],
+    billing: Mapping[str, int | None],
+    *,
+    export_info: Mapping[str, Any] | None = None,
+) -> str:
+    status = str(data.get("status") or "").strip().lower()
+    task_id = str(data.get("task_id") or "").strip()
+    report_id = str(data.get("report_id") or "").strip()
+    prefix = "部分完成" if status == "partial" else "完整完成"
+    refs = [p for p in (f"task_id={task_id}" if task_id else "", f"report_id={report_id}" if report_id else "") if p]
+    ref_str = f"（{'，'.join(refs)}）" if refs else ""
+
+    cost = billing.get("total_quota")
+    s_quota = billing.get("search_quota")
+    s_calls = billing.get("search_calls")
+    bal = billing.get("balance_after")
+    cost_bits: list[str] = []
+    if cost is not None:
+        cost_bits.append(f"本次扣 {cost} 算力")
+    if s_quota:
+        call_txt = f"/{s_calls} 次" if s_calls else ""
+        cost_bits.append(f"含联网搜索 {s_quota} 算力{call_txt}")
+    if bal is not None:
+        cost_bits.append(f"扣后余额 {bal}")
+    cost_str = f"，{'，'.join(cost_bits)}" if cost_bits else ""
+    export_str = ""
+    if export_info and export_info.get("output_path"):
+        export_str = f"，已导出 {str(export_info.get('format') or '').upper()} 至 {export_info['output_path']}"
+    return f"{prefix}：AI 投研分析报告已生成{ref_str}{cost_str}{export_str}。"
+
+
 def _confirmation_payload(
     *, operation: str, method: str, path: str, required_scopes: list[str], billing_notice: str, parameters: Mapping[str, Any]
 ) -> dict[str, Any]:
     return {
         "ok": False, "confirmation_required": True, "operation": operation, "method": method, "path": path,
         "required_scopes": required_scopes, "billing_notice": billing_notice, "parameters": dict(parameters),
-        "hint": "此操作将消耗算力，默认拒绝执行。请向用户展示以上参数与计费说明，获得明确同意后追加 --confirm 再执行。",
+        "hint": "此操作将消耗算力，默认拒绝执行。可先免费执行 `zhiqiao_api.py balance` 查看当前可用算力余额；向用户展示以上参数与计费说明并获得明确同意后，追加 --confirm 再执行。",
     }
 
 
@@ -342,14 +859,21 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_SafeArgumentParser)
 
-    p_cat = sub.add_parser("list-catalog", help="读取因子库一级数据大类目录（免费，需 data:factor:read）")
+    p_bal = sub.add_parser("balance", help="免费查询当前 API Key 归属账号的可用算力余额与本月用量")
+    p_bal.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
+
+    p_cat = sub.add_parser("list-catalog", help="读取因子库一级大类目录或按条件检索公开 id6（免费，需 data:factor:read）")
+    p_cat.add_argument("--keyword", default=None, help="可选关键词检索公开指标 id6（如 收盘价、市盈率）")
+    p_cat.add_argument("--category", default=None, help="可选按一级大类过滤")
+    p_cat.add_argument("--stype", default=None, help="可选按类型过滤（microscopic / macroscopic）")
+    p_cat.add_argument("--limit", type=int, default=None, help="可选返回条数上限（过滤检索时默认 20）")
     p_cat.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
 
     p_str = sub.add_parser("list-strategies", help="读取当前 API Key 归属用户的策略列表（免费，需 strategy:config:read）")
     p_str.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
 
     p_qry = sub.add_parser("query-data", help="按指标 ID 批量查询因子库时序（收费，需 --confirm）")
-    p_qry.add_argument("--ids", required=True, action="append", help="指标 ID，支持逗号分隔或重复传参（最多 10 个）")
+    p_qry.add_argument("--ids", required=True, action="append", help="指标 ID（真实 16 位 id6），支持逗号分隔或重复传参（最多 10 个）")
     p_qry.add_argument("--start", required=True, help="开始日期 YYYY-MM-DD")
     p_qry.add_argument("--end", required=True, help="结束日期 YYYY-MM-DD（含首尾最多 30 天）")
     p_qry.add_argument("--codes", action="append", default=None, help="股票代码，支持逗号分隔或重复传参（最多 20 个）")
@@ -367,7 +891,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--confirm", action="store_true", help="用户已明确确认扣费后传此开关")
 
     p_det = sub.add_parser("get-extract-detail", help="免费分页读取 extract-data 产出的大表明细")
-    p_det.add_argument("--task-id", required=True, help="extract-data 返回的 task_id")
+    p_det.add_argument("--task-id", "--extract-id", dest="task_id", required=True, help="extract-data 返回的 task_id / extract_id")
     p_det.add_argument("--round", type=int, default=1, help="轮次（默认 1）")
     p_det.add_argument("--task-index", type=int, default=0, help="子任务序号（默认 0）")
     p_det.add_argument("--item-key", default="", help="大表 item_key")
@@ -386,8 +910,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--poll-interval", type=float, default=None, help="轮询间隔秒数（默认 1s）")
     p_rep.add_argument("--timeout", type=float, default=None, help="总轮询超时秒数（默认 300s）")
     p_rep.add_argument("--no-wait", action="store_true", help="仅创建任务并立即返回 task_id，不轮询")
+    p_rep.add_argument("--export-format", choices=["pdf", "docx", "markdown"], default=None, help="可选：完成后一步免费导出格式")
+    p_rep.add_argument("--output-path", "--output", dest="output_path", default=None, help="可选：与 --export-format 配合指定安全落盘路径")
     p_rep.add_argument("--idempotency-key", default=None, help="自定义幂等键（未传则自动生成 UUID）")
     p_rep.add_argument("--confirm", action="store_true", help="用户已明确确认扣费后传此开关")
+
+    p_exp = sub.add_parser("export-report", help="免费导出历史分析报告为 PDF / DOCX / Markdown 并安全落盘（0 额外算力）")
+    p_exp.add_argument("--report-id", required=True, help="报告 report_id")
+    p_exp.add_argument("--format", choices=["pdf", "docx", "markdown"], default="pdf", help="导出格式（默认 pdf）")
+    p_exp.add_argument("--output", "--output-path", dest="output", required=True, help="安全落盘路径（须匹配格式扩展名）")
+    p_exp.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数（默认 120s）")
 
     return parser
 
@@ -432,15 +964,33 @@ def run_cli(
 
     elif args.command == "generate-report":
         payload = {"query": args.query, "speed_mode": args.speed_mode, "enable_search": args.enable_search}
+        if args.export_format is not None or args.output_path is not None:
+            if not args.export_format or not args.output_path:
+                return 1, CliError("validation_error", "INVALID_EXPORT_ARGS", "--export-format 与 --output-path 必须同时提供。").to_dict()
+            try:
+                validate_export_path(args.output_path, args.export_format)
+            except CliError as exc:
+                return 1, exc.to_dict()
         if not args.confirm:
+            search_notice = (
+                "（已开启联网搜索，将按实际搜索次数额外扣除联网搜索算力）"
+                if args.enable_search
+                else "（已关闭联网搜索，不产生额外搜索算力）"
+            )
             return 2, _confirmation_payload(
                 operation="generate-report", method="POST", path="/zhiqiaoAgent/api/task/create",
-                required_scopes=["ai:report:run"], billing_notice="收费操作：创建 AI 投研分析报告任务并扣算力。", parameters=payload,
+                required_scopes=["ai:report:run"],
+                billing_notice=f"收费操作：创建 AI 投研分析报告任务并扣算力{search_notice}；可先免费执行 balance 查余额。",
+                parameters=payload,
             )
 
     api_key: str | None = None
     active_idem_key: str | None = None
     try:
+        if args.command == "export-report":
+            validate_report_id(args.report_id)
+            validate_export_path(args.output, args.format)
+
         base_url = resolve_base_url()
         auth_scheme = resolve_auth_scheme()
         api_key = resolve_api_key()
@@ -469,8 +1019,117 @@ def run_cli(
                 opener=opener,
             )
 
+        def call_bytes(
+            method: str,
+            path: str,
+            *,
+            accept: str = "*/*",
+            timeout: float | None = None,
+        ) -> tuple[bytes, str, str | None]:
+            return http_request_bytes(
+                method,
+                path,
+                base_url=base_url,
+                api_key=api_key or "",
+                auth_scheme=auth_scheme,
+                accept=accept,
+                timeout=timeout if timeout is not None else EXPORT_DEFAULT_TIMEOUT_SECONDS,
+                opener=opener,
+            )
+
+        def do_export(
+            report_id: str,
+            fmt: str,
+            output_path: str,
+            *,
+            prefetched_markdown: str | None = None,
+            timeout: float | None = None,
+        ) -> dict[str, Any]:
+            clean_rid = validate_report_id(report_id)
+            norm_fmt, target_path = validate_export_path(output_path, fmt)
+            safe_rid = urllib.parse.quote(clean_rid, safe="")
+            spec = EXPORT_FORMAT_SPECS[norm_fmt]
+            if norm_fmt == "markdown":
+                if prefetched_markdown is not None:
+                    md_text = prefetched_markdown
+                else:
+                    detail = _unwrap_data(call("GET", spec["path"].format(report_id=safe_rid), timeout=timeout))
+                    raw_body = detail.get("final_result") or detail.get("markdown") or detail.get("content") or ""
+                    cards = detail.get("cards") if isinstance(detail.get("cards"), list) else []
+                    md_text, _ = expand_report_cards(str(raw_body), cards)
+                data_bytes = md_text.encode("utf-8")
+            else:
+                data_bytes, _, _ = call_bytes(
+                    "GET",
+                    spec["path"].format(report_id=safe_rid),
+                    accept=spec["accept"],
+                    timeout=timeout,
+                )
+                verify_export_magic(data_bytes, norm_fmt)
+            written = atomic_write_bytes(target_path, data_bytes)
+            summary = f"完整完成：已导出报告 {clean_rid} 为 {norm_fmt.upper()} 至 {target_path}（{written} 字节，0 额外算力）。"
+            return {
+                "status_summary": summary,
+                "report_id": clean_rid,
+                "format": norm_fmt,
+                "output_path": str(target_path),
+                "bytes_written": written,
+            }
+
+        if args.command == "balance":
+            data = _unwrap_data(call("GET", "/vip/open/balance", timeout=args.timeout))
+            remaining = data.get("remaining_quota") if data.get("remaining_quota") is not None else data.get("quota")
+            monthly_used = data.get("monthly_used")
+            monthly_limit = data.get("monthly_limit")
+            plan_name = data.get("plan_name") or ""
+            parts: list[str] = []
+            if remaining is not None:
+                parts.append(f"可用算力 {remaining}")
+            if monthly_used is not None and monthly_limit is not None:
+                parts.append(f"本月已用 {monthly_used}/{monthly_limit}")
+            if plan_name:
+                parts.append(f"套餐：{plan_name}")
+            status_summary = "完整完成：" + ("；".join(parts) if parts else "已获取算力余额") + "（免费只读）。"
+            return 0, {"status_summary": status_summary, "ok": True, "operation": "balance", "data": data}
+
         if args.command == "list-catalog":
-            return 0, {"ok": True, "operation": "list-catalog", "data": _unwrap_data(call("GET", "/quant/data/catalog/", timeout=args.timeout))}
+            params: dict[str, Any] = {}
+            if args.keyword and args.keyword.strip():
+                params["keyword"] = args.keyword.strip()
+            if args.category and args.category.strip():
+                params["category"] = args.category.strip()
+            if args.stype and args.stype.strip():
+                params["stype"] = args.stype.strip()
+            if args.limit is not None:
+                params["limit"] = args.limit
+            elif params:
+                params["limit"] = 20
+
+            data = _unwrap_data(call("GET", "/quant/data/catalog/", query_params=params or None, timeout=args.timeout))
+            items = data.get("items") if isinstance(data.get("items"), list) else []
+            categories = data.get("categories") if isinstance(data.get("categories"), list) else []
+            sample_id = str(items[0].get("id6") or items[0].get("id") or "").strip() if items and isinstance(items[0], Mapping) else ""
+            code_format_hint = "A股代码如 600519.SH / 000858.SZ，指数如 000016.SH"
+            query_example = (
+                f"python3 scripts/zhiqiao_api.py query-data --ids {sample_id} --start 2025-01-02 --end 2025-01-10 --codes 600519.SH --confirm"
+                if sample_id
+                else "python3 scripts/zhiqiao_api.py list-catalog --keyword 收盘价 --limit 10"
+            )
+            if items:
+                status_summary = f"完整完成：匹配到 {len(items)} 个指标" + (f"（示例 id6={sample_id}，代码格式：{code_format_hint}）" if sample_id else "") + "。"
+            elif categories:
+                total_cnt = sum(int(c.get("count") or 0) for c in categories if isinstance(c, Mapping))
+                status_summary = f"完整完成：共 {len(categories)} 个一级数据大类（累计 {total_cnt} 个指标）；可传 --keyword/--category/--stype 检索公开 id6。"
+            else:
+                status_summary = "无可用数据：未匹配到目录条目，请调整 --keyword/--category 后重试。"
+            return 0, {
+                "status_summary": status_summary,
+                "ok": True,
+                "operation": "list-catalog",
+                "code_format_hint": code_format_hint,
+                "query_example": query_example,
+                "data": data,
+            }
 
         if args.command == "list-strategies":
             return 0, {"ok": True, "operation": "list-strategies", "data": _unwrap_data(call("POST", "/quant/listStrategiesBySession/", json_body={}, timeout=args.timeout))}
@@ -478,13 +1137,33 @@ def run_cli(
         if args.command == "query-data":
             active_idem_key = (args.idempotency_key or "").strip() or str(uuid.uuid4())
             resp = call("POST", "/quant/data/query/", json_body=payload, idempotent=True, idempotency_key=active_idem_key, timeout=args.timeout)
-            return 0, {"ok": True, "operation": "query-data", "idempotency_key": active_idem_key, "data": _unwrap_data(resp)}
+            data = _unwrap_data(resp)
+            billing = build_billing_summary(data, default_search_zero=True)
+            status_summary = _summarize_query_data(data, billing)
+            return 0, {
+                "status_summary": status_summary,
+                "billing_summary": billing,
+                "ok": True,
+                "operation": "query-data",
+                "idempotency_key": active_idem_key,
+                "data": data,
+            }
 
         if args.command == "extract-data":
             active_idem_key = (args.idempotency_key or "").strip() or str(uuid.uuid4())
             ext_timeout = args.timeout if args.timeout is not None else EXTRACT_DEFAULT_TIMEOUT_SECONDS
             resp = call("POST", "/zhiqiaoAgent/api/data/extract", json_body=payload, idempotent=True, idempotency_key=active_idem_key, timeout=ext_timeout)
-            return 0, {"ok": True, "operation": "extract-data", "idempotency_key": active_idem_key, "data": _unwrap_data(resp)}
+            data = _unwrap_data(resp)
+            billing = build_billing_summary(data, default_search_zero=True)
+            status_summary = _summarize_extract_data(data, billing)
+            return 0, {
+                "status_summary": status_summary,
+                "billing_summary": billing,
+                "ok": True,
+                "operation": "extract-data",
+                "idempotency_key": active_idem_key,
+                "data": data,
+            }
 
         if args.command == "get-extract-detail":
             safe_tid = urllib.parse.quote(args.task_id, safe="")
@@ -498,6 +1177,10 @@ def run_cli(
             }
             resp = call("GET", f"/zhiqiaoAgent/api/task/{safe_tid}/extract_detail", query_params=params, timeout=args.timeout)
             return 0, {"ok": True, "operation": "get-extract-detail", "data": resp}
+
+        if args.command == "export-report":
+            exp = do_export(args.report_id, args.format, args.output, timeout=args.timeout)
+            return 0, {"status_summary": exp["status_summary"], "ok": True, "operation": "export-report", **exp}
 
         if args.command == "generate-report":
             active_idem_key = (args.idempotency_key or "").strip() or str(uuid.uuid4())
@@ -527,7 +1210,71 @@ def run_cli(
                     job = _unwrap_data(call("GET", status_path))
                     status = str(job.get("status") or "").strip().lower()
                     if status in TERMINAL_SUCCESS_STATES:
-                        return 0, {"ok": True, "operation": "generate-report", "task_id": task_id, "idempotency_key": active_idem_key, "status": status, "data": job}
+                        # 免费回读报告正文与 cards，自动将 [[CARD:n]] 展开为 Markdown 表格
+                        report_id = str(job.get("report_id") or "").strip()
+                        if not report_id:
+                            try:
+                                rep_list_resp = call("GET", "/zhiqiaoAgent/api/reports", query_params={"limit": 20})
+                                rep_list = rep_list_resp.get("data") if isinstance(rep_list_resp.get("data"), list) else []
+                                for item in rep_list:
+                                    if isinstance(item, Mapping) and str(item.get("task_id") or "").strip() == task_id:
+                                        cand = str(item.get("report_id") or "").strip()
+                                        if cand:
+                                            report_id = cand
+                                            break
+                            except Exception:
+                                pass
+                        if report_id:
+                            job["report_id"] = report_id
+                            try:
+                                safe_rid = urllib.parse.quote(validate_report_id(report_id), safe="")
+                                detail = _unwrap_data(call("GET", f"/zhiqiaoAgent/api/reports/{safe_rid}"))
+                                raw_body = detail.get("final_result") or detail.get("markdown") or detail.get("content") or ""
+                                cards = detail.get("cards") if isinstance(detail.get("cards"), list) else []
+                                if raw_body:
+                                    expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
+                                    job["final_result"] = expanded
+                                    job["expanded_cards_count"] = replaced_cnt
+                                if cards:
+                                    job["cards"] = cards
+                                if isinstance(detail.get("quota_consumed"), Mapping) and not job.get("quota_consumed"):
+                                    job["quota_consumed"] = dict(detail["quota_consumed"])
+                            except Exception:
+                                pass
+                        if "expanded_cards_count" not in job:
+                            raw_body = job.get("final_result") or job.get("markdown") or job.get("content") or ""
+                            cards = job.get("cards") if isinstance(job.get("cards"), list) else []
+                            if raw_body and "[[CARD:" in str(raw_body):
+                                expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
+                                job["final_result"] = expanded
+                                job["expanded_cards_count"] = replaced_cnt
+
+                        billing = build_billing_summary(job)
+                        export_info: dict[str, Any] | None = None
+                        if args.export_format and args.output_path:
+                            if not report_id:
+                                raise CliError("http_error", "MISSING_REPORT_ID", "报告已生成但未返回 report_id，无法自动导出文件。")
+                            cand_md = job.get("final_result") or job.get("markdown") or job.get("content") or ""
+                            prefetched_md = str(cand_md) if (args.export_format == "markdown" and str(cand_md).strip()) else None
+                            export_info = do_export(report_id, args.export_format, args.output_path, prefetched_markdown=prefetched_md)
+                            job["export"] = export_info
+
+                        status_summary = _summarize_report(job, billing, export_info=export_info)
+                        out_res: dict[str, Any] = {
+                            "status_summary": status_summary,
+                            "billing_summary": billing,
+                            "ok": True,
+                            "operation": "generate-report",
+                            "task_id": task_id,
+                            "idempotency_key": active_idem_key,
+                            "status": status,
+                            "data": job,
+                        }
+                        if report_id:
+                            out_res["report_id"] = report_id
+                        if export_info:
+                            out_res["export"] = export_info
+                        return 0, out_res
                     if status in TERMINAL_FAILURE_STATES:
                         return 1, {
                             "ok": False, "operation": "generate-report", "category": "job_failed", "task_id": task_id,

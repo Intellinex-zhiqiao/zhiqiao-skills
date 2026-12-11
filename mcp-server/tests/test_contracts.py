@@ -54,6 +54,7 @@ def test_openapi_document_parses_and_targets_public_domain() -> None:
 def test_openapi_exposes_public_runtime_and_console_paths() -> None:
     paths = _load_openapi()["paths"]
     for expected in (
+        "/vip/open/balance",
         "/zhiqiaoAgent/api/data/extract",
         "/zhiqiaoAgent/api/task/{task_id}/extract_detail",
         "/quant/data/catalog/",
@@ -63,6 +64,8 @@ def test_openapi_exposes_public_runtime_and_console_paths() -> None:
         "/zhiqiaoAgent/api/task/{task_id}/status",
         "/zhiqiaoAgent/api/reports",
         "/zhiqiaoAgent/api/reports/{report_id}",
+        "/zhiqiaoAgent/api/reports/{report_id}/pdf",
+        "/zhiqiaoAgent/api/reports/{report_id}/docx",
         "/quant/selection/create/",
         "/quant/selection/status/",
         "/quant/backtest/start/",
@@ -99,12 +102,14 @@ def test_mcp_tools_only_bind_available_operations() -> None:
     paths = document["paths"]
     contracts = _load_mcp_contracts()
     assert set(contracts) == {
-        "extract_data",
-        "get_extract_detail",
+        "get_quota_balance",
         "list_data_catalog",
         "list_strategies",
         "query_data",
+        "extract_data",
+        "get_extract_detail",
         "generate_analysis_report",
+        "export_report",
     }
     for tool, contract in contracts.items():
         path = contract["path"]
@@ -135,7 +140,12 @@ def test_mcp_tool_inputs_match_openapi_request_schemas() -> None:
             continue
         schema = schemas[content_schema["$ref"].split("/")[-1]]
         fn = getattr(server_mod, tool_name)
-        params = set(inspect.signature(fn).parameters) - {"require_confirm", "idempotency_key"}
+        params = set(inspect.signature(fn).parameters) - {
+            "require_confirm",
+            "idempotency_key",
+            "export_format",
+            "output_path",
+        }
         assert set(schema.get("required", [])).issubset(params), tool_name
         assert params.issubset(set(schema.get("properties", {}))), tool_name
 

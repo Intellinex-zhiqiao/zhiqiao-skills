@@ -34,8 +34,21 @@ https://api.zhiqiaocaijing.com
 推荐优先使用零第三方依赖的 Skill 直调脚本 `skills/zhiqiao-skills/scripts/zhiqiao_api.py`（仅用 Python 3 标准库）：
 
 ```bash
-python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py list-catalog
+# 1. 免费查算力余额
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py balance
+
+# 2. 免费按中文关键词搜索指标真实 16 位 id6
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py list-catalog --keyword 收盘价 --limit 20
+
+# 3. 用真实 id6 批量查数（如收盘价 30c51cfd8cc2fe09、上证50 PE_TTM 3c37a33fc7959e45）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py query-data --ids 30c51cfd8cc2fe09,3c37a33fc7959e45 --start 2025-01-02 --end 2025-01-10 --codes 600519.SH,000016.SH --confirm
+
+# 4. 自然语言一步取数
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "贵州茅台近5个交易日收盘价" --confirm
+
+# 5. 生成 AI 研报并一步免费导出 PDF（也可事后用 export-report 免费导出 pdf/docx/markdown）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py generate-report --query "分析白酒板块估值" --export-format pdf --output-path ./report.pdf --confirm
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py export-report --report-id <report_id> --format docx --output ./report.docx
 ```
 
 也可直接运行 `examples/curl/extract-data.sh`、`examples/curl/list-strategies.sh`、`examples/curl/list-backtest-history.sh`、`examples/python/quickstart.py` 或 `examples/typescript/quickstart.ts`。
@@ -53,16 +66,20 @@ python -m venv .venv
 # .venv\Scripts\python -m pip install -e ".[test]"
 ```
 
-当前注册的 6 个 MCP 工具：
+当前注册的 8 个 MCP 工具：
 
 | 工具 | 公网路径 | 计费 |
 |------|------|------|
+| `get_quota_balance` | `GET /vip/open/balance` | 否（免费查询剩余算力、月度额度与 API Key 额度） |
+| `list_data_catalog` | `GET /quant/data/catalog/` | 否（支持 `keyword` / `category` / `stype` / `limit` 检索真实 `id6`） |
+| `list_strategies` | `POST /quant/listStrategiesBySession/` | 否 |
+| `query_data` | `POST /quant/data/query/` | 是（按查询规模阶梯扣算力，起步 2 算力，全失败/无效指标 0 行自动退还，扣 0 算力） |
 | `extract_data` | `POST /zhiqiaoAgent/api/data/extract` | 是（自然语言一步取数，全失败释放） |
 | `get_extract_detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | 否（大表免费分页） |
-| `list_data_catalog` | `GET /quant/data/catalog/` | 否 |
-| `list_strategies` | `POST /quant/listStrategiesBySession/` | 否 |
-| `query_data` | `POST /quant/data/query/` | 是（按查询规模阶梯扣算力，起步 2 算力，全失败自动退还） |
-| `generate_analysis_report` | `POST /zhiqiaoAgent/api/task/create` + `GET /zhiqiaoAgent/api/task/{task_id}/status` | 是 |
+| `generate_analysis_report` | `POST /zhiqiaoAgent/api/task/create` + `GET /zhiqiaoAgent/api/task/{task_id}/status` | 是（开启联网搜索按次额外扣费；自动展开 `[[CARD:n]]` 为 Markdown 表格，支持 `export_format` + `output_path` 一步导出） |
+| `export_report` | `GET /zhiqiaoAgent/api/reports/{report_id}` 及 `/pdf`、`/docx` | 否（0 额外算力，支持导出 `pdf` / `docx` / `markdown`） |
+
+> 每次核心调用均在首行返回统一 `status_summary`（完整完成 / 部分完成 / 无可用数据 0 行扣 0 算力）与 `billing_summary`（`total_quota` / `search_quota` / `search_calls` / `balance_after`），调用收费工具前可先免费调用 `get_quota_balance` 核对余额。
 
 在支持 MCP 的客户端中配置 stdio 命令：
 

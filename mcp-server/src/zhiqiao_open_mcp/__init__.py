@@ -9,6 +9,10 @@ from .client import (
     JobTimeoutError,
     PollConfig,
     ZhiqiaoOpenClient,
+    build_billing_summary,
+    expand_report_cards,
+    validate_export_path,
+    validate_report_id,
 )
 
 __all__ = [
@@ -20,4 +24,8 @@ __all__ = [
     "JobTimeoutError",
     "PollConfig",
     "ZhiqiaoOpenClient",
+    "build_billing_summary",
+    "expand_report_cards",
+    "validate_export_path",
+    "validate_report_id",
 ]

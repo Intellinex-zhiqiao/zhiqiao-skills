@@ -7,7 +7,7 @@ description: 通过智桥开放技能（优先 MCP `zhiqiao-open-mcp`，无 MCP 
 
 ## 双模式执行策略
 
-1. **优先 MCP 模式**：若宿主机已挂载 `zhiqiao-open-mcp`（工具名 `extract_data`、`get_extract_detail`、`list_data_catalog`、`list_strategies`、`query_data`、`generate_analysis_report`），优先直接调用 MCP 工具。
+1. **优先 MCP 模式**：若宿主机已挂载 `zhiqiao-open-mcp`（工具名 `get_quota_balance`、`list_data_catalog`、`list_strategies`、`query_data`、`extract_data`、`get_extract_detail`、`generate_analysis_report`、`export_report`），优先直接调用 MCP 工具。
 2. **零依赖脚本回退模式**：若宿主机未配置 MCP，直接执行本技能内置的 Python 3 标准库脚本（零第三方依赖、跨平台 UTF-8 JSON 输出）：
    ```bash
    python3 scripts/zhiqiao_api.py <subcommand> [options]
@@ -17,26 +17,35 @@ description: 通过智桥开放技能（优先 MCP `zhiqiao-open-mcp`，无 MCP 
 
 ## 标准作业流程（SOP）
 
-1. **先查免费目录 / 列表**：需要了解因子大类或已有策略时，先调用免费接口 `list-catalog` / `list-strategies`（不扣算力）。
-2. **展示参数与费用**：准备调用收费接口（`extract-data` / `query-data` / `generate-report`）前，可先不带 `--confirm` 试跑获取结构化确认提示，或直接向用户展示完整请求参数、所需 Scope 与计费说明（如全失败自动释放）。
+1. **先查免费余额 / 目录 / 列表**：
+   - 发起收费调用前，可先调用免费接口 `balance`（`get_quota_balance`）核对可用算力与月度额度。
+   - 调用 `query-data` 前，**严禁猜测英文指标别名**，务必先用免费命令 `list-catalog --keyword 收盘价`（支持 `--category`、`--stype`、`--limit 20`）查出真实 16 位 `id6`（如收盘价 `30c51cfd8cc2fe09`、上证50 PE_TTM `3c37a33fc7959e45`）与代码格式，再传给 `query-data`。
+   - 查看已有策略请调用免费接口 `list-strategies`。
+2. **展示参数与费用**：准备调用收费接口（`extract-data` / `query-data` / `generate-report`）前，可先不带 `--confirm` 试跑获取结构化确认提示，或直接向用户展示完整请求参数、所需 Scope 与计费说明（如全失败/无效指标 0 行自动退还扣 0 算力；`generate-report` 开启联网搜索将按实际搜索次数额外扣除联网搜索算力）。
 3. **用户明确确认后再执行**：仅在用户针对本次参数明确同意后，才追加 `--confirm`（MCP 模式传 `require_confirm=true`）发起真实请求；严禁凭历史授权或模糊回复代用户确认。
-4. **大表免费翻页与长任务防重扣**：
+4. **先读首行摘要、按需免费翻页与导出**：
+   - 统一先读取结果顶层 `status_summary`（明确区分「完整完成」「部分完成」「无可用数据，0 行扣 0 算力」）与 `billing_summary`（含 `total_quota`、`search_quota`、`search_calls`、`balance_after`），向用户如实汇报结果与计费明细。
    - `extract-data` 返回 `has_more=true` 时，用返回的 `task_id`、`item_key` 调用免费接口 `get-extract-detail` 分页拉取。
+   - `generate-report` 完成后会自动拉取报告详情，将正文中的 `[[CARD:n]]` 锚点替换为真实 Markdown 表格；可传 `--export-format pdf|docx|markdown --output-path <path>` 一步免费落盘，或事后凭 `report_id` 调用免费接口 `export-report` 导出。
    - `generate-report` 轮询超时时脚本返回 `status="timeout"` 与 `task_id`；**严禁自动重发创建请求**，应凭 `task_id` 查询原任务进度或询问用户是否继续等待。
 
-## 6 个已上线公网子命令速查
+## 8 个已上线公网子命令速查
 
 | CLI 子命令（MCP 工具） | 接口 | 计费 | 所需 Scope | 常用参数示例 |
 |---|---|---|---|---|
-| `list-catalog` (`list_data_catalog`) | `GET /quant/data/catalog/` | 免费 | `data:factor:read` | `python3 scripts/zhiqiao_api.py list-catalog` |
+| `balance` (`get_quota_balance`) | `GET /vip/open/balance` | 免费 | 任意有效 API Key | `python3 scripts/zhiqiao_api.py balance` |
+| `list-catalog` (`list_data_catalog`) | `GET /quant/data/catalog/` | 免费 | `data:factor:read` | `python3 scripts/zhiqiao_api.py list-catalog --keyword 收盘价 --limit 20` |
 | `list-strategies` (`list_strategies`) | `POST /quant/listStrategiesBySession/` | 免费 | `strategy:config:read` | `python3 scripts/zhiqiao_api.py list-strategies` |
-| `query-data` (`query_data`) | `POST /quant/data/query/` | 收费（按查询规模阶梯扣算力，起步 2 算力，全失败自动退还） | `data:factor:read` | `python3 scripts/zhiqiao_api.py query-data --ids close,pe_ttm --start 2025-01-02 --end 2025-01-10 --codes 600519.SH --confirm` |
+| `query-data` (`query_data`) | `POST /quant/data/query/` | 收费（按查询规模阶梯扣算力，起步 2 算力，全失败/无效指标 0 行自动退还，扣 0 算力） | `data:factor:read` | `python3 scripts/zhiqiao_api.py query-data --ids 30c51cfd8cc2fe09,3c37a33fc7959e45 --start 2025-01-02 --end 2025-01-10 --codes 600519.SH,000016.SH --confirm` |
 | `extract-data` (`extract_data`) | `POST /zhiqiaoAgent/api/data/extract` | 收费（扣算力，全失败释放） | `data:factor:read` 或 `ai:report:run` | `python3 scripts/zhiqiao_api.py extract-data --query "贵州茅台近5个交易日收盘价" --confirm` |
 | `get-extract-detail` (`get_extract_detail`) | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | 免费 | `data:factor:read` / `ai:report:run` / `ai:report:read` | `python3 scripts/zhiqiao_api.py get-extract-detail --task-id <id> --item-key <key> --page 2 --page-size 50` |
-| `generate-report` (`generate_analysis_report`) | `POST /zhiqiaoAgent/api/task/create` + `GET /zhiqiaoAgent/api/task/{task_id}/status` | 收费（扣算力） | `ai:report:run` | `python3 scripts/zhiqiao_api.py generate-report --query "分析白酒板块估值" --speed-mode normal --confirm` |
+| `generate-report` (`generate_analysis_report`) | `POST /zhiqiaoAgent/api/task/create` + `GET .../status` | 收费（扣算力；开启联网搜索额外按次扣费） | `ai:report:run` | `python3 scripts/zhiqiao_api.py generate-report --query "分析白酒板块估值" --speed-mode normal --export-format pdf --output-path ./report.pdf --confirm` |
+| `export-report` (`export_report`) | `GET /zhiqiaoAgent/api/reports/{report_id}` 及 `/pdf`、`/docx` | 免费（0 额外算力） | `ai:report:read` | `python3 scripts/zhiqiao_api.py export-report --report-id <id> --format pdf --output ./report.pdf` |
 
-- `query-data` 单次区间（含首尾）最多 30 天、`ids` 最多 10 个、`codes` 最多 20 个。
-- `generate-report` 支持 `--speed-mode normal|fast`、`--enable-search` / `--no-search`、`--poll-interval`、`--timeout`、`--no-wait`。
+- `list-catalog` 支持可选参数 `--keyword`（中文关键词搜索指标）、`--category`（大类过滤）、`--stype`（标的类型过滤）、`--limit`（默认 20）；返回公开 16 位 `id6`、代码格式与可执行样例。
+- `query-data` 单次区间（含首尾）最多 30 天、`ids` 最多 10 个、`codes` 最多 20 个；`ids` 必须为真实 16 位 `id6`（示例：`30c51cfd8cc2fe09` 收盘价、`3c37a33fc7959e45` 上证50 PE_TTM）。
+- `generate-report` 支持 `--speed-mode normal|fast`、`--enable-search` / `--no-search`、`--poll-interval`、`--timeout`、`--no-wait`，以及可选 `--export-format pdf|docx|markdown` + `--output-path <path>` 一步免费导出；正文 `[[CARD:n]]` 锚点自动转换为真实 Markdown 表格。
+- `export-report` 支持 `--format pdf|docx|markdown` 与 `--output <path>` 安全原子落盘（校验文件魔数与扩展名匹配，拒绝路径穿越与符号链接逃逸）。
 - 文本选股、回测、因子 IC/IR 研究、机器学习模型与自选股目前在 OpenAPI 中标记为 `planned`，不注册为工具或子命令，不得假装可用。
 
 完整公网契约见 [openapi/openapi.yaml](../../openapi/openapi.yaml)，安全边界见 [SECURITY.md](../../SECURITY.md)，智桥官网见 [https://www.zhiqiaoai.com](https://www.zhiqiaoai.com)，官方仓库见 `https://github.com/Intellinex-zhiqiao/zhiqiao-skills`。
