@@ -47,7 +47,7 @@
 
 1. 前往 **[智桥官网（www.zhiqiaoai.com）](https://www.zhiqiaoai.com)** 注册或登录账号；
 2. 进入 **「我的」→「开发者 / API Key」**（已登录用户也可直达 **[https://www.zhiqiaoai.com/developer/api-keys](https://www.zhiqiaoai.com/developer/api-keys)**）；
-3. 点击 **「新建 API Key」**，填写备注名并选择权限——可直接点击 **「Skill / MCP 推荐」**（一次精准配齐全部 8 个公开工具所需权限，推荐）或 **「一键全选」**（也支持「仅只读（不扣算力）」「量化投研」预设或按需勾选），选择有效期后点击 **「创建」**；
+3. 点击 **「新建 API Key」**，填写备注名并选择权限——可直接点击 **「Skill / MCP 推荐」**（一次精准配齐公开工具所需权限，推荐）或 **「一键全选」**（也支持「仅只读（不扣算力）」「量化投研」预设或按需勾选），选择有效期后点击 **「创建」**；
 4. 生成的完整密钥（以 `sk-` 开头）**仅显示一次**，关闭弹窗后无法找回，请立即点击 **「复制」** 并在下一步加密保存，再点击「我已保存」。
 
 ---
@@ -100,6 +100,14 @@ python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py query-data --ids 30c51cfd8c
 
 # 6. 免费一键导出已有 AI 研报为 PDF / DOCX / Markdown（0 额外算力）
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py export-report --report-id <report_id> --format pdf --output ./report.pdf
+
+# 7. 免费查看策略详情与历史回测摘要 / 详情（含总收益、最大回撤、Sharpe）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py load-strategy --id501 <id501>
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py backtest-history --page 1 --page-size 20
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py backtest-detail --task-id <task_id>
+
+# 8. 公开因子 IC/IR 与分层收益检验（如 PE_TTM 93ef8d17f897e561；预留 5 算力，失败/取消扣 0）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py factor-icir --factor-id6 93ef8d17f897e561 --start-date 2025-01-01 --end-date 2025-06-30 --confirm
 ```
 
 > 宿主机已挂载 `zhiqiao-open-mcp` 时会自动优先走 MCP 工具；未挂载时无缝回退到内置 CLI 脚本。详见 [skills/zhiqiao-skills/SKILL.md](skills/zhiqiao-skills/SKILL.md)。
@@ -133,20 +141,24 @@ cd mcp-server && python -m venv .venv
 
 ## 🧰 能力清单
 
-当前已上线 **8 个公网核心工具**（默认直连 `https://api.zhiqiaocaijing.com`，鉴权头 `X-Api-Key: sk-...`，同时兼容 `Authorization: Bearer sk-...`）：
+当前已上线 **12 个公网核心工具**（默认直连 `https://api.zhiqiaocaijing.com`，鉴权头 `X-Api-Key: sk-...`，同时兼容 `Authorization: Bearer sk-...`）：
 
 | 工具 | 功能说明 | 计费 |
 | --- | --- | --- |
 | `get_quota_balance` | 查询当前账号剩余算力、月度额度、会员等级与 API Key 额度明细 | 免费 |
 | `list_data_catalog` | 查询因子库大类，或按中文 `keyword` / `category` / `stype` 搜索真实 16 位 `id6` 与样例 | 免费 |
 | `list_strategies` | 读取当前 API Key 归属用户的策略列表 | 免费 |
+| `load_strategy` | 读取当前 API Key 归属用户的单条策略详情（`id501`） | 免费 |
+| `list_backtest_history` | 分页查询当前用户的回测历史摘要列表 | 免费 |
+| `get_backtest_detail` | 查询单次回测历史详情，同时展示总收益、最大回撤与 Sharpe | 免费 |
 | `query_data` | 按真实 16 位 `id6` 批量查询因子库时序（最多 30 天 / 10 指标 / 20 标的） | 按查询规模阶梯扣算力（起步 2 算力，全失败/无效指标 0 行自动退还，扣 0 算力） |
-| `extract_data` | 自然语言一步提取行情、财务与因子结构化数据 | 按量扣算力（全失败/超时自动退还） |
-| `get_extract_detail` | 分页拉取 `extract_data` 返回的大表明细 | 免费 |
+| `extract_data` | 自然语言一步提取结构化数据：原生支持指定标的/多指标取数、**全市场条件筛选**（如「某日涨幅大于 8% 的 A 股」，不受 `query_data` 20 只代码上限限制）及**复杂衍生/组合公式因子现场计算**（如「5 日均线偏离度」「20 日动量」，不限于 `list_data_catalog` 已有单指标） | 按量扣算力（全失败/超时自动退还） |
+| `get_extract_detail` | 分页拉取 `extract_data` 返回的大表明细（含全市场筛选与多指标大表） | 免费 |
 | `generate_analysis_report` | 创建并轮询 AI 投研分析报告，自动将 `[[CARD:n]]` 转为真实 Markdown 表格，支持一步导出落盘 | 按次扣算力（开启联网搜索按次额外扣费） |
 | `export_report` | 将已有分析报告免费导出为 `pdf` / `docx` / `markdown` 本地文件 | 免费（0 额外算力） |
+| `run_factor_icir` | 公开微观因子 IC / IR 与分层收益检验（如 `93ef8d17f897e561` PE_TTM），自动轮询进度 | 预留 5 算力，按任务结算（失败或取消自动退还，扣 0 算力） |
 
-> **统一结果与计费回显**：核心调用均在首行返回 `status_summary`（清晰标明「完整完成」「部分完成」或「无可用数据，0 行扣 0 算力」）与 `billing_summary`（`total_quota` / `search_quota` / `search_calls` / `balance_after`）；`generate_analysis_report` 开启联网搜索时会按实际搜索次数额外扣除联网搜索算力，报告完成后自动将 `[[CARD:n]]` 替换为真实 Markdown 表格，并支持 `export_format` + `output_path` 一步免费落盘。
+> **统一结果与计费回显**：核心调用均在首行返回 `status_summary`（清晰标明「完整完成」「部分完成」或「无可用数据，0 行扣 0 算力」）与 `billing_summary`（`total_quota` / `search_quota` / `search_calls` / `balance_after`）；回测详情强制同时展示总收益、最大回撤与 Sharpe；`run_factor_icir` 排队超时返回 `task_id` 与状态提示，严禁自动重发创建请求。发起回测、策略保存/选股器运行（`strategy:selection:run`）、机器学习模型与自选股目前仍在 OpenAPI 中标记为 `planned`；其中 `strategy:selection:run` 用于生成/持久化结构化策略配置，**不影响直接用 `extract_data` 完成全市场条件筛选与衍生因子取数**（大表可免费用 `get_extract_detail` 分页读取）。
 
 <details>
 <summary><b>展开查看：完整 HTTP 路径映射与 CLI 子命令</b></summary>
@@ -156,11 +168,15 @@ cd mcp-server && python -m venv .venv
 | `get_quota_balance` | `balance` | `GET /vip/open/balance` | 任意有效 API Key |
 | `list_data_catalog` | `list-catalog` | `GET /quant/data/catalog/` | `data:factor:read` |
 | `list_strategies` | `list-strategies` | `POST /quant/listStrategiesBySession/` | `strategy:config:read` |
+| `load_strategy` | `load-strategy` | `POST /quant/loadStrategy/` | `strategy:config:read` |
+| `list_backtest_history` | `backtest-history` | `POST /quant/backtest/history/list/` | `strategy:backtest:read` |
+| `get_backtest_detail` | `backtest-detail` | `POST /quant/backtest/history/detail/` | `strategy:backtest:read` |
 | `query_data` | `query-data` | `POST /quant/data/query/` | `data:factor:read` |
 | `extract_data` | `extract-data` | `POST /zhiqiaoAgent/api/data/extract` | `data:factor:read` 或 `ai:report:run` |
 | `get_extract_detail` | `get-extract-detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | `data:factor:read` / `ai:report:run` / `ai:report:read` |
 | `generate_analysis_report` | `generate-report` | `POST /zhiqiaoAgent/api/task/create` + `GET .../status` | `ai:report:run` |
 | `export_report` | `export-report` | `GET /zhiqiaoAgent/api/reports/{report_id}` 及 `/pdf`、`/docx` | `ai:report:read` |
+| `run_factor_icir` | `factor-icir` | `POST /quant/calIcr/` + `POST /quant/calIcr/progress/` / `/stop/` | `strategy:factor:run` |
 
 </details>
 
@@ -190,7 +206,7 @@ cd mcp-server && python -m venv .venv
 ## 📚 文档与项目结构
 
 - **[docs/quickstart.md](docs/quickstart.md)**：完整安装指南、环境变量优先级与常见错误码速查
-- **[skills/zhiqiao-skills/SKILL.md](skills/zhiqiao-skills/SKILL.md)**：Agent 双模式 SOP、8 子命令速查与防重扣规范
+- **[skills/zhiqiao-skills/SKILL.md](skills/zhiqiao-skills/SKILL.md)**：Agent 双模式 SOP、12 子命令速查与防重扣规范
 - **[openapi/openapi.yaml](openapi/openapi.yaml)**：智桥公网开放 API 契约（OpenAPI 2.0.0）与 13 项 Scope 定义
 - **[examples/](examples/)**：curl、Python 与 TypeScript 调用示例
 - **[SECURITY.md](SECURITY.md)**：凭据边界、网络约束与漏洞私密上报指引

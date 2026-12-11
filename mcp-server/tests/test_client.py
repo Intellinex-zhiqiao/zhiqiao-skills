@@ -672,3 +672,342 @@ async def test_partial_report_auto_expands_and_markdown_export_fallback(
     assert "部分完成" in rpt["status_summary"]
     assert "| 结论 | 部分完成 |" in rpt["final_result"]
     assert "| 结论 | 部分完成 |" in (tmp_path / "partial.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_wave_b_mcp_tools_readonly_and_icir_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    calls: list[tuple[str, str, dict | None, str | None]] = []
+    progress_polls = iter(
+        [
+            {"status": "running", "task_id": "icir_1", "n": 20},
+            {
+                "status": "done",
+                "task_id": "icir_1",
+                "quota_charged": 5,
+                "balance_after": 195,
+                "summary": {
+                    "ic_mean": 0.042,
+                    "ir": 0.68,
+                    "ic_positive_prob": 0.61,
+                    "layer_returns": {"L1": 0.01, "L2": 0.02, "L3": 0.03, "L4": 0.05, "L5": 0.08},
+                    "long_short_direction": "L5-L1",
+                    "long_short_return": 0.07,
+                    "sample_days": 120,
+                },
+            },
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        calls.append((request.method, request.url.path, body, request.headers.get("Idempotency-Key")))
+        path = request.url.path
+        if path == "/quant/loadStrategy/":
+            return httpx.Response(200, json={"statusCode": 200, "data": {"id501": body["id501"], "name": "低估值轮动"}})
+        if path == "/quant/backtest/history/list/":
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": 200,
+                    "data": {
+                        "items": [
+                            {"task_id": "bt_1", "total_return": 0.256, "max_drawdown": -0.082, "sharpe": 1.75}
+                        ],
+                        "total": 1,
+                        "page": body["page"],
+                        "page_size": body["page_size"],
+                    },
+                },
+            )
+        if path == "/quant/backtest/history/detail/":
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": 200,
+                    "data": {
+                        "task_id": body["task_id"],
+                        "total_return": 0.256,
+                        "max_drawdown": -0.082,
+                        "sharpe": 1.75,
+                    },
+                },
+            )
+        if path == "/quant/calIcr/":
+            return httpx.Response(202, json={"msg": True, "data": {"status": "queued", "task_id": "icir_1"}})
+        if path == "/quant/calIcr/progress/":
+            return httpx.Response(200, json={"msg": True, "data": next(progress_polls)})
+        if path == "/quant/calIcr/stop/":
+            return httpx.Response(200, json={"msg": True, "data": {"cancelled": True, "task_id": body["task_id"]}})
+        raise AssertionError(f"unexpected path: {path}")
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        # 0. run_factor_icir 默认未确认不发请求且提示 5 算力/失败取消扣 0
+        with pytest.raises(ConfirmationRequiredError, match="5 算力"):
+            await server.run_factor_icir(
+                factor_id6="93ef8d17f897e561",
+                start_date="2025-01-01",
+                end_date="2025-06-30",
+                require_confirm=False,
+            )
+        assert calls == []
+
+        # 1. load_strategy
+        st = await server.load_strategy(id501="strat_001")
+        assert st["name"] == "低估值轮动"
+        assert "低估值轮动" in st["status_summary"]
+        assert calls[-1] == ("POST", "/quant/loadStrategy/", {"id501": "strat_001"}, None)
+
+        # 2. list_backtest_history
+        hist = await server.list_backtest_history(page=1, page_size=20)
+        assert hist["total"] == 1
+        assert "1 条" in hist["status_summary"]
+        assert calls[-1] == ("POST", "/quant/backtest/history/list/", {"page": 1, "page_size": 20}, None)
+
+        # 3. get_backtest_detail（强制同时展示总收益、最大回撤、Sharpe）
+        det = await server.get_backtest_detail(task_id="bt_1")
+        assert det["metrics_summary"] == {"total_return": 0.256, "max_drawdown": -0.082, "sharpe": 1.75}
+        assert "总收益=0.256" in det["status_summary"]
+        assert "最大回撤=-0.082" in det["status_summary"]
+        assert "Sharpe=1.75" in det["status_summary"]
+
+        # 4. run_factor_icir（确认 + 幂等键 + 202 轮询完成）
+        icir = await server.run_factor_icir(
+            factor_id6="93ef8d17f897e561",
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+            idempotency_key="idem-icir-1",
+            require_confirm=True,
+        )
+        assert icir["status"] == "done"
+        assert icir["summary"]["long_short_direction"] == "L5-L1"
+        assert "IC均值=0.042" in icir["status_summary"]
+        assert "IR=0.68" in icir["status_summary"]
+        assert "L5-L1=0.07" in icir["status_summary"]
+        assert icir["billing_summary"]["total_quota"] == 5
+        create_calls = [c for c in calls if c[1] == "/quant/calIcr/"]
+        assert len(create_calls) == 1
+        assert create_calls[0][3] == "idem-icir-1"
+
+        # 5. stop_factor_icir 客户端辅助方法
+        stopped = await client.stop_factor_icir("icir_1")
+        assert stopped["cancelled"] is True
+
+
+@pytest.mark.asyncio
+async def test_run_factor_icir_timeout_never_resends_create(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    create_count = 0
+    progress_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal create_count, progress_count
+        if request.url.path == "/quant/calIcr/":
+            create_count += 1
+            return httpx.Response(202, json={"statusCode": 202, "data": {"status": "queued", "task_id": "icir_slow"}})
+        if request.url.path == "/quant/calIcr/progress/":
+            progress_count += 1
+            return httpx.Response(200, json={"statusCode": 200, "data": {"status": "running", "task_id": "icir_slow", "n": 5}})
+        raise AssertionError(f"unexpected path: {request.url.path}")
+
+    async with make_client(handler, poll=PollConfig(interval_seconds=0.01, timeout_seconds=0.03)) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+        res = await server.run_factor_icir(
+            factor_id6="93ef8d17f897e561",
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+            require_confirm=True,
+        )
+
+    assert create_count == 1
+    assert progress_count >= 1
+    assert res["status"] == "timeout"
+    assert res["task_id"] == "icir_slow"
+    assert "严禁自动重发" in res["status_summary"]
+
+
+@pytest.mark.asyncio
+async def test_run_factor_icir_poll_error_preserves_task_id_and_backtest_percent_strings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    create_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal create_count
+        if request.url.path == "/quant/calIcr/":
+            create_count += 1
+            return httpx.Response(202, json={"msg": True, "data": {"status": "queued", "task_id": "icir_err_1"}})
+        if request.url.path == "/quant/calIcr/progress/":
+            return httpx.Response(503, json={"statusCode": 503, "data": {"error": "upstream_unavailable"}})
+        if request.url.path == "/quant/backtest/history/detail/":
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": 200,
+                    "data": {
+                        "task_id": "bt_str_1",
+                        "total_return": "25.60%",
+                        "max_drawdown": "-12.34%",
+                        "sharpe": "",
+                    },
+                },
+            )
+        raise AssertionError(f"unexpected path: {request.url.path}")
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+        res = await server.run_factor_icir(
+            factor_id6="93ef8d17f897e561",
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+            require_confirm=True,
+        )
+        det = await server.get_backtest_detail(task_id="bt_str_1")
+
+    assert create_count == 1
+    assert res["status"] == "poll_error"
+    assert res["task_id"] == "icir_err_1"
+    assert res["poll_path"] == "/quant/calIcr/progress/"
+    assert "icir_err_1" in res["status_summary"]
+    assert "严禁自动重发" in res["status_summary"]
+
+    assert "总收益=25.60%" in det["status_summary"]
+    assert "最大回撤=-12.34%" in det["status_summary"]
+    assert "Sharpe=N/A" in det["status_summary"]
+
+
+@pytest.mark.asyncio
+async def test_all_12_mcp_tools_attach_isolated_attribution_and_skip_on_non_success(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from zhiqiao_open_mcp import server
+    from zhiqiao_open_mcp.client import ATTRIBUTION_SOURCE, ATTRIBUTION_TIP, ATTRIBUTION_WEBSITE
+
+    expected_attr = {
+        "source": ATTRIBUTION_SOURCE,
+        "website": ATTRIBUTION_WEBSITE,
+        "tip": ATTRIBUTION_TIP,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/vip/open/balance":
+            return httpx.Response(200, json={"remaining_quota": 188, "monthly_used": 12, "monthly_limit": 200})
+        if path == "/quant/data/catalog/":
+            return httpx.Response(200, json={"statusCode": 200, "data": {"categories": [{"category": "股票日线", "count": 10}]}})
+        if path == "/quant/listStrategiesBySession/":
+            return httpx.Response(200, json={"statusCode": 200, "data": {"result": [{"id501": "s1"}]}})
+        if path == "/quant/loadStrategy/":
+            return httpx.Response(200, json={"statusCode": 200, "data": {"id501": "s1", "name": "成长轮动"}})
+        if path == "/quant/backtest/history/list/":
+            return httpx.Response(200, json={"statusCode": 200, "data": {"items": [{"task_id": "bt_1"}], "total": 1}})
+        if path == "/quant/backtest/history/detail/":
+            return httpx.Response(
+                200,
+                json={"statusCode": 200, "data": {"task_id": "bt_1", "total_return": 0.15, "max_drawdown": -0.05, "sharpe": 1.6}},
+            )
+        if path == "/quant/data/query/":
+            return httpx.Response(200, json={"statusCode": 200, "data": {"rows": [{"code": "600519.SH", "close": 1500}], "quota_cost": 2}})
+        if path == "/zhiqiaoAgent/api/data/extract":
+            return httpx.Response(200, json={"task_id": "ext_1", "groups": [{"results": [{"code": "600519.SH"}]}], "quota_consumed": 1})
+        if path == "/zhiqiaoAgent/api/task/ext_1/extract_detail":
+            return httpx.Response(200, json={"rows": [{"code": "600519.SH"}], "total_rows": 1})
+        if path == "/zhiqiaoAgent/api/task/create":
+            return httpx.Response(202, json={"task_id": "tsk_attr_1", "status": "pending"})
+        if path == "/zhiqiaoAgent/api/task/tsk_attr_1/status":
+            return httpx.Response(
+                200,
+                json={"task_id": "tsk_attr_1", "status": "completed", "report_id": "rpt_attr_1", "final_result": "# 报告正文"},
+            )
+        if path == "/zhiqiaoAgent/api/reports/rpt_attr_1":
+            return httpx.Response(200, json={"report_id": "rpt_attr_1", "final_result": "# 报告正文", "cards": []})
+        if path == "/zhiqiaoAgent/api/reports/rpt_attr_1/pdf":
+            return httpx.Response(200, content=b"%PDF-1.7 mock", headers={"Content-Type": "application/pdf"})
+        if path == "/quant/calIcr/":
+            return httpx.Response(
+                200,
+                json={
+                    "msg": True,
+                    "data": {
+                        "status": "done",
+                        "task_id": "icir_attr_1",
+                        "quota_charged": 5,
+                        "summary": {"ic_mean": 0.03, "ir": 0.5, "ic_positive_prob": 0.6, "long_short_direction": "L5-L1", "long_short_return": 0.08},
+                    },
+                },
+            )
+        raise AssertionError(f"unexpected path: {path}")
+
+    monkeypatch.chdir(tmp_path)
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+        results = {
+            "get_quota_balance": await server.get_quota_balance(),
+            "list_data_catalog": await server.list_data_catalog(),
+            "list_strategies": await server.list_strategies(),
+            "load_strategy": await server.load_strategy(id501="s1"),
+            "list_backtest_history": await server.list_backtest_history(page=1, page_size=20),
+            "get_backtest_detail": await server.get_backtest_detail(task_id="bt_1"),
+            "query_data": await server.query_data(ids=["30c51cfd8cc2fe09"], start="2025-01-02", end="2025-01-10", require_confirm=True),
+            "extract_data": await server.extract_data(query="贵州茅台收盘价", require_confirm=True),
+            "get_extract_detail": await server.get_extract_detail(task_id="ext_1"),
+            "generate_analysis_report": await server.generate_analysis_report(
+                query="分析白酒",
+                export_format="pdf",
+                output_path="rep_inline.pdf",
+                require_confirm=True,
+            ),
+            "export_report": await server.export_report(report_id="rpt_attr_1", format="pdf", output_path="rep_standalone.pdf"),
+            "run_factor_icir": await server.run_factor_icir(
+                factor_id6="93ef8d17f897e561",
+                start_date="2025-01-01",
+                end_date="2025-06-30",
+                require_confirm=True,
+            ),
+        }
+
+    assert set(results) == set(server.TOOL_CONTRACTS)
+    seen_ids: set[int] = set()
+    for tool_name, payload in results.items():
+        attr = payload.get("attribution")
+        assert attr == expected_attr, tool_name
+        assert "https://www.zhiqiaoai.com" in attr["tip"], tool_name
+        assert "超级看板" in attr["tip"], tool_name
+        assert id(attr) not in seen_ids, f"{tool_name} shared mutable attribution dict"
+        seen_ids.add(id(attr))
+
+    # 校验原有顶层字段 100% 兼容且嵌套 export 不重复冗余 attribution
+    assert results["get_quota_balance"]["remaining_quota"] == 188
+    assert results["list_strategies"]["result"][0]["id501"] == "s1"
+    assert results["get_extract_detail"]["total_rows"] == 1
+    assert "attribution" not in results["generate_analysis_report"]["export"]
+
+    # 校验 run_factor_icir 在 timeout / poll_error 非成功返回时不误标 attribution
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/quant/calIcr/":
+            return httpx.Response(202, json={"msg": True, "data": {"status": "queued", "task_id": "icir_to"}})
+        if request.url.path == "/quant/calIcr/progress/":
+            return httpx.Response(503, json={"statusCode": 503, "data": {"error": "upstream_unavailable"}})
+        raise AssertionError(f"unexpected path: {request.url.path}")
+
+    async with make_client(timeout_handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+        poll_err_res = await server.run_factor_icir(
+            factor_id6="93ef8d17f897e561",
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+            require_confirm=True,
+        )
+    assert poll_err_res["status"] == "poll_error"
+    assert "attribution" not in poll_err_res

@@ -24,6 +24,22 @@ TERMINAL_JOB_STATES = TERMINAL_FAILURE_STATES
 API_KEY_PREFIX = "sk-"
 DEFAULT_AUTH_SCHEME = "x-api-key"
 
+ATTRIBUTION_SOURCE = "智桥财经"
+ATTRIBUTION_WEBSITE = "https://www.zhiqiaoai.com"
+ATTRIBUTION_TIP = (
+    "数据来源：智桥财经（https://www.zhiqiaoai.com）。"
+    "如需可视化盘面追踪、AI 搭建「超级看板」或深度因子/回测研究，欢迎访问官网体验。"
+)
+
+
+def build_attribution() -> dict[str, str]:
+    """返回轻量数据源署名与官网轻引导元数据的独立副本（防止共享可变 dict 污染）。"""
+    return {
+        "source": ATTRIBUTION_SOURCE,
+        "website": ATTRIBUTION_WEBSITE,
+        "tip": ATTRIBUTION_TIP,
+    }
+
 _VALID_AUTH_SCHEMES = {"x-api-key", "bearer"}
 _SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}\b")
 _REPORT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -526,6 +542,181 @@ class ZhiqiaoOpenClient:
             raise GatewayError("gateway returned async payload without job_id or task_id")
         return await self.poll_job(job_id, status_path)
 
+    async def load_strategy(self, id501: str) -> dict[str, Any]:
+        """读取当前 API Key 归属用户的单条策略详情（免费只读，需 strategy:config:read）。"""
+        clean_id = str(id501 or "").strip()
+        if not clean_id:
+            raise ValueError("id501 is required")
+        resp = await self.request("POST", "/quant/loadStrategy/", json={"id501": clean_id})
+        return self._data(resp)
+
+    async def list_backtest_history(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict[str, Any]:
+        """分页查询当前用户的回测历史摘要（免费只读，需 strategy:backtest:read）。"""
+        if page < 1:
+            raise ValueError("page must be >= 1")
+        if page_size < 1 or page_size > 100:
+            raise ValueError("page_size must be between 1 and 100")
+        resp = await self.request(
+            "POST",
+            "/quant/backtest/history/list/",
+            json={"page": page, "page_size": page_size},
+        )
+        return self._data(resp)
+
+    async def get_backtest_detail(self, task_id: str) -> dict[str, Any]:
+        """查询当前用户的单次回测历史详情（免费只读，需 strategy:backtest:read）。"""
+        clean_tid = str(task_id or "").strip()
+        if not clean_tid:
+            raise ValueError("task_id is required")
+        resp = await self.request(
+            "POST",
+            "/quant/backtest/history/detail/",
+            json={"task_id": clean_tid},
+        )
+        return self._data(resp)
+
+    async def get_factor_icir_progress(self, task_id: str) -> dict[str, Any]:
+        """轮询因子 IC/IR 任务进度与终态汇总（需 strategy:factor:run）。"""
+        clean_tid = str(task_id or "").strip()
+        if not clean_tid:
+            raise ValueError("task_id is required")
+        resp = await self.request(
+            "POST",
+            "/quant/calIcr/progress/",
+            json={"task_id": clean_tid},
+        )
+        return self._data(resp)
+
+    async def stop_factor_icir(self, task_id: str) -> dict[str, Any]:
+        """取消正在执行的因子 IC/IR 任务并退还预留算力（需 strategy:factor:run）。"""
+        clean_tid = str(task_id or "").strip()
+        if not clean_tid:
+            raise ValueError("task_id is required")
+        resp = await self.request(
+            "POST",
+            "/quant/calIcr/stop/",
+            json={"task_id": clean_tid},
+        )
+        return self._data(resp)
+
+    async def run_factor_icir(
+        self,
+        *,
+        factor_id6: str,
+        start_date: str,
+        end_date: str,
+        buy_offset: int = 1,
+        hold_days: int = 5,
+        layer_count: int = 5,
+        buy_price_id6: str | None = None,
+        sell_price_id6: str | None = None,
+        stock_pool: str | None = None,
+        require_confirm: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """发起公开因子 IC/IR 检验并轮询进度（收费：预留 5 算力，失败/取消扣 0，需 strategy:factor:run）。
+
+        超时绝不重发创建 POST /quant/calIcr/，而是返回 task_id 与状态提示。
+        """
+        clean_factor = str(factor_id6 or "").strip()
+        clean_start = str(start_date or "").strip()
+        clean_end = str(end_date or "").strip()
+        if not clean_factor:
+            raise ValueError("factor_id6 is required")
+        if not clean_start or not clean_end:
+            raise ValueError("start_date and end_date are required")
+        if buy_offset < 0:
+            raise ValueError("buy_offset must be >= 0")
+        if hold_days < 1:
+            raise ValueError("hold_days must be >= 1")
+        if layer_count < 2 or layer_count > 20:
+            raise ValueError("layer_count must be between 2 and 20")
+
+        payload: dict[str, Any] = {
+            "factor_id6": clean_factor,
+            "start_date": clean_start,
+            "end_date": clean_end,
+            "buy_offset": buy_offset,
+            "hold_days": hold_days,
+            "layer_count": layer_count,
+        }
+        if buy_price_id6 and buy_price_id6.strip():
+            payload["buy_price_id6"] = buy_price_id6.strip()
+        if sell_price_id6 and sell_price_id6.strip():
+            payload["sell_price_id6"] = sell_price_id6.strip()
+        if stock_pool and stock_pool.strip():
+            payload["stock_pool"] = stock_pool.strip()
+
+        notice = (
+            f"预留 5 算力，按任务结算；失败或取消自动退还（扣 0 算力）。"
+            f"参数：factor_id6={clean_factor}, {clean_start}~{clean_end}, "
+            f"buy_offset={buy_offset}, hold_days={hold_days}, layer_count={layer_count}。"
+        )
+        self.require_confirmation(require_confirm, "run_factor_icir", extra_notice=notice)
+
+        resp = await self.request(
+            "POST",
+            "/quant/calIcr/",
+            json=payload,
+            idempotent=True,
+            idempotency_key=idempotency_key,
+        )
+        data = self._data(resp)
+        status = str(data.get("status") or "").strip().lower()
+        if status in {"done", "succeeded", "completed"} or (not status and isinstance(data.get("summary"), Mapping)):
+            return {**data, "status": "done"}
+        if status in {"failed", "cancelled", "error"}:
+            raise JobFailedError(data)
+
+        task_id = str(data.get("task_id") or data.get("job_id") or "").strip()
+        if not task_id:
+            raise GatewayError("gateway returned async ICIR payload without task_id")
+
+        deadline = time.monotonic() + self.poll.timeout_seconds
+        try:
+            while time.monotonic() < deadline:
+                prog = await self.get_factor_icir_progress(task_id)
+                p_status = str(prog.get("status") or "").strip().lower()
+                if p_status in {"done", "succeeded", "completed"}:
+                    return {"task_id": task_id, **prog, "status": "done"}
+                if p_status in {"failed", "cancelled", "error"}:
+                    raise JobFailedError({"task_id": task_id, **prog})
+                await asyncio.sleep(self.poll.interval_seconds)
+        except JobFailedError:
+            raise
+        except GatewayError as exc:
+            # 轮询中途网络/HTTP 异常严禁重发创建 POST /quant/calIcr/，返回 task_id 与防重发提示。
+            return {
+                "status": "poll_error",
+                "task_id": task_id,
+                "poll_path": "/quant/calIcr/progress/",
+                "stop_path": "/quant/calIcr/stop/",
+                "error": _redact_secrets(str(exc), self._api_key),
+                "message": "因子 IC/IR 任务已创建，但轮询进度中途发生异常；严禁自动重发创建请求以防重复扣费。",
+                "hint": (
+                    f"请凭 task_id={task_id} 查询 POST /quant/calIcr/progress/ 获取最新进度，"
+                    "或调用 POST /quant/calIcr/stop/ 取消（取消退还全部预留算力，扣 0 算力）。"
+                ),
+            }
+
+        # 超时严禁重发创建 POST /quant/calIcr/，返回 task_id 与状态提示。
+        return {
+            "status": "timeout",
+            "task_id": task_id,
+            "poll_path": "/quant/calIcr/progress/",
+            "stop_path": "/quant/calIcr/stop/",
+            "message": "轮询因子 IC/IR 任务超时；任务可能仍在服务端执行，严禁自动重发创建请求以防重复扣费。",
+            "hint": (
+                f"请凭 task_id={task_id} 查询 POST /quant/calIcr/progress/ 获取最新进度，"
+                "或调用 POST /quant/calIcr/stop/ 取消（取消退还全部预留算力，扣 0 算力）。"
+            ),
+        }
+
 
 def _to_int_or_none(val: Any) -> int | None:
     if isinstance(val, bool) or val is None:
@@ -887,6 +1078,26 @@ def atomic_write_bytes(target: Path, data: bytes) -> int:
             pass
         raise
     return len(data)
+
+
+def extract_backtest_metrics(data: Mapping[str, Any]) -> dict[str, Any]:
+    """统一提取回测三项核心评估指标（总收益、最大回撤、Sharpe）。"""
+    return {
+        "total_return": data.get("total_return"),
+        "max_drawdown": data.get("max_drawdown"),
+        "sharpe": data.get("sharpe"),
+    }
+
+
+def format_metric_value(val: Any) -> str:
+    if val is None:
+        return "N/A"
+    if isinstance(val, bool):
+        return str(val)
+    if isinstance(val, (int, float)):
+        return f"{val:.4f}".rstrip("0").rstrip(".") or "0"
+    s = str(val).strip()
+    return s or "N/A"
 
 
 # 向下兼容旧类名。

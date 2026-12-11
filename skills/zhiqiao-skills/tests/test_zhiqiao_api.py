@@ -909,3 +909,319 @@ def test_generate_report_partial_status_and_crlf_card_expansion(monkeypatch: pyt
     assert "部分完成" in out["status_summary"]
     assert "| PE | 15 |" in out["data"]["final_result"]
     assert "| PE | 15 |" in (tmp_path / "p2.md").read_text(encoding="utf-8")
+
+
+def test_wave_b_cli_readonly_commands_and_backtest_three_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+    seen: list[tuple[str, str, Any]] = []
+
+    def fake_opener(req, timeout=None):
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
+        seen.append((req.get_method(), req.full_url, body))
+        if req.full_url.endswith("/quant/loadStrategy/"):
+            return FakeResponse({"statusCode": 200, "data": {"id501": body["id501"], "name": "成长精选"}})
+        if req.full_url.endswith("/quant/backtest/history/list/"):
+            return FakeResponse({
+                "statusCode": 200,
+                "data": {
+                    "items": [{"task_id": "bt_88", "total_return": 0.31, "max_drawdown": -0.09, "sharpe": 1.92}],
+                    "total": 3,
+                    "page": body["page"],
+                    "page_size": body["page_size"],
+                },
+            })
+        if req.full_url.endswith("/quant/backtest/history/detail/"):
+            return FakeResponse({
+                "statusCode": 200,
+                "data": {"task_id": body["task_id"], "total_return": "31.00%", "max_drawdown": "-9.00%", "sharpe": ""},
+            })
+        raise AssertionError(f"unexpected url: {req.full_url}")
+
+    c1, o1 = cli.run_cli(["load-strategy", "--id501", "s_501"], opener=fake_opener)
+    assert c1 == 0 and o1["ok"] is True
+    assert "成长精选" in o1["status_summary"]
+    assert seen[0] == ("POST", "https://api.zhiqiaocaijing.com/quant/loadStrategy/", {"id501": "s_501"})
+
+    c2, o2 = cli.run_cli(["backtest-history", "--page", "2", "--page-size", "10"], opener=fake_opener)
+    assert c2 == 0 and o2["ok"] is True
+    assert "第 2 页" in o2["status_summary"]
+    assert seen[1] == ("POST", "https://api.zhiqiaocaijing.com/quant/backtest/history/list/", {"page": 2, "page_size": 10})
+
+    c3, o3 = cli.run_cli(["backtest-detail", "--task-id", "bt_88"], opener=fake_opener)
+    assert c3 == 0 and o3["ok"] is True
+    assert o3["metrics_summary"] == {"total_return": "31.00%", "max_drawdown": "-9.00%", "sharpe": ""}
+    assert "总收益=31.00%" in o3["status_summary"]
+    assert "最大回撤=-9.00%" in o3["status_summary"]
+    assert "Sharpe=N/A" in o3["status_summary"]
+
+
+def test_wave_b_cli_factor_icir_preview_confirm_poll_and_timeout_no_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+
+    def never_opener(req, timeout=None):
+        raise AssertionError("should not send HTTP request without --confirm")
+
+    # 1. 未传 --confirm 仅预览参数与 5 算力费用，不发任何请求
+    c_prev, o_prev = cli.run_cli(
+        ["factor-icir", "--factor-id6", "93ef8d17f897e561", "--start-date", "2025-01-01", "--end-date", "2025-06-30"],
+        opener=never_opener,
+    )
+    assert c_prev == 2
+    assert o_prev["confirmation_required"] is True
+    assert "5 算力" in o_prev["billing_notice"]
+    assert "扣 0" in o_prev["billing_notice"]
+    assert o_prev["parameters"]["factor_id6"] == "93ef8d17f897e561"
+
+    # 2. 传 --confirm：携带 Idempotency-Key，202 排队后轮询 progress 至 done
+    seen_create_idem: list[str] = []
+    polls = iter([
+        {"msg": True, "data": {"status": "running", "task_id": "icir_cli_1", "n": 10}},
+        {
+            "msg": True,
+            "data": {
+                "status": "done",
+                "task_id": "icir_cli_1",
+                "quota_charged": 5,
+                "balance_after": 95,
+                "summary": {
+                    "ic_mean": -0.035,
+                    "ir": -0.52,
+                    "ic_positive_prob": 0.38,
+                    "layer_returns": {"L1": 0.06, "L2": 0.04, "L3": 0.02, "L4": 0.01, "L5": -0.01},
+                    "long_short_direction": "L1-L5",
+                    "long_short_return": 0.07,
+                },
+            },
+        },
+    ])
+
+    def poll_opener(req, timeout=None):
+        if req.full_url.endswith("/quant/calIcr/"):
+            seen_create_idem.append(req.get_header("Idempotency-key") or "")
+            return FakeResponse({"msg": True, "data": {"status": "queued", "task_id": "icir_cli_1"}}, status=202)
+        if req.full_url.endswith("/quant/calIcr/progress/"):
+            return FakeResponse(next(polls))
+        raise AssertionError(f"unexpected url: {req.full_url}")
+
+    c_ok, o_ok = cli.run_cli(
+        [
+            "factor-icir",
+            "--factor-id6", "93ef8d17f897e561",
+            "--start-date", "2025-01-01",
+            "--end-date", "2025-06-30",
+            "--idempotency-key", "idem-cli-icir-1",
+            "--confirm",
+        ],
+        opener=poll_opener,
+        sleep_fn=lambda _: None,
+        monotonic_fn=lambda: 0.0,
+    )
+    assert c_ok == 0 and o_ok["ok"] is True
+    assert seen_create_idem == ["idem-cli-icir-1"]
+    assert "IC均值=-0.035" in o_ok["status_summary"]
+    assert "L1-L5=0.07" in o_ok["status_summary"]
+    assert o_ok["billing_summary"]["total_quota"] == 5
+
+    # 3. 超时绝不重发创建 POST /quant/calIcr/，返回 task_id 与状态提示
+    create_calls = 0
+    ticks = iter([0.0, 0.5, 2.0])
+
+    def timeout_opener(req, timeout=None):
+        nonlocal create_calls
+        if req.full_url.endswith("/quant/calIcr/"):
+            create_calls += 1
+            return FakeResponse({"statusCode": 202, "data": {"status": "queued", "task_id": "icir_cli_timeout"}}, status=202)
+        if req.full_url.endswith("/quant/calIcr/progress/"):
+            return FakeResponse({"statusCode": 200, "data": {"status": "running", "task_id": "icir_cli_timeout", "n": 3}})
+        raise AssertionError(f"unexpected url: {req.full_url}")
+
+    c_to, o_to = cli.run_cli(
+        [
+            "factor-icir",
+            "--factor-id6", "93ef8d17f897e561",
+            "--start-date", "2025-01-01",
+            "--end-date", "2025-06-30",
+            "--timeout", "1",
+            "--confirm",
+        ],
+        opener=timeout_opener,
+        sleep_fn=lambda _: None,
+        monotonic_fn=lambda: next(ticks, 5.0),
+    )
+    assert c_to == 1
+    assert create_calls == 1
+    assert o_to["status"] == "timeout"
+    assert o_to["task_id"] == "icir_cli_timeout"
+    assert "严禁自动重发" in o_to["status_summary"]
+
+    # 4. 轮询中途 503 异常：返回 task_id 与防重发提示，且创建请求仅发 1 次
+    err_create_calls = 0
+
+    def poll_error_opener(req, timeout=None):
+        nonlocal err_create_calls
+        if req.full_url.endswith("/quant/calIcr/"):
+            err_create_calls += 1
+            return FakeResponse({"msg": True, "data": {"status": "queued", "task_id": "icir_cli_503"}}, status=202)
+        if req.full_url.endswith("/quant/calIcr/progress/"):
+            raise _make_http_error(503, {"statusCode": 503, "data": {"error": "upstream_unavailable"}})
+        raise AssertionError(f"unexpected url: {req.full_url}")
+
+    c_pe, o_pe = cli.run_cli(
+        [
+            "factor-icir",
+            "--factor-id6", "93ef8d17f897e561",
+            "--start-date", "2025-01-01",
+            "--end-date", "2025-06-30",
+            "--confirm",
+        ],
+        opener=poll_error_opener,
+        sleep_fn=lambda _: None,
+        monotonic_fn=lambda: 0.0,
+    )
+    assert c_pe == 1
+    assert err_create_calls == 1
+    assert o_pe["task_id"] == "icir_cli_503"
+    assert o_pe["poll_path"] == "/quant/calIcr/progress/"
+    assert "严禁自动重发" in o_pe["hint"]
+    assert "attribution" not in o_prev
+    assert "attribution" not in o_to
+    assert "attribution" not in o_pe
+
+
+def test_all_12_cli_commands_attach_isolated_attribution_and_skip_non_success(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+    monkeypatch.chdir(tmp_path)
+
+    expected_attr = {
+        "source": "智桥财经",
+        "website": "https://www.zhiqiaoai.com",
+        "tip": (
+            "数据来源：智桥财经（https://www.zhiqiaoai.com）。"
+            "如需可视化盘面追踪、AI 搭建「超级看板」或深度因子/回测研究，欢迎访问官网体验。"
+        ),
+    }
+
+    def fake_opener(req, timeout=None):
+        url = req.full_url
+        if url.endswith("/vip/open/balance"):
+            return FakeResponse({"remaining_quota": 188, "monthly_used": 12, "monthly_limit": 200})
+        if "/quant/data/catalog/" in url:
+            return FakeResponse({"statusCode": 200, "data": {"categories": [{"category": "股票日线", "count": 10}]}})
+        if url.endswith("/quant/listStrategiesBySession/"):
+            return FakeResponse({"statusCode": 200, "data": {"result": [{"id501": "s1"}]}})
+        if url.endswith("/quant/loadStrategy/"):
+            return FakeResponse({"statusCode": 200, "data": {"id501": "s1", "name": "成长轮动"}})
+        if url.endswith("/quant/backtest/history/list/"):
+            return FakeResponse({"statusCode": 200, "data": {"items": [{"task_id": "bt_1"}], "total": 1}})
+        if url.endswith("/quant/backtest/history/detail/"):
+            return FakeResponse({
+                "statusCode": 200,
+                "data": {"task_id": "bt_1", "total_return": 0.15, "max_drawdown": -0.05, "sharpe": 1.6},
+            })
+        if url.endswith("/quant/data/query/"):
+            return FakeResponse({"statusCode": 200, "data": {"rows": [{"code": "600519.SH", "close": 1500}], "quota_cost": 2}})
+        if url.endswith("/zhiqiaoAgent/api/data/extract"):
+            return FakeResponse({"task_id": "ext_1", "groups": [{"results": [{"code": "600519.SH"}]}], "quota_consumed": 1})
+        if "/zhiqiaoAgent/api/task/ext_1/extract_detail" in url:
+            return FakeResponse({"rows": [{"code": "600519.SH"}], "total_rows": 1})
+        if url.endswith("/zhiqiaoAgent/api/task/create"):
+            return FakeResponse({"task_id": "tsk_cli_attr_1", "status": "pending"})
+        if "/zhiqiaoAgent/api/task/tsk_cli_attr_1/status" in url:
+            return FakeResponse({
+                "task_id": "tsk_cli_attr_1",
+                "status": "completed",
+                "report_id": "rpt_cli_attr_1",
+                "final_result": "# 报告正文",
+            })
+        if url.endswith("/zhiqiaoAgent/api/reports/rpt_cli_attr_1"):
+            return FakeResponse({"report_id": "rpt_cli_attr_1", "final_result": "# 报告正文", "cards": []})
+        if url.endswith("/zhiqiaoAgent/api/reports/rpt_cli_attr_1/pdf"):
+            return FakeResponse(raw_bytes=b"%PDF-1.7 cli mock", headers={"Content-Type": "application/pdf"})
+        if url.endswith("/quant/calIcr/"):
+            return FakeResponse({
+                "msg": True,
+                "data": {
+                    "status": "done",
+                    "task_id": "icir_cli_attr_1",
+                    "quota_charged": 5,
+                    "summary": {
+                        "ic_mean": 0.03,
+                        "ir": 0.5,
+                        "ic_positive_prob": 0.6,
+                        "long_short_direction": "L5-L1",
+                        "long_short_return": 0.08,
+                    },
+                },
+            })
+        raise AssertionError(f"unexpected url: {url}")
+
+    commands: dict[str, list[str]] = {
+        "balance": ["balance"],
+        "list-catalog": ["list-catalog"],
+        "list-strategies": ["list-strategies"],
+        "load-strategy": ["load-strategy", "--id501", "s1"],
+        "backtest-history": ["backtest-history"],
+        "backtest-detail": ["backtest-detail", "--task-id", "bt_1"],
+        "query-data": ["query-data", "--ids", "30c51cfd8cc2fe09", "--start", "2025-01-02", "--end", "2025-01-10", "--confirm"],
+        "extract-data": ["extract-data", "--query", "贵州茅台收盘价", "--confirm"],
+        "get-extract-detail": ["get-extract-detail", "--task-id", "ext_1"],
+        "generate-report": [
+            "generate-report",
+            "--query",
+            "分析白酒",
+            "--export-format",
+            "pdf",
+            "--output-path",
+            "cli_inline.pdf",
+            "--confirm",
+        ],
+        "export-report": ["export-report", "--report-id", "rpt_cli_attr_1", "--format", "pdf", "--output", "cli_standalone.pdf"],
+        "factor-icir": [
+            "factor-icir",
+            "--factor-id6",
+            "93ef8d17f897e561",
+            "--start-date",
+            "2025-01-01",
+            "--end-date",
+            "2025-06-30",
+            "--confirm",
+        ],
+    }
+
+    seen_ids: set[int] = set()
+    outputs: dict[str, dict[str, Any]] = {}
+    for op, argv in commands.items():
+        code, out = cli.run_cli(argv, opener=fake_opener, sleep_fn=lambda _: None, monotonic_fn=lambda: 0.0)
+        assert code == 0 and out["ok"] is True and out["operation"] == op, (op, code, out)
+        attr = out.get("attribution")
+        assert attr == expected_attr, op
+        assert "https://www.zhiqiaoai.com" in attr["tip"], op
+        assert "超级看板" in attr["tip"], op
+        assert id(attr) not in seen_ids, f"{op} shared mutable attribution dict"
+        seen_ids.add(id(attr))
+        outputs[op] = out
+
+    # 校验 generate-report --no-wait 同样带顶层 attribution，且嵌套 export 不重复冗余
+    c_nw, o_nw = cli.run_cli(["generate-report", "--query", "分析白酒", "--no-wait", "--confirm"], opener=fake_opener)
+    assert c_nw == 0 and o_nw["ok"] is True and o_nw["attribution"] == expected_attr
+    assert "attribution" not in outputs["generate-report"]["export"]
+
+    # 校验预览（未传 --confirm）、报错与本地凭据管理子命令不误标 attribution
+    c_prev, o_prev = cli.run_cli(["query-data", "--ids", "30c51cfd8cc2fe09", "--start", "2025-01-02", "--end", "2025-01-10"], opener=fake_opener)
+    assert c_prev == 2 and "attribution" not in o_prev
+
+    c_ks, o_ks = cli.run_cli(["key-status"], opener=fake_opener)
+    assert c_ks == 0 and "attribution" not in o_ks
+
+    def err_opener(req, timeout=None):
+        raise _make_http_error(401, {"detail": "invalid"})
+
+    c_err, o_err = cli.run_cli(["balance"], opener=err_opener)
+    assert c_err == 1 and "attribution" not in o_err

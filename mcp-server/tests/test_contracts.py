@@ -60,6 +60,7 @@ def test_openapi_exposes_public_runtime_and_console_paths() -> None:
         "/quant/data/catalog/",
         "/quant/data/query/",
         "/quant/listStrategiesBySession/",
+        "/quant/loadStrategy/",
         "/zhiqiaoAgent/api/task/create",
         "/zhiqiaoAgent/api/task/{task_id}/status",
         "/zhiqiaoAgent/api/reports",
@@ -70,6 +71,10 @@ def test_openapi_exposes_public_runtime_and_console_paths() -> None:
         "/quant/selection/status/",
         "/quant/backtest/start/",
         "/quant/backtest/history/list/",
+        "/quant/backtest/history/detail/",
+        "/quant/calIcr/",
+        "/quant/calIcr/progress/",
+        "/quant/calIcr/stop/",
         "/financeProgram/apiKeyApply/",
         "/financeProgram/apiKeyList/",
         "/financeProgram/apiKeyDelete/",
@@ -105,11 +110,15 @@ def test_mcp_tools_only_bind_available_operations() -> None:
         "get_quota_balance",
         "list_data_catalog",
         "list_strategies",
+        "load_strategy",
+        "list_backtest_history",
+        "get_backtest_detail",
         "query_data",
         "extract_data",
         "get_extract_detail",
         "generate_analysis_report",
         "export_report",
+        "run_factor_icir",
     }
     for tool, contract in contracts.items():
         path = contract["path"]
@@ -120,9 +129,42 @@ def test_mcp_tools_only_bind_available_operations() -> None:
         assert operation.get("x-availability") == "available", tool
         status_path = contract.get("status_path")
         if status_path:
+            status_method = contract.get("status_method", "get")
             assert status_path in paths, f"{tool} status_path {status_path} missing"
-            status_op = paths[status_path]["get"]
+            status_op = paths[status_path][status_method]
             assert status_op.get("x-availability") == "available", f"{tool} status_path not available"
+        stop_path = contract.get("stop_path")
+        if stop_path:
+            assert stop_path in paths, f"{tool} stop_path {stop_path} missing"
+            stop_op = paths[stop_path]["post"]
+            assert stop_op.get("x-availability") == "available", f"{tool} stop_path not available"
+
+
+def test_wave_b_available_vs_planned_boundary() -> None:
+    document = _load_openapi()
+    paths = document["paths"]
+    for p in (
+        "/quant/loadStrategy/",
+        "/quant/backtest/history/list/",
+        "/quant/backtest/history/detail/",
+        "/quant/calIcr/",
+        "/quant/calIcr/progress/",
+        "/quant/calIcr/stop/",
+    ):
+        assert paths[p]["post"]["x-availability"] == "available", p
+
+    assert paths["/quant/backtest/start/"]["post"]["x-availability"] == "planned"
+    assert paths["/quant/selection/create/"]["post"]["x-availability"] == "planned"
+    assert paths["/quant/selection/status/"]["get"]["x-availability"] == "planned"
+
+    planned_scopes = {item["scope"] for item in document.get("x-planned-capabilities", [])}
+    assert {
+        "strategy:factor:read",
+        "ml:model:read",
+        "ml:task:run",
+        "user:watchlist:read",
+        "user:watchlist:write",
+    }.issubset(planned_scopes)
 
 
 def test_mcp_tool_inputs_match_openapi_request_schemas() -> None:
@@ -205,3 +247,41 @@ def test_secret_scan_rules_cover_internal_leaks_banned_terms_and_allow_placehold
     ]
     for safe in safe_samples:
         assert module.scan_text(safe, "safe.md") == [], safe
+
+
+def test_mcp_instructions_and_skill_md_include_attribution_and_super_board_guidance() -> None:
+    server_mod = _load_mcp_server()
+    instructions = server_mod.mcp.instructions or ""
+    assert "数据来源：智桥财经（https://www.zhiqiaoai.com）" in instructions
+    assert "https://www.zhiqiaoai.com" in instructions
+    assert "超级看板" in instructions
+    assert "only once" in instructions
+
+    skill_md = (REPO_ROOT / "skills/zhiqiao-skills/SKILL.md").read_text(encoding="utf-8")
+    assert "## 合规与引用" in skill_md
+    compliance_section = skill_md.split("## 合规与引用", 1)[1]
+    assert "数据来源：智桥财经（https://www.zhiqiaoai.com）" in compliance_section
+    assert "https://www.zhiqiaoai.com" in compliance_section
+    assert "超级看板" in compliance_section
+    assert "附 1 次" in compliance_section
+
+    # 校验 MCP 与 CLI 的 attribution 元数据完全一致且独立副本
+    from zhiqiao_open_mcp.client import build_attribution as mcp_build_attribution
+
+    cli_path = REPO_ROOT / "skills/zhiqiao-skills/scripts/zhiqiao_api.py"
+    spec = importlib.util.spec_from_file_location("zhiqiao_api_contract_check", cli_path)
+    assert spec and spec.loader
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    mcp_attr = mcp_build_attribution()
+    cli_attr = cli_mod.build_attribution()
+    assert mcp_attr == cli_attr
+    assert mcp_attr["source"] == "智桥财经"
+    assert mcp_attr["website"] == "https://www.zhiqiaoai.com"
+    assert "https://www.zhiqiaoai.com" in mcp_attr["tip"]
+    assert "超级看板" in mcp_attr["tip"]
+    mcp_attr["source"] = "mutated"
+    assert mcp_build_attribution()["source"] == "智桥财经"
+    cli_attr["source"] = "mutated"
+    assert cli_mod.build_attribution()["source"] == "智桥财经"

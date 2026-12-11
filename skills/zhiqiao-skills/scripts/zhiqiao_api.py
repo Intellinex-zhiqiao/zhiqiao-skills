@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """智桥公网开放 API 零第三方依赖直调脚本（仅使用 Python 3 标准库）。
 
-支持 8 个已上线公网接口：
+支持 12 个已上线公网接口：
   - balance            (免费) GET  /vip/open/balance
   - list-catalog       (免费) GET  /quant/data/catalog/（支持 keyword/category/stype/limit）
   - list-strategies    (免费) POST /quant/listStrategiesBySession/
+  - load-strategy      (免费) POST /quant/loadStrategy/
+  - backtest-history   (免费) POST /quant/backtest/history/list/
+  - backtest-detail    (免费) POST /quant/backtest/history/detail/
   - query-data         (收费) POST /quant/data/query/
   - extract-data       (收费) POST /zhiqiaoAgent/api/data/extract
   - get-extract-detail (免费) GET  /zhiqiaoAgent/api/task/{task_id}/extract_detail
   - generate-report    (收费) POST /zhiqiaoAgent/api/task/create + 轮询 /status + 自动展表/可选落盘
   - export-report      (免费) GET  /zhiqiaoAgent/api/reports/{report_id}/(pdf|docx) 或 Markdown 展表落盘
+  - factor-icir        (收费) POST /quant/calIcr/ + 轮询 /quant/calIcr/progress/（预留 5 算力，失败/取消扣 0）
 
 安全约束：
   - API Key 优先从 ZHIQIAO_API_KEY（兼容 ZHIQIAO_OPEN_API_KEY）环境变量读取，未设置时自动从本机系统加密保险箱读取，禁止 CLI 传入明文。
@@ -49,6 +53,22 @@ EXTRACT_DEFAULT_TIMEOUT_SECONDS = 70.0
 EXPORT_DEFAULT_TIMEOUT_SECONDS = 120.0
 DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 DEFAULT_POLL_TIMEOUT_SECONDS = 300.0
+
+ATTRIBUTION_SOURCE = "智桥财经"
+ATTRIBUTION_WEBSITE = "https://www.zhiqiaoai.com"
+ATTRIBUTION_TIP = (
+    "数据来源：智桥财经（https://www.zhiqiaoai.com）。"
+    "如需可视化盘面追踪、AI 搭建「超级看板」或深度因子/回测研究，欢迎访问官网体验。"
+)
+
+
+def build_attribution() -> dict[str, str]:
+    """返回轻量数据源署名与官网轻引导元数据的独立副本（防止共享可变 dict 污染）。"""
+    return {
+        "source": ATTRIBUTION_SOURCE,
+        "website": ATTRIBUTION_WEBSITE,
+        "tip": ATTRIBUTION_TIP,
+    }
 
 TERMINAL_SUCCESS_STATES = {"succeeded", "completed", "partial"}
 TERMINAL_FAILURE_STATES = {"failed", "cancelled", "expired"}
@@ -893,6 +913,65 @@ def _summarize_report(
     return f"{prefix}：AI 投研分析报告已生成{ref_str}{cost_str}{export_str}。"
 
 
+def _format_metric_value(val: Any) -> str:
+    if val is None:
+        return "N/A"
+    if isinstance(val, bool):
+        return str(val)
+    if isinstance(val, (int, float)):
+        return f"{val:.4f}".rstrip("0").rstrip(".") or "0"
+    s = str(val).strip()
+    return s or "N/A"
+
+
+def _extract_backtest_metrics(data: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "total_return": data.get("total_return"),
+        "max_drawdown": data.get("max_drawdown"),
+        "sharpe": data.get("sharpe"),
+    }
+
+
+def _summarize_backtest_detail(task_id: str, data: Mapping[str, Any]) -> str:
+    metrics = _extract_backtest_metrics(data)
+    tr_str = _format_metric_value(metrics["total_return"])
+    mdd_str = _format_metric_value(metrics["max_drawdown"])
+    sh_str = _format_metric_value(metrics["sharpe"])
+    tid = str(data.get("task_id") or task_id).strip()
+    return f"完整完成：回测详情（task_id={tid}）总收益={tr_str}，最大回撤={mdd_str}，Sharpe={sh_str}（免费只读）。"
+
+
+def _summarize_factor_icir(data: Mapping[str, Any], billing: Mapping[str, int | None]) -> str:
+    status = str(data.get("status") or "").strip().lower()
+    task_id = str(data.get("task_id") or "").strip()
+    if status == "timeout":
+        return (
+            f"轮询超时：因子 IC/IR 任务仍在服务端执行（task_id={task_id}），"
+            "严禁自动重发创建请求以防重复扣费；请凭 task_id 查询 /quant/calIcr/progress/ "
+            "或调用 /quant/calIcr/stop/ 取消（取消退还全部预留算力，扣 0 算力）。"
+        )
+    summary = data.get("summary") if isinstance(data.get("summary"), Mapping) else {}
+    ic_mean = _format_metric_value(summary.get("ic_mean"))
+    ir_val = _format_metric_value(summary.get("ir"))
+    pos_prob = _format_metric_value(summary.get("ic_positive_prob"))
+    ls_dir = str(summary.get("long_short_direction") or "").strip() or "多空"
+    ls_ret = _format_metric_value(summary.get("long_short_return"))
+
+    cost = billing.get("total_quota")
+    bal = billing.get("balance_after")
+    cost_bits: list[str] = []
+    if cost is not None:
+        cost_bits.append(f"本次扣 {cost} 算力")
+    if bal is not None:
+        cost_bits.append(f"扣后余额 {bal}")
+    cost_str = f"，{'，'.join(cost_bits)}" if cost_bits else ""
+    ref_str = f"（task_id={task_id}）" if task_id else ""
+    return (
+        f"完整完成：因子 IC/IR 检验已完成{ref_str}，"
+        f"IC均值={ic_mean}，IR={ir_val}，IC>0占比={pos_prob}，{ls_dir}={ls_ret}{cost_str}。"
+    )
+
+
 def _confirmation_payload(
     *, operation: str, method: str, path: str, required_scopes: list[str], billing_notice: str, parameters: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -932,6 +1011,34 @@ def _build_parser() -> argparse.ArgumentParser:
     p_str = sub.add_parser("list-strategies", help="读取当前 API Key 归属用户的策略列表（免费，需 strategy:config:read）")
     p_str.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
 
+    p_lstr = sub.add_parser("load-strategy", help="读取当前 API Key 归属用户的单条策略详情（免费，需 strategy:config:read）")
+    p_lstr.add_argument("--id501", required=True, help="策略唯一标识 id501")
+    p_lstr.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
+
+    p_bth = sub.add_parser("backtest-history", help="分页查询回测历史摘要（免费，需 strategy:backtest:read）")
+    p_bth.add_argument("--page", type=int, default=1, help="页码（默认 1）")
+    p_bth.add_argument("--page-size", type=int, default=20, help="每页条数（1~100，默认 20）")
+    p_bth.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
+
+    p_btd = sub.add_parser("backtest-detail", help="查询单次回测历史详情（免费，含总收益/最大回撤/Sharpe，需 strategy:backtest:read）")
+    p_btd.add_argument("--task-id", required=True, help="回测任务唯一标识 task_id")
+    p_btd.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
+
+    p_icir = sub.add_parser("factor-icir", help="发起公开因子 IC/IR 与分层收益检验（收费：预留 5 算力，失败/取消扣 0，需 --confirm）")
+    p_icir.add_argument("--factor-id6", required=True, help="公开微观因子 16 位 id6（如 93ef8d17f897e561 PE_TTM）")
+    p_icir.add_argument("--start-date", required=True, help="统计开始日期 YYYY-MM-DD")
+    p_icir.add_argument("--end-date", required=True, help="统计结束日期 YYYY-MM-DD")
+    p_icir.add_argument("--buy-offset", type=int, default=1, help="买入偏移交易日（默认 1）")
+    p_icir.add_argument("--hold-days", type=int, default=5, help="持有交易天数（默认 5）")
+    p_icir.add_argument("--layer-count", type=int, default=5, help="分层数量（2~20，默认 5）")
+    p_icir.add_argument("--buy-price-id6", default=None, help="可选公开买入价格指标 id6")
+    p_icir.add_argument("--sell-price-id6", default=None, help="可选公开卖出价格指标 id6")
+    p_icir.add_argument("--stock-pool", default=None, help="可选股票池标识")
+    p_icir.add_argument("--idempotency-key", default=None, help="自定义幂等键（未传则自动生成 UUID）")
+    p_icir.add_argument("--poll-interval", type=float, default=None, help="轮询间隔秒数（默认 1s）")
+    p_icir.add_argument("--timeout", type=float, default=None, help="总轮询超时秒数（默认 300s）")
+    p_icir.add_argument("--confirm", action="store_true", help="用户已明确确认扣费后传此开关")
+
     p_qry = sub.add_parser("query-data", help="按指标 ID 批量查询因子库时序（收费，需 --confirm）")
     p_qry.add_argument("--ids", required=True, action="append", help="指标 ID（真实 16 位 id6），支持逗号分隔或重复传参（最多 10 个）")
     p_qry.add_argument("--start", required=True, help="开始日期 YYYY-MM-DD")
@@ -941,7 +1048,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qry.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
     p_qry.add_argument("--confirm", action="store_true", help="用户已明确确认扣费后传此开关")
 
-    p_ext = sub.add_parser("extract-data", help="自然语言一步提取结构化金融数据（收费，需 --confirm）")
+    p_ext = sub.add_parser(
+        "extract-data",
+        help=(
+            "自然语言一步提取结构化金融数据：支持指定标的/多指标取数、"
+            "全市场条件筛选（不受 query-data 20 只代码上限限制，大表可免费用 get-extract-detail 分页读取）"
+            "及复杂衍生/组合公式因子现场计算（不限于 list-catalog 已有单指标）（收费，需 --confirm）"
+        ),
+        description=(
+            "自然语言一步提取结构化行情/财务/因子数据（收费，扣算力，需 --confirm）。"
+            "原生支持：(1) 指定标的/多指标取数；(2) 全市场条件筛选（如「某日涨幅大于 8% 的 A 股」，"
+            "不受 query-data 20 只代码上限限制，大表可免费用 get-extract-detail 分页读取）；"
+            "(3) 复杂衍生/组合公式因子现场计算（如「5 日均线偏离度」「20 日动量」，"
+            "不限于 list-catalog 已有单指标）。"
+            "注：planned 的策略保存/选股器运行（strategy:selection:run）用于生成/持久化结构化策略配置，"
+            "不影响直接用 extract-data 完成全市场条件筛选与衍生因子取数。"
+        ),
+    )
     p_ext.add_argument("--query", required=True, help="自然语言取数问题")
     p_ext.add_argument("--as-of-date", default=None, help="可选截止日期 YYYY-MM-DD")
     p_ext.add_argument("--max-rows", type=int, default=None, help="可选最大返回行数")
@@ -1170,6 +1293,36 @@ def run_cli(
                 parameters=payload,
             )
 
+    elif args.command == "factor-icir":
+        clean_factor = str(args.factor_id6 or "").strip()
+        clean_start = str(args.start_date or "").strip()
+        clean_end = str(args.end_date or "").strip()
+        if not clean_factor or not clean_start or not clean_end:
+            return 1, CliError("validation_error", "INVALID_ICIR_ARGS", "factor-id6、start-date 与 end-date 不能为空。").to_dict()
+        if args.buy_offset < 0 or args.hold_days < 1 or not (2 <= args.layer_count <= 20):
+            return 1, CliError("validation_error", "INVALID_ICIR_ARGS", "参数越界：buy-offset>=0、hold-days>=1、layer-count 须在 2~20 之间。").to_dict()
+        payload = {
+            "factor_id6": clean_factor,
+            "start_date": clean_start,
+            "end_date": clean_end,
+            "buy_offset": args.buy_offset,
+            "hold_days": args.hold_days,
+            "layer_count": args.layer_count,
+        }
+        if args.buy_price_id6 and args.buy_price_id6.strip():
+            payload["buy_price_id6"] = args.buy_price_id6.strip()
+        if args.sell_price_id6 and args.sell_price_id6.strip():
+            payload["sell_price_id6"] = args.sell_price_id6.strip()
+        if args.stock_pool and args.stock_pool.strip():
+            payload["stock_pool"] = args.stock_pool.strip()
+        if not args.confirm:
+            return 2, _confirmation_payload(
+                operation="factor-icir", method="POST", path="/quant/calIcr/",
+                required_scopes=["strategy:factor:run"],
+                billing_notice="收费操作：预留 5 算力，按任务结算；失败或取消自动退还（扣 0 算力）。",
+                parameters=payload,
+            )
+
     api_key: str | None = None
     active_idem_key: str | None = None
     try:
@@ -1276,7 +1429,13 @@ def run_cli(
             if plan_name:
                 parts.append(f"套餐：{plan_name}")
             status_summary = "完整完成：" + ("；".join(parts) if parts else "已获取算力余额") + "（免费只读）。"
-            return 0, {"status_summary": status_summary, "ok": True, "operation": "balance", "data": data}
+            return 0, {
+                "status_summary": status_summary,
+                "ok": True,
+                "operation": "balance",
+                "data": data,
+                "attribution": build_attribution(),
+            }
 
         if args.command == "list-catalog":
             params: dict[str, Any] = {}
@@ -1315,10 +1474,169 @@ def run_cli(
                 "code_format_hint": code_format_hint,
                 "query_example": query_example,
                 "data": data,
+                "attribution": build_attribution(),
             }
 
         if args.command == "list-strategies":
-            return 0, {"ok": True, "operation": "list-strategies", "data": _unwrap_data(call("POST", "/quant/listStrategiesBySession/", json_body={}, timeout=args.timeout))}
+            return 0, {
+                "ok": True,
+                "operation": "list-strategies",
+                "data": _unwrap_data(call("POST", "/quant/listStrategiesBySession/", json_body={}, timeout=args.timeout)),
+                "attribution": build_attribution(),
+            }
+
+        if args.command == "load-strategy":
+            clean_id501 = str(args.id501 or "").strip()
+            if not clean_id501:
+                raise CliError("validation_error", "INVALID_ID501", "id501 不能为空。")
+            data = _unwrap_data(call("POST", "/quant/loadStrategy/", json_body={"id501": clean_id501}, timeout=args.timeout))
+            name = str(data.get("name") or data.get("strategy_name") or data.get("title") or "").strip()
+            name_part = f"，名称：{name}" if name else ""
+            status_summary = f"完整完成：已读取策略详情（id501={clean_id501}{name_part}）（免费只读）。"
+            return 0, {
+                "status_summary": status_summary,
+                "ok": True,
+                "operation": "load-strategy",
+                "data": data,
+                "attribution": build_attribution(),
+            }
+
+        if args.command == "backtest-history":
+            if args.page < 1 or not (1 <= args.page_size <= 100):
+                raise CliError("validation_error", "INVALID_PAGE_ARGS", "page 须 >= 1，page-size 须在 1~100 之间。")
+            data = _unwrap_data(
+                call("POST", "/quant/backtest/history/list/", json_body={"page": args.page, "page_size": args.page_size}, timeout=args.timeout)
+            )
+            raw_items = data.get("items") or data.get("list") or data.get("records") or data.get("result") or []
+            items = raw_items if isinstance(raw_items, list) else []
+            total = data.get("total")
+            if items:
+                total_part = f"（共 {total} 条）" if total is not None else ""
+                status_summary = f"完整完成：第 {args.page} 页返回 {len(items)} 条回测历史{total_part}（免费只读）。"
+            else:
+                status_summary = f"无可用数据：第 {args.page} 页无回测历史记录（免费只读）。"
+            return 0, {
+                "status_summary": status_summary,
+                "ok": True,
+                "operation": "backtest-history",
+                "data": data,
+                "attribution": build_attribution(),
+            }
+
+        if args.command == "backtest-detail":
+            clean_tid = str(args.task_id or "").strip()
+            if not clean_tid:
+                raise CliError("validation_error", "INVALID_TASK_ID", "task-id 不能为空。")
+            data = _unwrap_data(call("POST", "/quant/backtest/history/detail/", json_body={"task_id": clean_tid}, timeout=args.timeout))
+            metrics = _extract_backtest_metrics(data)
+            status_summary = _summarize_backtest_detail(clean_tid, data)
+            return 0, {
+                "status_summary": status_summary,
+                "metrics_summary": metrics,
+                "ok": True,
+                "operation": "backtest-detail",
+                "data": data,
+                "attribution": build_attribution(),
+            }
+
+        if args.command == "factor-icir":
+            active_idem_key = (args.idempotency_key or "").strip() or str(uuid.uuid4())
+            resp = call("POST", "/quant/calIcr/", json_body=payload, idempotent=True, idempotency_key=active_idem_key)
+            data = _unwrap_data(resp)
+            status = str(data.get("status") or "").strip().lower()
+            if status in {"done", "succeeded", "completed"} or (not status and isinstance(data.get("summary"), Mapping)):
+                final_data = {**data, "status": "done"}
+                billing = build_billing_summary(final_data, default_search_zero=True)
+                status_summary = _summarize_factor_icir(final_data, billing)
+                return 0, {
+                    "status_summary": status_summary,
+                    "billing_summary": billing,
+                    "ok": True,
+                    "operation": "factor-icir",
+                    "task_id": str(final_data.get("task_id") or ""),
+                    "idempotency_key": active_idem_key,
+                    "status": "done",
+                    "data": final_data,
+                    "attribution": build_attribution(),
+                }
+            if status in {"failed", "cancelled", "error"}:
+                return 1, {
+                    "ok": False,
+                    "operation": "factor-icir",
+                    "category": "job_failed",
+                    "task_id": str(data.get("task_id") or ""),
+                    "status": status,
+                    "message": redact_secrets(str(data.get("error") or data.get("message") or f"因子 IC/IR 任务失败：{status}（已退还预留算力，扣 0）"), api_key),
+                    "data": data,
+                }
+
+            task_id = str(data.get("task_id") or data.get("job_id") or "").strip()
+            if not task_id:
+                raise CliError("http_error", "MISSING_TASK_ID", "发起因子 IC/IR 接口未返回 task_id。")
+
+            poll_interval = args.poll_interval if args.poll_interval is not None else _read_env_float(
+                "ZHIQIAO_JOB_POLL_INTERVAL_SECONDS", "ZHIQIAO_OPEN_JOB_POLL_INTERVAL_SECONDS", DEFAULT_POLL_INTERVAL_SECONDS
+            )
+            poll_timeout = args.timeout if args.timeout is not None else _read_env_float(
+                "ZHIQIAO_JOB_TIMEOUT_SECONDS", "ZHIQIAO_OPEN_JOB_TIMEOUT_SECONDS", DEFAULT_POLL_TIMEOUT_SECONDS
+            )
+            poll_path = "/quant/calIcr/progress/"
+            stop_path = "/quant/calIcr/stop/"
+            deadline = monotonic_fn() + poll_timeout
+            try:
+                while monotonic_fn() < deadline:
+                    prog = _unwrap_data(call("POST", poll_path, json_body={"task_id": task_id}))
+                    p_status = str(prog.get("status") or "").strip().lower()
+                    if p_status in {"done", "succeeded", "completed"}:
+                        final_data = {"task_id": task_id, **prog, "status": "done"}
+                        billing = build_billing_summary(final_data, default_search_zero=True)
+                        status_summary = _summarize_factor_icir(final_data, billing)
+                        return 0, {
+                            "status_summary": status_summary,
+                            "billing_summary": billing,
+                            "ok": True,
+                            "operation": "factor-icir",
+                            "task_id": task_id,
+                            "idempotency_key": active_idem_key,
+                            "status": "done",
+                            "data": final_data,
+                            "attribution": build_attribution(),
+                        }
+                    if p_status in {"failed", "cancelled", "error"}:
+                        return 1, {
+                            "ok": False,
+                            "operation": "factor-icir",
+                            "category": "job_failed",
+                            "task_id": task_id,
+                            "status": p_status,
+                            "message": redact_secrets(str(prog.get("error") or prog.get("message") or f"因子 IC/IR 任务失败：{p_status}（已退还预留算力，扣 0）"), api_key),
+                            "data": {"task_id": task_id, **prog},
+                        }
+                    sleep_fn(poll_interval)
+            except CliError as exc:
+                err = exc.to_dict(api_key)
+                err.update({
+                    "operation": "factor-icir",
+                    "task_id": task_id,
+                    "poll_path": poll_path,
+                    "stop_path": stop_path,
+                    "hint": f"任务已创建（task_id={task_id}），轮询中途异常，严禁自动重发创建请求以防重复扣费；请凭 task_id 查询 {poll_path}。",
+                })
+                return 1, err
+
+            timeout_summary = _summarize_factor_icir({"status": "timeout", "task_id": task_id}, {})
+            return 1, {
+                "status_summary": timeout_summary,
+                "ok": False,
+                "operation": "factor-icir",
+                "category": "timeout",
+                "status": "timeout",
+                "task_id": task_id,
+                "poll_path": poll_path,
+                "stop_path": stop_path,
+                "message": "轮询因子 IC/IR 任务超时；任务可能仍在服务端执行，严禁自动重发创建请求以防重复扣费。",
+                "hint": f"请凭 task_id={task_id} 查询 {poll_path} 获取最新进度，或调用 {stop_path} 取消（取消退还预留算力，扣 0）。",
+            }
 
         if args.command == "query-data":
             active_idem_key = (args.idempotency_key or "").strip() or str(uuid.uuid4())
@@ -1333,6 +1651,7 @@ def run_cli(
                 "operation": "query-data",
                 "idempotency_key": active_idem_key,
                 "data": data,
+                "attribution": build_attribution(),
             }
 
         if args.command == "extract-data":
@@ -1349,6 +1668,7 @@ def run_cli(
                 "operation": "extract-data",
                 "idempotency_key": active_idem_key,
                 "data": data,
+                "attribution": build_attribution(),
             }
 
         if args.command == "get-extract-detail":
@@ -1362,11 +1682,22 @@ def run_cli(
                 "include_preset": args.include_preset,
             }
             resp = call("GET", f"/zhiqiaoAgent/api/task/{safe_tid}/extract_detail", query_params=params, timeout=args.timeout)
-            return 0, {"ok": True, "operation": "get-extract-detail", "data": resp}
+            return 0, {
+                "ok": True,
+                "operation": "get-extract-detail",
+                "data": resp,
+                "attribution": build_attribution(),
+            }
 
         if args.command == "export-report":
             exp = do_export(args.report_id, args.format, args.output, timeout=args.timeout)
-            return 0, {"status_summary": exp["status_summary"], "ok": True, "operation": "export-report", **exp}
+            return 0, {
+                "status_summary": exp["status_summary"],
+                "ok": True,
+                "operation": "export-report",
+                **exp,
+                "attribution": build_attribution(),
+            }
 
         if args.command == "generate-report":
             active_idem_key = (args.idempotency_key or "").strip() or str(uuid.uuid4())
@@ -1379,7 +1710,8 @@ def run_cli(
             if args.no_wait:
                 return 0, {
                     "ok": True, "operation": "generate-report", "task_id": task_id,
-                    "idempotency_key": active_idem_key, "status": str(accepted_data.get("status") or "pending"), "data": accepted_data,
+                    "idempotency_key": active_idem_key, "status": str(accepted_data.get("status") or "pending"),
+                    "data": accepted_data, "attribution": build_attribution(),
                 }
 
             poll_interval = args.poll_interval if args.poll_interval is not None else _read_env_float(
@@ -1455,6 +1787,7 @@ def run_cli(
                             "idempotency_key": active_idem_key,
                             "status": status,
                             "data": job,
+                            "attribution": build_attribution(),
                         }
                         if report_id:
                             out_res["report_id"] = report_id

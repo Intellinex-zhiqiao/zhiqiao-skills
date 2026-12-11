@@ -210,6 +210,29 @@ paths:
                 $ref: '#/components/schemas/QuantEnvelope'
         default:
           $ref: '#/components/responses/Error'
+  /quant/loadStrategy/:
+    post:
+      tags: [Strategies]
+      operationId: loadStrategy
+      summary: 读取单条策略详情（只读）
+      description: 免费只读（0 算力消耗）；服务端强制按 API Key 绑定当前用户身份，禁止跨用户读取他人策略。
+      x-availability: available
+      x-required-scopes: [strategy:config:read]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoadStrategyRequest'
+      responses:
+        '200':
+          description: 策略详情配置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuantEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
   /zhiqiaoAgent/api/task/create:
     post:
       tags: [Analysis]
@@ -429,47 +452,127 @@ paths:
       tags: [Backtests]
       operationId: listBacktestHistory
       summary: 分页查询回测历史摘要
-      x-availability: planned
+      description: 免费只读（0 算力消耗）；服务端强制按 API Key 绑定当前用户身份，返回每条回测的总收益、最大回撤与 Sharpe 等摘要指标。
+      x-availability: available
       x-required-scopes: [strategy:backtest:read]
       requestBody:
         required: false
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                page: {type: integer, minimum: 1, default: 1}
-                page_size: {type: integer, minimum: 1, maximum: 100, default: 20}
+              $ref: '#/components/schemas/BacktestHistoryListRequest'
       responses:
         '200':
           description: 回测历史列表
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/QuantEnvelope'
+                $ref: '#/components/schemas/BacktestHistoryListEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
+  /quant/backtest/history/detail/:
+    post:
+      tags: [Backtests]
+      operationId: getBacktestDetail
+      summary: 查询单次回测历史详情（只读）
+      description: 免费只读（0 算力消耗）；服务端强制校验 `task_id` 归属当前 API Key 对应用户，同时返回 `total_return`、`max_drawdown`、`sharpe` 三项核心评估指标与完整结果。
+      x-availability: available
+      x-required-scopes: [strategy:backtest:read]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BacktestHistoryDetailRequest'
+      responses:
+        '200':
+          description: 回测历史详情（含总收益、最大回撤与 Sharpe）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BacktestHistoryDetailEnvelope'
         default:
           $ref: '#/components/responses/Error'
   /quant/calIcr/:
     post:
       tags: [Factors]
       operationId: calculateFactorIcir
-      summary: 发起因子研究（IC / IR）计算
-      x-availability: planned
+      summary: 发起公开因子 IC / IR 与分层收益检验
+      description: |
+        收费操作：预留 5 算力，按任务结算；失败或取消自动退还（扣 0 算力）。
+        `factor_id6` 须传入通过 `GET /quant/data/catalog/?keyword=...` 查到的公开微观 16 位 `id6`（如 `93ef8d17f897e561` PE_TTM）。
+        建议携带唯一 `Idempotency-Key`；若返回 HTTP 202（排队中），请轮询 `POST /quant/calIcr/progress/`，超时严禁重发本接口。
+      x-availability: available
+      x-required-scopes: [strategy:factor:run]
+      x-cost: reserve 5 units; settled on completion, auto-refunded (0 units) on failure or cancellation
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FactorIcirRequest'
+      responses:
+        '200':
+          description: 命中缓存或同步完成时返回 IC / IR 检验结果与 summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FactorIcirEnvelope'
+        '202':
+          description: 任务已入队，返回 `task_id` 供轮询 `/quant/calIcr/progress/`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FactorIcirAcceptedEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
+  /quant/calIcr/progress/:
+    post:
+      tags: [Factors]
+      operationId: getFactorIcirProgress
+      summary: 轮询因子 IC / IR 任务进度与终态汇总
+      description: |
+        免费轮询接口；传入 `task_id`（或同创建参数）查询任务状态，终态返回 `status: "done"` 与 `summary`（含 `ic_mean`、`ir`、`ic_positive_prob`、`layer_returns`、`long_short_direction`、`long_short_return`）。
+      x-availability: available
       x-required-scopes: [strategy:factor:run]
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: true
+              $ref: '#/components/schemas/FactorIcirProgressRequest'
       responses:
         '200':
-          description: 计算结果或进度
+          description: 任务进度或终态汇总
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/QuantEnvelope'
+                $ref: '#/components/schemas/FactorIcirProgressEnvelope'
+        default:
+          $ref: '#/components/responses/Error'
+  /quant/calIcr/stop/:
+    post:
+      tags: [Factors]
+      operationId: stopFactorIcir
+      summary: 取消正在执行的因子 IC / IR 任务（退还预留算力）
+      description: 按 `task_id` 取消当前用户发起的 IC / IR 任务；取消后自动释放全部预留算力（扣 0 算力）。
+      x-availability: available
+      x-required-scopes: [strategy:factor:run]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FactorIcirStopRequest'
+      responses:
+        '200':
+          description: 取消结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FactorIcirStopEnvelope'
         default:
           $ref: '#/components/responses/Error'
   /financeProgram/apiKeyApply/:
@@ -814,6 +917,227 @@ components:
           items:
             type: string
             enum: [card, picks, data]
+    LoadStrategyRequest:
+      type: object
+      required: [id501]
+      additionalProperties: false
+      properties:
+        id501:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: 策略唯一标识 id501
+    BacktestHistoryListRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        page: {type: integer, minimum: 1, default: 1}
+        page_size: {type: integer, minimum: 1, maximum: 100, default: 20}
+    BacktestHistoryItem:
+      type: object
+      additionalProperties: true
+      properties:
+        task_id: {type: string}
+        strategy_name: {type: string}
+        total_return: {type: [number, string, 'null'], description: 总收益率（数值或百分比字符串）}
+        max_drawdown: {type: [number, string, 'null'], description: 最大回撤（数值或百分比字符串）}
+        sharpe: {type: [number, string, 'null'], description: 夏普比率（数值或字符串）}
+        created_at: {}
+    BacktestHistoryListEnvelope:
+      type: object
+      required: [statusCode, data]
+      properties:
+        statusCode: {type: integer}
+        data:
+          type: object
+          additionalProperties: true
+          properties:
+            items:
+              type: array
+              items:
+                $ref: '#/components/schemas/BacktestHistoryItem'
+            total: {type: integer}
+            page: {type: integer}
+            page_size: {type: integer}
+    BacktestHistoryDetailRequest:
+      type: object
+      required: [task_id]
+      additionalProperties: false
+      properties:
+        task_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: 回测任务唯一标识 task_id
+    BacktestHistoryDetailEnvelope:
+      type: object
+      required: [statusCode, data]
+      properties:
+        statusCode: {type: integer}
+        data:
+          type: object
+          additionalProperties: true
+          required: [task_id]
+          properties:
+            task_id: {type: string}
+            total_return: {type: [number, string, 'null'], description: 总收益率（数值或百分比字符串）}
+            max_drawdown: {type: [number, string, 'null'], description: 最大回撤（数值或百分比字符串）}
+            sharpe: {type: [number, string, 'null'], description: 夏普比率（数值或字符串）}
+            config_dict:
+              type: object
+              additionalProperties: true
+            output: {}
+    FactorIcirRequest:
+      type: object
+      required: [factor_id6, start_date, end_date]
+      additionalProperties: false
+      properties:
+        factor_id6:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: 公开微观因子 16 位 id6（如 93ef8d17f897e561 PE_TTM）
+        start_date:
+          type: string
+          format: date
+          description: 统计开始日期（YYYY-MM-DD）
+        end_date:
+          type: string
+          format: date
+          description: 统计结束日期（YYYY-MM-DD）
+        buy_offset:
+          type: integer
+          minimum: 0
+          default: 1
+          description: 买入偏移交易日（默认 1）
+        hold_days:
+          type: integer
+          minimum: 1
+          default: 5
+          description: 持有交易天数（默认 5）
+        layer_count:
+          type: integer
+          minimum: 2
+          maximum: 20
+          default: 5
+          description: 分层数量（默认 5）
+        buy_price_id6:
+          type: [string, 'null']
+          description: 可选公开买入价格指标 id6
+        sell_price_id6:
+          type: [string, 'null']
+          description: 可选公开卖出价格指标 id6
+        stock_pool:
+          type: [string, 'null']
+          description: 可选股票池标识
+    FactorIcirSummary:
+      type: object
+      additionalProperties: true
+      properties:
+        ic_mean: {type: [number, 'null'], description: IC 均值}
+        ir: {type: [number, 'null'], description: 标量 ICIR}
+        ic_positive_prob: {type: [number, 'null'], description: IC 大于 0 的占比}
+        layer_returns:
+          description: 各分层区间收益汇总
+        long_short_direction:
+          type: [string, 'null']
+          description: 按 ic_mean 符号自动判定的多空方向（如 L5-L1 或 L1-L5）
+        long_short_return:
+          type: [number, 'null']
+          description: 按多空方向自动翻转后的多空收益
+        sample_days: {type: [integer, 'null'], description: 有效 IC 样本天数}
+    FactorIcirEnvelope:
+      type: object
+      required: [data]
+      properties:
+        msg: {type: boolean}
+        statusCode: {type: integer}
+        data:
+          type: object
+          additionalProperties: true
+          properties:
+            status:
+              type: string
+              enum: [done, queued, running, failed]
+            task_id: {type: string}
+            summary:
+              $ref: '#/components/schemas/FactorIcirSummary'
+            ic: {}
+            ir: {}
+            layer: {}
+    FactorIcirAcceptedEnvelope:
+      type: object
+      required: [data]
+      properties:
+        msg: {type: boolean}
+        statusCode: {type: integer}
+        data:
+          type: object
+          additionalProperties: true
+          required: [task_id]
+          properties:
+            status:
+              type: string
+              enum: [queued, running, pending]
+            task_id: {type: string}
+    FactorIcirProgressRequest:
+      type: object
+      additionalProperties: true
+      properties:
+        task_id:
+          type: string
+          description: /quant/calIcr/ 返回的任务 ID
+        factor_id6: {type: string}
+        start_date: {type: string, format: date}
+        end_date: {type: string, format: date}
+        buy_offset: {type: integer, minimum: 0}
+        hold_days: {type: integer, minimum: 1}
+        layer_count: {type: integer, minimum: 2, maximum: 20}
+        buy_price_id6: {type: [string, 'null']}
+        sell_price_id6: {type: [string, 'null']}
+        stock_pool: {type: [string, 'null']}
+    FactorIcirProgressEnvelope:
+      type: object
+      required: [data]
+      properties:
+        msg: {type: boolean}
+        statusCode: {type: integer}
+        data:
+          type: object
+          additionalProperties: true
+          properties:
+            status:
+              type: string
+              enum: [done, running, failed]
+            task_id: {type: string}
+            summary:
+              $ref: '#/components/schemas/FactorIcirSummary'
+            ic: {}
+            n: {type: integer}
+            error: {}
+    FactorIcirStopEnvelope:
+      type: object
+      required: [data]
+      properties:
+        msg: {type: boolean}
+        statusCode: {type: integer}
+        data: {}
+    FactorIcirStopRequest:
+      type: object
+      additionalProperties: true
+      properties:
+        task_id:
+          type: string
+          description: 待取消的 IC / IR 任务 ID
+        factor_id6: {type: string}
+        start_date: {type: string, format: date}
+        end_date: {type: string, format: date}
+        buy_offset: {type: integer, minimum: 0}
+        hold_days: {type: integer, minimum: 1}
+        layer_count: {type: integer, minimum: 2, maximum: 20}
+        buy_price_id6: {type: [string, 'null']}
+        sell_price_id6: {type: [string, 'null']}
+        stock_pool: {type: [string, 'null']}
     ApplyApiKeyRequest:
       type: object
       required: [scopes]

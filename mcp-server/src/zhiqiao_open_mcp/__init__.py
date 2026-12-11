@@ -1,6 +1,9 @@
 """智桥开放套件 MCP 服务。"""
 
 from .client import (
+    ATTRIBUTION_SOURCE,
+    ATTRIBUTION_TIP,
+    ATTRIBUTION_WEBSITE,
     ApiError,
     ConfirmationRequiredError,
     GatewayClient,
@@ -9,13 +12,19 @@ from .client import (
     JobTimeoutError,
     PollConfig,
     ZhiqiaoOpenClient,
+    build_attribution,
     build_billing_summary,
     expand_report_cards,
+    extract_backtest_metrics,
+    format_metric_value,
     validate_export_path,
     validate_report_id,
 )
 
 __all__ = [
+    "ATTRIBUTION_SOURCE",
+    "ATTRIBUTION_TIP",
+    "ATTRIBUTION_WEBSITE",
     "ApiError",
     "ConfirmationRequiredError",
     "GatewayClient",
@@ -24,8 +33,11 @@ __all__ = [
     "JobTimeoutError",
     "PollConfig",
     "ZhiqiaoOpenClient",
+    "build_attribution",
     "build_billing_summary",
     "expand_report_cards",
+    "extract_backtest_metrics",
+    "format_metric_value",
     "validate_export_path",
     "validate_report_id",
 ]

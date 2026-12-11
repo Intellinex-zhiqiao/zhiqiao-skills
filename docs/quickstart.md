@@ -5,7 +5,7 @@
 ## 1. 获取 API Key 并加密保存
 
 1. 前往 **[智桥官网（www.zhiqiaoai.com）](https://www.zhiqiaoai.com)** 注册或登录，进入 **「我的」→「开发者 / API Key」**（直达 **[https://www.zhiqiaoai.com/developer/api-keys](https://www.zhiqiaoai.com/developer/api-keys)**）。
-2. 点击 **「新建 API Key」**，权限区可直接点击 **「Skill / MCP 推荐」**（一次精准配齐全部 8 个公开工具所需权限）或 **「一键全选」**（也支持「仅只读（不扣算力）」「量化投研」预设或按最小权限原则单独勾选），创建后完整密钥（以 `sk-` 开头）**仅显示一次**，关闭弹窗后无法找回，请立即点击「复制」。
+2. 点击 **「新建 API Key」**，权限区可直接点击 **「Skill / MCP 推荐」**（一次精准配齐公开工具所需权限）或 **「一键全选」**（也支持「仅只读（不扣算力）」「量化投研」预设或按最小权限原则单独勾选），创建后完整密钥（以 `sk-` 开头）**仅显示一次**，关闭弹窗后无法找回，请立即点击「复制」。
 3. 克隆仓库并运行一行命令，弹出本地小窗口加密保存 Key（自动调用 Windows DPAPI / macOS Keychain / Linux Secret Service，**零明文落盘**）：
 
 ```bash
@@ -56,6 +56,14 @@ python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "贵�
 # 5. 生成 AI 研报并一步免费导出 PDF（也可事后用 export-report 免费导出 pdf/docx/markdown）
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py generate-report --query "分析白酒板块估值" --export-format pdf --output-path ./report.pdf --confirm
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py export-report --report-id <report_id> --format docx --output ./report.docx
+
+# 6. 免费读取策略详情与回测历史列表 / 详情（含总收益、最大回撤、Sharpe）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py load-strategy --id501 <id501>
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py backtest-history --page 1 --page-size 20
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py backtest-detail --task-id <task_id>
+
+# 7. 公开微观因子 IC/IR 与分层收益检验（如 PE_TTM 93ef8d17f897e561；预留 5 算力，失败/取消扣 0）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py factor-icir --factor-id6 93ef8d17f897e561 --start-date 2025-01-01 --end-date 2025-06-30 --confirm
 ```
 
 也可直接运行 `examples/curl/extract-data.sh`、`examples/curl/list-strategies.sh`、`examples/curl/list-backtest-history.sh`、`examples/python/quickstart.py` 或 `examples/typescript/quickstart.ts`。
@@ -73,18 +81,22 @@ python -m venv .venv
 # .venv\Scripts\python -m pip install -e ".[test]"
 ```
 
-当前注册的 8 个 MCP 工具：
+当前注册的 12 个 MCP 工具：
 
 | 工具 | 公网路径 | 计费 |
 |------|------|------|
 | `get_quota_balance` | `GET /vip/open/balance` | 否（免费查询剩余算力、月度额度与 API Key 额度） |
 | `list_data_catalog` | `GET /quant/data/catalog/` | 否（支持 `keyword` / `category` / `stype` / `limit` 检索真实 `id6`） |
 | `list_strategies` | `POST /quant/listStrategiesBySession/` | 否 |
+| `load_strategy` | `POST /quant/loadStrategy/` | 否（按 `id501` 读取本人策略详情） |
+| `list_backtest_history` | `POST /quant/backtest/history/list/` | 否（分页读取本人回测历史摘要） |
+| `get_backtest_detail` | `POST /quant/backtest/history/detail/` | 否（按 `task_id` 读取回测详情，同时展示总收益、最大回撤与 Sharpe） |
 | `query_data` | `POST /quant/data/query/` | 是（按查询规模阶梯扣算力，起步 2 算力，全失败/无效指标 0 行自动退还，扣 0 算力） |
 | `extract_data` | `POST /zhiqiaoAgent/api/data/extract` | 是（自然语言一步取数，全失败释放） |
 | `get_extract_detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | 否（大表免费分页） |
 | `generate_analysis_report` | `POST /zhiqiaoAgent/api/task/create` + `GET /zhiqiaoAgent/api/task/{task_id}/status` | 是（开启联网搜索按次额外扣费；自动展开 `[[CARD:n]]` 为 Markdown 表格，支持 `export_format` + `output_path` 一步导出） |
 | `export_report` | `GET /zhiqiaoAgent/api/reports/{report_id}` 及 `/pdf`、`/docx` | 否（0 额外算力，支持导出 `pdf` / `docx` / `markdown`） |
+| `run_factor_icir` | `POST /quant/calIcr/` + `POST /quant/calIcr/progress/` / `/stop/` | 是（预留 5 算力，按任务结算；失败或取消扣 0；超时返回 `task_id`，严禁重发创建） |
 
 > 每次核心调用均在首行返回统一 `status_summary`（完整完成 / 部分完成 / 无可用数据 0 行扣 0 算力）与 `billing_summary`（`total_quota` / `search_quota` / `search_calls` / `balance_after`），调用收费工具前可先免费调用 `get_quota_balance` 核对余额。
 
