@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import httpx
@@ -16,7 +17,9 @@ from zhiqiao_open_mcp.client import (
     PollConfig,
     ZhiqiaoOpenClient,
     build_billing_summary,
+    build_execution_summary,
     expand_report_cards,
+    generate_conversation_id,
     validate_export_path,
     validate_report_id,
 )
@@ -504,7 +507,7 @@ async def test_mcp_tools_end_to_end_mocked(monkeypatch: pytest.MonkeyPatch, tmp_
         with pytest.raises(ConfirmationRequiredError, match="get_quota_balance"):
             await server.query_data(ids=["30c51cfd8cc2fe09"], start="2026-12-01", end="2026-12-08", require_confirm=False)
         with pytest.raises(ConfirmationRequiredError, match="联网搜索"):
-            await server.generate_analysis_report(query="分析茅台", enable_search=True, require_confirm=False)
+            await server.ask_zhiqiao_agent(query="分析茅台", enable_search=True, require_confirm=False)
         assert calls == []
 
         # 1. get_quota_balance（免费）
@@ -549,8 +552,8 @@ async def test_mcp_tools_end_to_end_mocked(monkeypatch: pytest.MonkeyPatch, tmp_
         assert "没有找到指标 close" in qd_bad["status_summary"]
         assert qd_bad["billing_summary"]["total_quota"] == 0
 
-        # 7. generate_analysis_report（自动展开 [[CARD:1]] + 一步落盘且不把 export 参数发给 /task/create）
-        rpt = await server.generate_analysis_report(
+        # 7. ask_zhiqiao_agent（自动生成 conversation_id + 展开 [[CARD:1]] + execution_summary + 一步落盘且不把 export 参数发给 /task/create）
+        rpt = await server.ask_zhiqiao_agent(
             query="分析茅台",
             speed_mode="fast",
             require_confirm=True,
@@ -559,12 +562,20 @@ async def test_mcp_tools_end_to_end_mocked(monkeypatch: pytest.MonkeyPatch, tmp_
         )
         assert rpt["task_id"] == "tsk_9"
         assert rpt["report_id"] == "rpt_9"
+        assert re.fullmatch(r"conv_[0-9a-f]{16}", rpt["conversation_id"])
+        assert "conversation_id" in rpt["conversation_tip"]
+        assert rpt["execution_summary"]["exportable_report_id"] == "rpt_9"
         assert "[[CARD:" not in rpt["final_result"]
         assert "| 年度 | 营收 |" in rpt["final_result"]
         assert rpt["billing_summary"] == {"total_quota": 10, "search_quota": 2, "search_calls": 1, "balance_after": 240}
         assert (tmp_path / "out/mt.pdf").read_bytes().startswith(b"%PDF-")
         create_call = [c for c in calls if c[1] == "/zhiqiaoAgent/api/task/create"][-1]
-        assert create_call[2] == {"query": "分析茅台", "speed_mode": "fast", "enable_search": True}
+        assert create_call[2] == {
+            "query": "分析茅台",
+            "speed_mode": "fast",
+            "enable_search": True,
+            "conversation_id": rpt["conversation_id"],
+        }
 
         # 8. export_report（docx & markdown）
         exp_docx = await server.export_report(report_id="rpt_9", format="docx", output_path="mt.docx")
@@ -663,7 +674,7 @@ async def test_partial_report_auto_expands_and_markdown_export_fallback(
 
     async with make_client(handler) as client:
         monkeypatch.setattr(server, "gateway", lambda: client)
-        rpt = await server.generate_analysis_report(
+        rpt = await server.ask_zhiqiao_agent(
             query="部分研报",
             require_confirm=True,
             export_format="markdown",
@@ -887,7 +898,7 @@ async def test_run_factor_icir_poll_error_preserves_task_id_and_backtest_percent
 
 
 @pytest.mark.asyncio
-async def test_all_12_mcp_tools_attach_isolated_attribution_and_skip_on_non_success(
+async def test_all_16_mcp_tools_attach_isolated_attribution_and_skip_on_non_success(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -930,6 +941,11 @@ async def test_all_12_mcp_tools_attach_isolated_attribution_and_skip_on_non_succ
                 200,
                 json={"task_id": "tsk_attr_1", "status": "completed", "report_id": "rpt_attr_1", "final_result": "# 报告正文"},
             )
+        if path == "/zhiqiaoAgent/api/reports":
+            return httpx.Response(
+                200,
+                json=[{"report_id": "rpt_attr_1", "task_id": "tsk_attr_1", "title": "白酒报告", "deleted": False}],
+            )
         if path == "/zhiqiaoAgent/api/reports/rpt_attr_1":
             return httpx.Response(200, json={"report_id": "rpt_attr_1", "final_result": "# 报告正文", "cards": []})
         if path == "/zhiqiaoAgent/api/reports/rpt_attr_1/pdf":
@@ -947,6 +963,23 @@ async def test_all_12_mcp_tools_attach_isolated_attribution_and_skip_on_non_succ
                     },
                 },
             )
+        if path == "/quant/calIcr/progress/":
+            return httpx.Response(
+                200,
+                json={
+                    "msg": True,
+                    "data": {
+                        "status": "done",
+                        "task_id": "icir_attr_1",
+                        "summary": {"ic_mean": 0.03, "ir": 0.5, "ic_positive_prob": 0.6, "long_short_direction": "L5-L1", "long_short_return": 0.08},
+                    },
+                },
+            )
+        if path == "/quant/calIcr/stop/":
+            return httpx.Response(
+                200,
+                json={"msg": True, "data": {"cancelled": True, "task_id": "icir_attr_1"}},
+            )
         raise AssertionError(f"unexpected path: {path}")
 
     monkeypatch.chdir(tmp_path)
@@ -962,12 +995,14 @@ async def test_all_12_mcp_tools_attach_isolated_attribution_and_skip_on_non_succ
             "query_data": await server.query_data(ids=["30c51cfd8cc2fe09"], start="2025-01-02", end="2025-01-10", require_confirm=True),
             "extract_data": await server.extract_data(query="贵州茅台收盘价", require_confirm=True),
             "get_extract_detail": await server.get_extract_detail(task_id="ext_1"),
-            "generate_analysis_report": await server.generate_analysis_report(
+            "ask_zhiqiao_agent": await server.ask_zhiqiao_agent(
                 query="分析白酒",
                 export_format="pdf",
                 output_path="rep_inline.pdf",
                 require_confirm=True,
             ),
+            "get_agent_task_status": await server.get_agent_task_status(task_id="tsk_attr_1"),
+            "list_reports": await server.list_reports(),
             "export_report": await server.export_report(report_id="rpt_attr_1", format="pdf", output_path="rep_standalone.pdf"),
             "run_factor_icir": await server.run_factor_icir(
                 factor_id6="93ef8d17f897e561",
@@ -975,6 +1010,8 @@ async def test_all_12_mcp_tools_attach_isolated_attribution_and_skip_on_non_succ
                 end_date="2025-06-30",
                 require_confirm=True,
             ),
+            "get_factor_icir_progress": await server.get_factor_icir_progress(task_id="icir_attr_1"),
+            "stop_factor_icir": await server.stop_factor_icir(task_id="icir_attr_1"),
         }
 
     assert set(results) == set(server.TOOL_CONTRACTS)
@@ -991,7 +1028,7 @@ async def test_all_12_mcp_tools_attach_isolated_attribution_and_skip_on_non_succ
     assert results["get_quota_balance"]["remaining_quota"] == 188
     assert results["list_strategies"]["result"][0]["id501"] == "s1"
     assert results["get_extract_detail"]["total_rows"] == 1
-    assert "attribution" not in results["generate_analysis_report"]["export"]
+    assert "attribution" not in results["ask_zhiqiao_agent"]["export"]
 
     # 校验 run_factor_icir 在 timeout / poll_error 非成功返回时不误标 attribution
     def timeout_handler(request: httpx.Request) -> httpx.Response:
@@ -1011,3 +1048,530 @@ async def test_all_12_mcp_tools_attach_isolated_attribution_and_skip_on_non_succ
         )
     assert poll_err_res["status"] == "poll_error"
     assert "attribution" not in poll_err_res
+
+
+@pytest.mark.asyncio
+async def test_progress_keepalive_wait_false_timeout_and_new_three_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    monkeypatch.chdir(tmp_path)
+    events: list[tuple[float, float | None, str | None]] = []
+
+    class FakeContext:
+        async def report_progress(
+            self, progress: float, total: float | None = None, message: str | None = None
+        ) -> None:
+            events.append((progress, total, message))
+
+    ctx = FakeContext()
+    seen_create_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        if path == "/zhiqiaoAgent/api/data/extract":
+            return httpx.Response(200, json={"code": 0, "data": {"task_id": "ext_p", "groups": []}})
+        if path == "/zhiqiaoAgent/api/task/create":
+            seen_create_bodies.append(body)
+            return httpx.Response(200, json={"task_id": "tsk_async_1", "status": "pending", "query": body["query"]})
+        if path == "/zhiqiaoAgent/api/task/tsk_async_1/status":
+            return httpx.Response(200, json={"task_id": "tsk_async_1", "status": "executing"})
+        if path == "/zhiqiaoAgent/api/reports/rpt_exp/pdf":
+            return httpx.Response(200, content=b"%PDF-1.7\nkeepalive", headers={"Content-Type": "application/pdf"})
+        if path == "/quant/calIcr/":
+            return httpx.Response(202, json={"msg": True, "data": {"status": "queued", "task_id": "icir_async_1"}})
+        if path == "/quant/calIcr/progress/":
+            return httpx.Response(
+                200,
+                json={
+                    "msg": True,
+                    "data": {
+                        "status": "done",
+                        "task_id": "icir_async_1",
+                        "summary": {"ic_mean": 0.05, "ir": 0.8, "ic_positive_prob": 0.65, "long_short_direction": "L5-L1", "long_short_return": 0.09},
+                        "ic": [0.01] * 100,
+                        "layer": {"L1": [1.0] * 100},
+                    },
+                },
+            )
+        if path == "/quant/calIcr/stop/":
+            return httpx.Response(200, json={"msg": True, "data": {"cancelled": True, "task_id": body["task_id"]}})
+        raise AssertionError(f"unexpected path: {path}")
+
+    async with make_client(handler, poll=PollConfig(interval_seconds=0.01, timeout_seconds=0.03)) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        # 1. extract_data & export_report emit progress events
+        await server.extract_data(query="茅台收盘价", require_confirm=True, ctx=ctx)
+        assert len(events) >= 2
+        events.clear()
+        await server.export_report(report_id="rpt_exp", format="pdf", output_path="e.pdf", ctx=ctx)
+        assert len(events) >= 2
+
+        # 2. conversation_id validation & pass-through + wait=False
+        with pytest.raises(ValueError, match="conversation_id"):
+            await server.ask_zhiqiao_agent(
+                query="追问", conversation_id="bad id with space!", require_confirm=True, wait=False
+            )
+        async_rpt = await server.ask_zhiqiao_agent(
+            query="追问茅台",
+            conversation_id="conv_2026-01_A",
+            require_confirm=True,
+            wait=False,
+            ctx=ctx,
+        )
+        assert async_rpt["task_id"] == "tsk_async_1"
+        assert async_rpt["poll_tool"] == "get_agent_task_status"
+        assert async_rpt["conversation_id"] == "conv_2026-01_A"
+        assert "conversation_id" in async_rpt["conversation_tip"]
+        assert "execution_summary" in async_rpt
+        assert seen_create_bodies[-1]["conversation_id"] == "conv_2026-01_A"
+
+        # 3. ask_zhiqiao_agent wait=True timeout returns structured task_id + auto conversation_id (no raw raise)
+        to_rpt = await server.ask_zhiqiao_agent(query="慢报告", require_confirm=True, wait=True, ctx=ctx)
+        assert to_rpt["status"] == "timeout"
+        assert to_rpt["task_id"] == "tsk_async_1"
+        assert to_rpt["poll_tool"] == "get_agent_task_status"
+        assert re.fullmatch(r"conv_[0-9a-f]{16}", to_rpt["conversation_id"])
+        assert "conversation_id" in to_rpt["conversation_tip"]
+        assert "execution_summary" in to_rpt
+
+        # 4. run_factor_icir wait=False -> get_factor_icir_progress -> stop_factor_icir
+        async_icir = await server.run_factor_icir(
+            factor_id6="93ef8d17f897e561",
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+            require_confirm=True,
+            wait=False,
+            ctx=ctx,
+        )
+        assert async_icir["task_id"] == "icir_async_1"
+        assert async_icir["poll_tool"] == "get_factor_icir_progress"
+        assert async_icir["stop_tool"] == "stop_factor_icir"
+
+        prog_summary = await server.get_factor_icir_progress(task_id="icir_async_1", detail_level="summary")
+        assert prog_summary["detail_level"] == "summary"
+        assert prog_summary["summary"]["ic_mean"] == 0.05
+        assert prog_summary["summary"]["ir"] == 0.8
+        assert "trimmed_fields" in prog_summary and "ic" in prog_summary["trimmed_fields"]
+
+        prog_full = await server.get_factor_icir_progress(task_id="icir_async_1", detail_level="full")
+        assert prog_full["detail_level"] == "full"
+        assert len(prog_full["ic"]) == 100
+
+        stopped = await server.stop_factor_icir(task_id="icir_async_1")
+        assert stopped["cancelled"] is True
+
+
+@pytest.mark.asyncio
+async def test_slimming_detail_level_max_rows_preview_and_report_preview(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    monkeypatch.chdir(tmp_path)
+    long_body = ("# 深度分析\n\n" + "内容段落" * 1200) + "\n\n[[CARD:1]]"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/quant/backtest/history/detail/":
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": 200,
+                    "data": {
+                        "task_id": "bt_slim",
+                        "total_return": 0.42,
+                        "max_drawdown": -0.11,
+                        "sharpe": 1.88,
+                        "config_dict": {"buy": [{"id": i} for i in range(50)]},
+                        "output": {"daily_nav": [1.0 + i * 0.001 for i in range(500)]},
+                    },
+                },
+            )
+        if path == "/quant/loadStrategy/":
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": 200,
+                    "data": {
+                        "id501": "s_big",
+                        "name": "多因子策略",
+                        "config": {"nodes": [{"k": i} for i in range(200)]},
+                    },
+                },
+            )
+        if path == "/quant/data/query/":
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": 200,
+                    "data": {
+                        "columns": ["id", "name", "date", "code", "value"],
+                        "rows": [["30c51cfd8cc2fe09", "收盘价", f"2025-01-{i:02d}", "600519", 1500 + i] for i in range(1, 26)],
+                        "missing": [],
+                        "failed": [],
+                        "quota_cost": 2,
+                    },
+                },
+            )
+        if path == "/zhiqiaoAgent/api/task/tsk_long/status":
+            return httpx.Response(
+                200,
+                json={"task_id": "tsk_long", "status": "completed", "report_id": "rpt_long", "final_result": ""},
+            )
+        if path == "/zhiqiaoAgent/api/reports/rpt_long":
+            return httpx.Response(
+                200,
+                json={
+                    "report_id": "rpt_long",
+                    "final_result": long_body,
+                    "cards": [{"id": 1, "type": "kv", "title": "指标", "items": [{"k": "ROE", "v": "25%"}]}],
+                },
+            )
+        raise AssertionError(f"unexpected path: {path}")
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        # 1. get_backtest_detail summary preserves 3 metrics & trims heavy payload; full keeps all
+        bt_sum = await server.get_backtest_detail(task_id="bt_slim", detail_level="summary")
+        assert bt_sum["detail_level"] == "summary"
+        assert bt_sum["total_return"] == 0.42
+        assert bt_sum["max_drawdown"] == -0.11
+        assert bt_sum["sharpe"] == 1.88
+        assert bt_sum["metrics_summary"] == {"total_return": 0.42, "max_drawdown": -0.11, "sharpe": 1.88}
+        assert bt_sum.get("trimmed_fields")
+
+        bt_full = await server.get_backtest_detail(task_id="bt_slim", detail_level="full")
+        assert bt_full["detail_level"] == "full"
+        assert len(bt_full["output"]["daily_nav"]) == 500
+
+        # 2. load_strategy summary vs full
+        st_sum = await server.load_strategy(id501="s_big", detail_level="summary")
+        assert st_sum["detail_level"] == "summary"
+        assert st_sum["name"] == "多因子策略"
+        st_full = await server.load_strategy(id501="s_big", detail_level="full")
+        assert st_full["detail_level"] == "full"
+        assert len(st_full["config"]["nodes"]) == 200
+
+        # 3. query_data max_rows_preview truncation
+        qd = await server.query_data(
+            ids=["30c51cfd8cc2fe09"],
+            start="2025-01-01",
+            end="2025-01-25",
+            require_confirm=True,
+            max_rows_preview=5,
+        )
+        assert qd["truncated"] is True
+        assert qd["returned_rows"] == 5
+        assert qd["total_rows"] == 25
+        assert len(qd["rows"]) == 5
+        assert "truncation_hint" in qd
+
+        # 4. get_agent_task_status strips cards, truncates to 3000 chars by default, include_full_text=True keeps all
+        rpt_preview = await server.get_agent_task_status(task_id="tsk_long", include_full_text=False)
+        assert "cards" not in rpt_preview
+        assert rpt_preview["cards_inlined"] is True
+        assert rpt_preview["card_count"] == 1
+        assert rpt_preview["content_truncated"] is True
+        assert rpt_preview["preview_chars"] == 3000
+        assert rpt_preview["total_chars"] > 3000
+        assert "full_text_hint" in rpt_preview
+        assert rpt_preview["execution_summary"]["exportable_report_id"] == "rpt_long"
+
+        rpt_full = await server.get_agent_task_status(task_id="tsk_long", include_full_text=True)
+        assert rpt_full["content_truncated"] is False
+        assert "| ROE | 25% |" in rpt_full["final_result"]
+        assert len(rpt_full["final_result"]) > 3000
+
+
+def test_generate_conversation_id_and_build_execution_summary() -> None:
+    cid = generate_conversation_id()
+    assert re.fullmatch(r"conv_[0-9a-f]{16}", cid)
+    assert cid != generate_conversation_id()
+
+    # 真实字段完整提取（对外字段名不含内部架构词）
+    rich = build_execution_summary(
+        {
+            "status": "partial",
+            "report_id": "rpt_sum_1",
+            "planner_output": {"intent": "stock_diagnosis", "intent_chinese_name": "个股财务体检"},
+            "review_artifact": {
+                "limitations": ["缺少最新季报现金流明细"],
+                "has_failed_required": True,
+            },
+            "quota_consumed": {"amount": 0, "skipped": True, "msg": "早退未扣费"},
+        }
+    )
+    assert rich["status"] == "partial"
+    assert rich["analysis_type"] == "个股财务体检"
+    assert rich["exportable_report_id"] == "rpt_sum_1"
+    assert rich["limitations"] == ["缺少最新季报现金流明细"]
+    assert rich["has_incomplete_data"] is True
+    assert rich["zero_quota_early_exit"] is True
+    assert rich.get("quota_note")
+    assert all("planner" not in k.lower() for k in rich)
+
+    # amount == 0 触发早退 0 算力
+    zero_amt = build_execution_summary({"status": "completed", "quota_consumed": {"amount": 0}})
+    assert zero_amt["zero_quota_early_exit"] is True
+    assert zero_amt.get("quota_note")
+
+    # 字段缺失时不臆造
+    minimal = build_execution_summary({"status": "pending"})
+    assert minimal == {"status": "pending"}
+    assert "analysis_type" not in minimal
+    assert "exportable_report_id" not in minimal
+    assert "limitations" not in minimal
+    assert "has_incomplete_data" not in minimal
+    assert "zero_quota_early_exit" not in minimal
+
+
+@pytest.mark.asyncio
+async def test_ask_zhiqiao_agent_conversation_id_poll_error_and_list_reports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    seen_limits: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/zhiqiaoAgent/api/task/create":
+            return httpx.Response(200, json={"task_id": "tsk_pe_1", "status": "pending"})
+        if path == "/zhiqiaoAgent/api/task/tsk_pe_1/status":
+            return httpx.Response(503, json={"detail": {"code": "upstream_unavailable", "message": "busy"}})
+        if path == "/zhiqiaoAgent/api/reports":
+            seen_limits.append(request.url.params.get("limit", ""))
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "report_id": "rpt_1",
+                        "task_id": "tsk_1",
+                        "conversation_id": "conv_aabbccddeeff0011",
+                        "title": "白酒估值复盘",
+                        "created_at": "2026-12-10T09:00:00Z",
+                        "status": "completed",
+                        "intent": "sector_analysis",
+                        "intent_chinese_name": "行业估值分析",
+                        "abstract": "很长的摘要不应返回",
+                        "preview": "很长的预览不应返回",
+                        "final_result": "# 完整正文不应返回",
+                        "deleted": False,
+                    },
+                    {
+                        "report_id": "rpt_del",
+                        "title": "已删报告",
+                        "deleted": True,
+                    },
+                ],
+            )
+        raise AssertionError(f"unexpected path: {path}")
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        # 1. preview mode: explicit conversation_id echoed; omitted hints auto-generation; invalid rejected
+        with pytest.raises(ConfirmationRequiredError, match="conv_explicit_1"):
+            await server.ask_zhiqiao_agent(
+                query="追问", conversation_id="conv_explicit_1", require_confirm=False
+            )
+        with pytest.raises(ConfirmationRequiredError, match="自动生成"):
+            await server.ask_zhiqiao_agent(query="新问题", require_confirm=False)
+        with pytest.raises(ValueError, match="conversation_id"):
+            await server.ask_zhiqiao_agent(
+                query="非法", conversation_id="bad id!", require_confirm=False
+            )
+
+        # 2. poll_error branch preserves auto-generated conversation_id + conversation_tip + execution_summary
+        pe = await server.ask_zhiqiao_agent(query="轮询报错", require_confirm=True, wait=True)
+        assert pe["status"] == "poll_error"
+        assert pe["task_id"] == "tsk_pe_1"
+        assert re.fullmatch(r"conv_[0-9a-f]{16}", pe["conversation_id"])
+        assert "conversation_id" in pe["conversation_tip"]
+        assert "execution_summary" in pe
+
+        # 3. list_reports: default limit=20, boundary checks, deleted filtered, slimmed, attribution attached
+        for bad_limit in (0, 201, -1, True):
+            with pytest.raises(ValueError):
+                await server.list_reports(limit=bad_limit)  # type: ignore[arg-type]
+
+        res = await server.list_reports()
+        assert seen_limits == ["20"]
+        assert res["limit"] == 20
+        assert res["count"] == 1
+        assert len(res["reports"]) == 1
+        item = res["reports"][0]
+        assert item["report_id"] == "rpt_1"
+        assert item["analysis_type"] == "行业估值分析"
+        assert item["conversation_id"] == "conv_aabbccddeeff0011"
+        assert item["task_id"] == "tsk_1"
+        assert item["status"] == "completed"
+        for forbidden_key in ("abstract", "preview", "final_result", "deleted"):
+            assert forbidden_key not in item
+        assert "attribution" in res
+
+
+def test_extract_actual_date_label_and_append_summary() -> None:
+    from zhiqiao_open_mcp.client import append_actual_date_to_summary, extract_actual_date_label
+
+    # 1. Single date: start_time == end_time (with timestamp/compact normalization)
+    assert extract_actual_date_label({"start_time": "2026-12-11", "end_time": "2026-12-11"}) == "数据日期：2026-12-11"
+    assert extract_actual_date_label({"start_time": "2026-12-11 09:30:00", "end_time": "2026-12-11T15:00:00"}) == "数据日期：2026-12-11"
+    assert extract_actual_date_label({"actual_date": "20261211"}) == "数据日期：2026-12-11"
+    assert extract_actual_date_label({"trade_date": "2026/12/11"}) == "数据日期：2026-12-11"
+    assert extract_actual_date_label({"date": "2026-12-11"}) == "数据日期：2026-12-11"
+
+    # 2. Date range: start_time != end_time
+    assert (
+        extract_actual_date_label({"start_time": "2026-12-05", "end_time": "2026-12-11"})
+        == "数据区间：2026-12-05 ~ 2026-12-11"
+    )
+    assert (
+        extract_actual_date_label({"start_date": "2026-12-01", "end_date": "2026-12-10"})
+        == "数据区间：2026-12-01 ~ 2026-12-10"
+    )
+
+    # 3. Nested data / meta / groups / results fallback
+    assert (
+        extract_actual_date_label({"data": {"meta": {"start_time": "2026-12-08", "end_time": "2026-12-11"}}})
+        == "数据区间：2026-12-08 ~ 2026-12-11"
+    )
+    assert (
+        extract_actual_date_label({"meta": {"actual_date": "2026-12-11"}})
+        == "数据日期：2026-12-11"
+    )
+    assert (
+        extract_actual_date_label({"groups": [{"start_time": "2026-12-11", "end_time": "2026-12-11", "results": []}]})
+        == "数据日期：2026-12-11"
+    )
+    assert (
+        extract_actual_date_label({
+            "groups": [{"results": [{"code": "600519", "trade_date": "2026-12-09"}, {"code": "600519", "trade_date": "2026-12-11"}]}]
+        })
+        == "数据区间：2026-12-09 ~ 2026-12-11"
+    )
+    # 3b. target_date / start_date / end_date / as_of_date compatibility & precedence
+    assert extract_actual_date_label({"target_date": "2026-12-11"}) == "数据日期：2026-12-11"
+    assert (
+        extract_actual_date_label({
+            "as_of_date": "2026-12-14",
+            "groups": [{"results": [{"target_date": "2026-12-11"}]}],
+        })
+        == "数据日期：2026-12-11"
+    )
+    assert (
+        extract_actual_date_label({
+            "as_of_date": "2026-12-14",
+            "groups": [{"results": [{"start_date": "2026-12-05", "end_date": "2026-12-11"}]}],
+        })
+        == "数据区间：2026-12-05 ~ 2026-12-11"
+    )
+    assert (
+        extract_actual_date_label({"task_id": "ext_asof", "as_of_date": "2026-12-14", "groups": []})
+        == "数据日期：2026-12-14"
+    )
+
+    # 4. Safe degradation when no real date exists (never fabricate on missing/invalid values)
+    assert extract_actual_date_label({"task_id": "ext_none", "groups": []}) is None
+    assert extract_actual_date_label({"start_time": "2026-99-99", "end_time": "not-a-date", "as_of_date": "bad", "date": True}) is None
+    base = "完整完成：返回 1 组共 1 行。"
+    assert append_actual_date_to_summary(base, {"task_id": "ext_none", "groups": []}) == base
+
+    # 5. Append & deduplication
+    appended = append_actual_date_to_summary(base, {"actual_date": "2026-12-11"})
+    assert appended == "完整完成：返回 1 组共 1 行，数据日期：2026-12-11。"
+    assert append_actual_date_to_summary(appended, {"actual_date": "2026-12-11"}) == appended
+    assert append_actual_date_to_summary(appended, {"start_time": "2026-12-01", "end_time": "2026-12-11"}) == appended
+
+
+@pytest.mark.asyncio
+async def test_mcp_extract_data_status_summary_echoes_actual_date_and_range(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    responses = iter([
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_d1",
+                "extract_id": "ext_d1",
+                "start_time": "2026-12-11",
+                "end_time": "2026-12-11",
+                "groups": [{"results": [{"code": "600519.SH"}]}],
+                "meta": {"quota_charged": 1},
+            },
+        },
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_d2",
+                "extract_id": "ext_d2",
+                "groups": [{"results": [{"code": "600519.SH"}]}],
+                "meta": {"start_time": "2026-12-05", "end_time": "2026-12-11", "quota_charged": 1},
+            },
+        },
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_d3",
+                "extract_id": "ext_d3",
+                "groups": [{"results": [{"code": "600519.SH"}]}],
+                "meta": {"quota_charged": 1},
+            },
+        },
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_d3b",
+                "extract_id": "ext_d3b",
+                "as_of_date": "2026-12-14",
+                "groups": [{"results": [{"code": "600519.SH"}]}],
+                "meta": {"quota_charged": 1},
+            },
+        },
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_d4",
+                "extract_id": "ext_d4",
+                "trade_date": "2026-12-11",
+                "groups": [{"results": []}],
+                "meta": {"quota_charged": 0},
+            },
+        },
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/zhiqiaoAgent/api/data/extract"
+        return httpx.Response(200, json=next(responses))
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        r1 = await server.extract_data(query="昨日涨幅 > 5% 的 A 股", require_confirm=True)
+        assert "数据日期：2026-12-11" in r1["status_summary"]
+        assert r1["status_summary"].count("数据日期：") == 1
+
+        r2 = await server.extract_data(query="贵州茅台近5个交易日收盘价", require_confirm=True)
+        assert "数据区间：2026-12-05 ~ 2026-12-11" in r2["status_summary"]
+        assert r2["status_summary"].count("数据区间：") == 1
+
+        r3 = await server.extract_data(query="无日期字段降级", require_confirm=True)
+        assert "数据日期：" not in r3["status_summary"]
+        assert "数据区间：" not in r3["status_summary"]
+
+        r3b = await server.extract_data(query="仅含as_of_date回退", require_confirm=True)
+        assert "数据日期：2026-12-14" in r3b["status_summary"]
+
+        r4 = await server.extract_data(query="昨日无命中", require_confirm=True)
+        assert "无可用数据" in r4["status_summary"]
+        assert "数据日期：2026-12-11" in r4["status_summary"]
+

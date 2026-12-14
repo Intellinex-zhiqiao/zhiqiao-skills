@@ -116,10 +116,16 @@ def test_mcp_tools_only_bind_available_operations() -> None:
         "query_data",
         "extract_data",
         "get_extract_detail",
-        "generate_analysis_report",
+        "ask_zhiqiao_agent",
+        "get_agent_task_status",
+        "list_reports",
         "export_report",
         "run_factor_icir",
+        "get_factor_icir_progress",
+        "stop_factor_icir",
     }
+    assert "generate_analysis_report" not in contracts
+    assert "get_report_status" not in contracts
     for tool, contract in contracts.items():
         path = contract["path"]
         method = contract["method"]
@@ -187,9 +193,72 @@ def test_mcp_tool_inputs_match_openapi_request_schemas() -> None:
             "idempotency_key",
             "export_format",
             "output_path",
+            "wait",
+            "detail_level",
+            "max_rows_preview",
+            "include_full_text",
+            "ctx",
         }
         assert set(schema.get("required", [])).issubset(params), tool_name
         assert params.issubset(set(schema.get("properties", {}))), tool_name
+
+
+def test_openapi_create_analysis_task_supports_conversation_id_and_additional_properties_false() -> None:
+    document = _load_openapi()
+    schema = document["components"]["schemas"]["CreateAnalysisTaskRequest"]
+    assert schema.get("additionalProperties") is False
+    conv = schema["properties"]["conversation_id"]
+    assert conv["type"] == "string"
+    assert conv["pattern"] == r"^[A-Za-z0-9_-]{1,64}$"
+
+
+def test_all_16_mcp_tools_declare_accurate_tool_annotations() -> None:
+    server_mod = _load_mcp_server()
+    tools = {t.name: t for t in server_mod.mcp._tool_manager.list_tools()}
+    assert set(tools) == set(server_mod.TOOL_CONTRACTS)
+    assert len(tools) == 16
+    assert "generate_analysis_report" not in tools
+    assert "get_report_status" not in tools
+
+    readonly_tools = {
+        "get_quota_balance",
+        "list_data_catalog",
+        "list_strategies",
+        "load_strategy",
+        "list_backtest_history",
+        "get_backtest_detail",
+        "get_extract_detail",
+        "get_agent_task_status",
+        "list_reports",
+        "get_factor_icir_progress",
+    }
+    free_mutating_tools = {"export_report", "stop_factor_icir"}
+    paid_action_tools = {
+        "query_data",
+        "extract_data",
+        "ask_zhiqiao_agent",
+        "run_factor_icir",
+    }
+    assert len(readonly_tools) == 10
+    assert len(free_mutating_tools) == 2
+    assert len(paid_action_tools) == 4
+    assert readonly_tools | free_mutating_tools | paid_action_tools == set(tools)
+
+    for name, tool in tools.items():
+        ann = tool.annotations
+        assert ann is not None, f"{name} missing ToolAnnotations"
+        assert ann.destructiveHint is False, name
+        assert ann.openWorldHint is True, name
+        if name in readonly_tools:
+            assert ann.readOnlyHint is True, name
+            assert ann.idempotentHint is True, name
+        elif name in free_mutating_tools:
+            assert ann.readOnlyHint is False, name
+            assert ann.idempotentHint is True, name
+        else:
+            assert ann.readOnlyHint is False, name
+            assert ann.idempotentHint is False, name
+        assert "ctx" not in (tool.parameters or {}).get("properties", {}), f"{name} leaked ctx"
 
 
 def test_planned_capabilities_are_not_registered_as_mcp_tools() -> None:
@@ -228,6 +297,7 @@ def test_secret_scan_rules_cover_internal_leaks_banned_terms_and_allow_placehold
         ("C:\\" + "Users\\dev\\file", "local absolute path"),
         ("repo open" + "_platform", "internal repo name"),
         ("repo zhiqiao" + "_agent", "internal repo name"),
+        ("path/zhiqiao" + "_agent/src", "internal repo name"),
         ("repo quant" + "_api", "internal repo name"),
         ("repo account" + "_backend", "internal repo name"),
         ("sk-" + "prod1234567890abcd", "sk API key"),
@@ -244,6 +314,7 @@ def test_secret_scan_rules_cover_internal_leaks_banned_terms_and_allow_placehold
         "sk-test-" + "key_value_001",
         "https://api.zhiqiaocaijing.com/zhiqiaoAgent/api/data/extract",
         "机器学习模型 / 运行机器学习（ml:model:read / ml:task:run）",
+        "MCP tool ask_zhiqiao_agent",
     ]
     for safe in safe_samples:
         assert module.scan_text(safe, "safe.md") == [], safe
@@ -285,3 +356,90 @@ def test_mcp_instructions_and_skill_md_include_attribution_and_super_board_guida
     assert mcp_build_attribution()["source"] == "智桥财经"
     cli_attr["source"] = "mutated"
     assert cli_mod.build_attribution()["source"] == "智桥财经"
+
+
+def test_update_check_guidance_and_mcp_reload_reminder_in_docs() -> None:
+    skill_md = (REPO_ROOT / "skills/zhiqiao-skills/SKILL.md").read_text(encoding="utf-8")
+    readme_md = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+
+    # SKILL.md SOP 第 0 步：新会话首次调用前自检更新 + MCP 重载提醒
+    assert "## 标准作业流程（SOP）" in skill_md
+    sop_body = skill_md.split("## 标准作业流程（SOP）", 1)[1].split("## ", 1)[0]
+    assert "0. **新会话首次调用前自检更新" in sop_body
+    assert "git pull --ff-only" in sop_body
+    assert "自动跳过" in sop_body
+    assert "绝不阻塞" in sop_body
+    assert "重启/重载本地 MCP 进程" in sop_body
+
+    # README.md：新会话首次调用前自检更新 + MCP 重载提醒
+    assert "git pull --ff-only" in readme_md
+    assert "新会话首次调用前" in readme_md
+    assert "自动跳过" in readme_md
+    assert "绝不阻塞" in readme_md
+    assert "重启/重载本地 MCP 进程" in readme_md
+
+
+def test_query_data_vs_extract_data_hard_routing_in_mcp_and_skill() -> None:
+    server_mod = _load_mcp_server()
+    instructions = server_mod.mcp.instructions or ""
+    assert "query_data" in instructions
+    assert "extract_data" in instructions
+    assert "NEVER call query_data" in instructions
+    assert "MUST call extract_data" in instructions
+    assert "full-market conditional screening" in instructions
+
+    q_doc = server_mod.query_data.__doc__ or ""
+    assert "全市场条件筛选" in q_doc
+    assert "复杂衍生因子" in q_doc
+    assert "严禁调用 query_data" in q_doc
+    assert "必须直接调用 extract_data" in q_doc
+
+    e_doc = server_mod.extract_data.__doc__ or ""
+    assert "全市场条件筛选" in e_doc
+    assert "复杂衍生因子" in e_doc
+    assert "严禁调用 query_data" in e_doc
+    assert "必须直接调用 extract_data" in e_doc
+
+    skill_md = (REPO_ROOT / "skills/zhiqiao-skills/SKILL.md").read_text(encoding="utf-8")
+    assert "全市场条件筛选" in skill_md
+    assert "复杂衍生因子" in skill_md
+    assert "严禁调用 `query_data`" in skill_md
+    assert "必须直接调用 `extract_data`" in skill_md
+
+
+def test_forbid_deleting_user_time_phrases_in_mcp_skill_and_readme() -> None:
+    server_mod = _load_mcp_server()
+    instructions = server_mod.mcp.instructions or ""
+    assert "extract_data" in instructions and "ask_zhiqiao_agent" in instructions
+    assert "NEVER rewrite or delete time words" in instructions
+    assert "昨日涨幅 > 5%" in instructions
+    assert "涨跌幅大于 5%" in instructions
+    assert "as_of_date" in instructions
+    for phrase in ("昨日", "今日", "上周五", "2026-12-11", "近5个交易日"):
+        assert phrase in instructions, phrase
+
+    e_doc = server_mod.extract_data.__doc__ or ""
+    assert "禁删用户时间词" in e_doc
+    assert "昨日涨幅 > 5%" in e_doc
+    assert "涨跌幅大于 5%" in e_doc
+    assert "as_of_date" in e_doc
+    for phrase in ("昨日", "今日", "上周五", "2026-12-11", "近5个交易日"):
+        assert phrase in e_doc, phrase
+
+    a_doc = server_mod.ask_zhiqiao_agent.__doc__ or ""
+    assert "禁删用户时间词" in a_doc
+    assert "昨日涨幅 > 5%" in a_doc
+    assert "涨跌幅大于 5%" in a_doc
+    for phrase in ("昨日", "今日", "上周五", "2026-12-11", "近5个交易日"):
+        assert phrase in a_doc, phrase
+
+    for rel_path in ("skills/zhiqiao-skills/SKILL.md", "README.md"):
+        content = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        assert "禁删用户时间词" in content, rel_path
+        assert "昨日涨幅 > 5%" in content, rel_path
+        assert "涨跌幅大于 5%" in content, rel_path
+        assert "as_of_date" in content, rel_path
+        for phrase in ("昨日", "今日", "上周五", "2026-12-11", "近5个交易日"):
+            assert phrase in content, (rel_path, phrase)
+
+

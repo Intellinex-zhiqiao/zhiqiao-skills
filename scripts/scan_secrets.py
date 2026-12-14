@@ -44,13 +44,13 @@ RULES = {
         r"(?:[Ee]:[/\\]" + "workcode" + r"|[Cc]:[/\\]" + "Users" + r")(?=$|[/\\])"
     ),
     "internal repo name": re.compile(
-        "(?:"
+        r"(?<![A-Za-z0-9_])(?:"
         + "open" + "_platform|"
         + "zhiqiao" + "_agent|"
         + "quant" + "_api|"
         + "quant" + "_project|"
         + "account" + "_backend"
-        + ")",
+        + r")(?![A-Za-z0-9_])",
         re.IGNORECASE,
     ),
     "internal token name": re.compile("internal" + r"[_-]?token", re.IGNORECASE),

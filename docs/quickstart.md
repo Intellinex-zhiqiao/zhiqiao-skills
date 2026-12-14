@@ -53,17 +53,22 @@ python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py query-data --ids 30c51cfd8c
 # 4. 自然语言一步取数
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "贵州茅台近5个交易日收盘价" --confirm
 
-# 5. 生成 AI 研报并一步免费导出 PDF（也可事后用 export-report 免费导出 pdf/docx/markdown）
-python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py generate-report --query "分析白酒板块估值" --export-format pdf --output-path ./report.pdf --confirm
+# 5. 调用智桥金融投研智能体分身（轻量快查用 --speed-mode fast --no-search；深度研报用 --speed-mode normal --enable-search）
+# 未传 --conversation-id 时自动生成 conv_<16hex> 并顶层回传供下轮续聊（追问历史报告需含 ai:report:read 权限）；CLI 保留 generate-report / report-status 兼容别名
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py ask --query "分析白酒板块估值" --speed-mode normal --export-format pdf --output-path ./report.pdf --confirm
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py agent-status --task-id <task_id>
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py list-reports --limit 20
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py export-report --report-id <report_id> --format docx --output ./report.docx
 
-# 6. 免费读取策略详情与回测历史列表 / 详情（含总收益、最大回撤、Sharpe）
-python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py load-strategy --id501 <id501>
+# 6. 免费读取策略详情与回测历史列表 / 详情（含总收益、最大回撤、Sharpe，支持 --detail-level summary|full）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py load-strategy --id501 <id501> --detail-level summary
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py backtest-history --page 1 --page-size 20
-python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py backtest-detail --task-id <task_id>
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py backtest-detail --task-id <task_id> --detail-level summary
 
-# 7. 公开微观因子 IC/IR 与分层收益检验（如 PE_TTM 93ef8d17f897e561；预留 5 算力，失败/取消扣 0）
+# 7. 公开微观因子 IC/IR 与分层收益检验（如 PE_TTM 93ef8d17f897e561；预留 5 算力，失败/取消扣 0；支持异步查进度与取消退费）
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py factor-icir --factor-id6 93ef8d17f897e561 --start-date 2025-01-01 --end-date 2025-06-30 --confirm
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py factor-icir-progress --task-id <task_id> --detail-level summary
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py stop-factor-icir --task-id <task_id>
 ```
 
 也可直接运行 `examples/curl/extract-data.sh`、`examples/curl/list-strategies.sh`、`examples/curl/list-backtest-history.sh`、`examples/python/quickstart.py` 或 `examples/typescript/quickstart.ts`。
@@ -81,24 +86,31 @@ python -m venv .venv
 # .venv\Scripts\python -m pip install -e ".[test]"
 ```
 
-当前注册的 12 个 MCP 工具：
+当前注册的 16 个 MCP 工具（10 只读免费 + 2 非只读幂等 + 4 收费非幂等）：
 
 | 工具 | 公网路径 | 计费 |
 |------|------|------|
 | `get_quota_balance` | `GET /vip/open/balance` | 否（免费查询剩余算力、月度额度与 API Key 额度） |
 | `list_data_catalog` | `GET /quant/data/catalog/` | 否（支持 `keyword` / `category` / `stype` / `limit` 检索真实 `id6`） |
 | `list_strategies` | `POST /quant/listStrategiesBySession/` | 否 |
-| `load_strategy` | `POST /quant/loadStrategy/` | 否（按 `id501` 读取本人策略详情） |
+| `load_strategy` | `POST /quant/loadStrategy/` | 否（按 `id501` 读取本人策略详情，支持 `detail_level="summary"\|"full"`） |
 | `list_backtest_history` | `POST /quant/backtest/history/list/` | 否（分页读取本人回测历史摘要） |
-| `get_backtest_detail` | `POST /quant/backtest/history/detail/` | 否（按 `task_id` 读取回测详情，同时展示总收益、最大回撤与 Sharpe） |
-| `query_data` | `POST /quant/data/query/` | 是（按查询规模阶梯扣算力，起步 2 算力，全失败/无效指标 0 行自动退还，扣 0 算力） |
-| `extract_data` | `POST /zhiqiaoAgent/api/data/extract` | 是（自然语言一步取数，全失败释放） |
+| `get_backtest_detail` | `POST /quant/backtest/history/detail/` | 否（按 `task_id` 读取回测详情，支持 `detail_level="summary"\|"full"`，始终展示总收益、最大回撤与 Sharpe） |
+| `query_data` | `POST /quant/data/query/` | 是（按查询规模阶梯扣算力，起步 2 算力，全失败/无效指标 0 行自动退还，扣 0 算力；支持 `max_rows_preview`） |
+| `extract_data` | `POST /zhiqiaoAgent/api/data/extract` | 是（自然语言一步取数，全失败释放；MCP 模式自动发送进度保活） |
 | `get_extract_detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | 否（大表免费分页） |
-| `generate_analysis_report` | `POST /zhiqiaoAgent/api/task/create` + `GET /zhiqiaoAgent/api/task/{task_id}/status` | 是（开启联网搜索按次额外扣费；自动展开 `[[CARD:n]]` 为 Markdown 表格，支持 `export_format` + `output_path` 一步导出） |
-| `export_report` | `GET /zhiqiaoAgent/api/reports/{report_id}` 及 `/pdf`、`/docx` | 否（0 额外算力，支持导出 `pdf` / `docx` / `markdown`） |
-| `run_factor_icir` | `POST /quant/calIcr/` + `POST /quant/calIcr/progress/` / `/stop/` | 是（预留 5 算力，按任务结算；失败或取消扣 0；超时返回 `task_id`，严禁重发创建） |
+| `ask_zhiqiao_agent` | `POST /zhiqiaoAgent/api/task/create` + `GET /zhiqiaoAgent/api/task/{task_id}/status` | 是（智桥金融投研智能体分身：轻量快查推荐 `speed_mode="fast", enable_search=False`，深度研报推荐 `speed_mode="normal", enable_search=True` 且联网搜索按次额外扣费；未传 `conversation_id` 自动生成 `conv_<16hex>` 并顶层回传续聊，返回精简 `execution_summary`；支持 `wait=False`、`include_full_text` 及一步导出；追问历史报告需 `ai:report:read`） |
+| `get_agent_task_status` | `GET /zhiqiaoAgent/api/task/{task_id}/status` | 否（按 `task_id` 查询智桥金融投研智能体分身任务状态、终态展表结果与精简 `execution_summary`，支持 `include_full_text`） |
+| `list_reports` | `GET /zhiqiaoAgent/api/reports` | 否（免费查询当前用户的历史报告精简摘要列表，默认 `limit=20`，支持 `1..200`，不塞正文全文） |
+| `export_report` | `GET /zhiqiaoAgent/api/reports/{report_id}` 及 `/pdf`、`/docx` | 否（0 额外算力，独立后置免费导出 `pdf` / `docx` / `markdown`） |
+| `run_factor_icir` | `POST /quant/calIcr/` + `POST /quant/calIcr/progress/` | 是（预留 5 算力，按任务结算；失败或取消扣 0；支持 `wait=False` 与 `detail_level="summary"\|"full"`；超时返回 `task_id`，严禁重发创建） |
+| `get_factor_icir_progress` | `POST /quant/calIcr/progress/` | 否（按 `task_id` 查进度与终态核心指标，支持 `detail_level="summary"\|"full"`） |
+| `stop_factor_icir` | `POST /quant/calIcr/stop/` | 否（按 `task_id` 取消任务并退还全部预留算力，扣 0 算力） |
 
 > 每次核心调用均在首行返回统一 `status_summary`（完整完成 / 部分完成 / 无可用数据 0 行扣 0 算力）与 `billing_summary`（`total_quota` / `search_quota` / `search_calls` / `balance_after`），调用收费工具前可先免费调用 `get_quota_balance` 核对余额。
+> - **智桥金融投研智能体分身（续聊 + 轻重两档 + `execution_summary`）**：`ask_zhiqiao_agent` 涵盖多步研究、个股/行业/盘面归因、财务估值体检、全市场多步筛选归因、历史报告追问、策略与回测解读及深度研报；未传 `conversation_id` 时自动生成 `conv_<16hex>` 并在顶层回传 `conversation_id`，下轮携带即可续聊（追问历史报告需 API Key 含 `ai:report:read` 权限）；轻量快查/追问用 `speed_mode="fast", enable_search=False`，深度研报/全网溯源用 `speed_mode="normal", enable_search=True`；`ask_zhiqiao_agent` 与 `get_agent_task_status` 顶层均返回精简 `execution_summary`（命中分析类型、可用导出 `report_id`、缺失项/局限说明、早退 0 算力说明）。数据查询与因子 IC/IR 保持无状态。
+> - **异步与超时恢复**：`ask_zhiqiao_agent` 与 `run_factor_icir` 支持 `wait=False` 异步创建；轮询超时返回结构化 `task_id`，严禁重发创建，请用 `get_agent_task_status` / `get_factor_icir_progress` 续查或用 `stop_factor_icir` 取消退费。
+> - **上下文精简**：回测/ICIR/策略默认 `detail_level="summary"` 保留核心评估指标；`query_data` 支持 `max_rows_preview`；`list_reports` 仅返精简摘要不塞全文；研报导出落盘默认返回前 3000 字预览（传 `include_full_text=true` 返回完整正文）。
 
 在支持 MCP 的客户端中配置 stdio 命令（完成第 1 步加密保存 Key 后，**无需填写明文环境变量**即可直接运行）：
 

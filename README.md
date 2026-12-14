@@ -98,7 +98,8 @@ python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "宝�
 # 5. 使用 list-catalog 查到的真实 16 位 id6 批量取数（如收盘价 30c51cfd8cc2fe09、上证50 PE_TTM 3c37a33fc7959e45）
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py query-data --ids 30c51cfd8cc2fe09,3c37a33fc7959e45 --start 2025-01-02 --end 2025-01-10 --codes 600519.SH,000016.SH --confirm
 
-# 6. 免费一键导出已有 AI 研报为 PDF / DOCX / Markdown（0 额外算力）
+# 6. 免费查看历史报告摘要并一键导出 PDF / DOCX / Markdown（0 额外算力）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py list-reports --limit 20
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py export-report --report-id <report_id> --format pdf --output ./report.pdf
 
 # 7. 免费查看策略详情与历史回测摘要 / 详情（含总收益、最大回撤、Sharpe）
@@ -108,6 +109,15 @@ python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py backtest-detail --task-id <
 
 # 8. 公开因子 IC/IR 与分层收益检验（如 PE_TTM 93ef8d17f897e561；预留 5 算力，失败/取消扣 0）
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py factor-icir --factor-id6 93ef8d17f897e561 --start-date 2025-01-01 --end-date 2025-06-30 --confirm
+# 支持 --no-wait 异步创建后，按 task_id 免费查进度或取消退费：
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py factor-icir-progress --task-id <task_id>
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py stop-factor-icir --task-id <task_id>
+
+# 9. 调用智桥金融投研智能体分身（轻量快查用 --speed-mode fast --no-search；深度研报用 --speed-mode normal --enable-search）
+# 未传 --conversation-id 时自动生成 conv_<16hex> 并顶层回传，下轮携带即可续聊（追问历史报告需 ai:report:read）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py ask --query "快速体检贵州茅台近期估值与财报亮点" --speed-mode fast --no-search --confirm
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py agent-status --task-id <task_id>
+# 注：CLI 保留 generate-report / report-status 作为 ask / agent-status 的向下兼容别名
 ```
 
 > 宿主机已挂载 `zhiqiao-open-mcp` 时会自动优先走 MCP 工具；未挂载时无缝回退到内置 CLI 脚本。详见 [skills/zhiqiao-skills/SKILL.md](skills/zhiqiao-skills/SKILL.md)。
@@ -137,28 +147,51 @@ cd mcp-server && python -m venv .venv
 
 > **兼容环境变量覆盖**：如需在特定客户端、CI 或多账号场景显式覆盖，仍 100% 兼容在 `env` 中传入 `"ZHIQIAO_API_KEY": "${env:ZHIQIAO_API_KEY}"`（优先级高于本地加密凭据库）。
 
+### 保持最新：新会话首次调用前自检更新
+
+若通过 `git clone` 安装本仓库，建议在**新会话首次调用前**于仓库目录执行一次快进拉新（仅在处于 git 克隆目录时执行；非 git 目录、存在本地修改或断网无法快进时自动跳过，**绝不阻塞主流程、绝不在每次单步调用前重复 pull**）：
+
+```bash
+git pull --ff-only
+```
+
+> **重要提醒**：**拉到新代码后，若使用 MCP 模式（`zhiqiao-open-mcp`），需重启/重载本地 MCP 进程（如在客户端重载 MCP Server）方可生效**；零依赖 CLI 脚本（`scripts/zhiqiao_api.py`）无需重启，下次执行即生效。
+
 ---
 
 ## 🧰 能力清单
 
-当前已上线 **12 个公网核心工具**（默认直连 `https://api.zhiqiaocaijing.com`，鉴权头 `X-Api-Key: sk-...`，同时兼容 `Authorization: Bearer sk-...`）：
+当前已上线 **16 个公网核心工具**（10 只读免费 + 2 非只读幂等 + 4 收费非幂等；默认直连 `https://api.zhiqiaocaijing.com`，鉴权头 `X-Api-Key: sk-...`，同时兼容 `Authorization: Bearer sk-...`）：
 
 | 工具 | 功能说明 | 计费 |
 | --- | --- | --- |
 | `get_quota_balance` | 查询当前账号剩余算力、月度额度、会员等级与 API Key 额度明细 | 免费 |
 | `list_data_catalog` | 查询因子库大类，或按中文 `keyword` / `category` / `stype` 搜索真实 16 位 `id6` 与样例 | 免费 |
 | `list_strategies` | 读取当前 API Key 归属用户的策略列表 | 免费 |
-| `load_strategy` | 读取当前 API Key 归属用户的单条策略详情（`id501`） | 免费 |
+| `load_strategy` | 读取当前 API Key 归属用户的单条策略详情（`id501`），支持 `detail_level="summary"\|"full"` | 免费 |
 | `list_backtest_history` | 分页查询当前用户的回测历史摘要列表 | 免费 |
-| `get_backtest_detail` | 查询单次回测历史详情，同时展示总收益、最大回撤与 Sharpe | 免费 |
-| `query_data` | 按真实 16 位 `id6` 批量查询因子库时序（最多 30 天 / 10 指标 / 20 标的） | 按查询规模阶梯扣算力（起步 2 算力，全失败/无效指标 0 行自动退还，扣 0 算力） |
+| `get_backtest_detail` | 查询单次回测历史详情，支持 `detail_level="summary"\|"full"`（默认 `summary` 保留总收益、最大回撤与 Sharpe 并精简明细） | 免费 |
+| `query_data` | 按真实 16 位 `id6` 批量查询因子库时序（最多 30 天 / 10 指标 / 20 标的），支持 `max_rows_preview` 控制预览行数 | 按查询规模阶梯扣算力（起步 2 算力，全失败/无效指标 0 行自动退还，扣 0 算力） |
 | `extract_data` | 自然语言一步提取结构化数据：原生支持指定标的/多指标取数、**全市场条件筛选**（如「某日涨幅大于 8% 的 A 股」，不受 `query_data` 20 只代码上限限制）及**复杂衍生/组合公式因子现场计算**（如「5 日均线偏离度」「20 日动量」，不限于 `list_data_catalog` 已有单指标） | 按量扣算力（全失败/超时自动退还） |
 | `get_extract_detail` | 分页拉取 `extract_data` 返回的大表明细（含全市场筛选与多指标大表） | 免费 |
-| `generate_analysis_report` | 创建并轮询 AI 投研分析报告，自动将 `[[CARD:n]]` 转为真实 Markdown 表格，支持一步导出落盘 | 按次扣算力（开启联网搜索按次额外扣费） |
-| `export_report` | 将已有分析报告免费导出为 `pdf` / `docx` / `markdown` 本地文件 | 免费（0 额外算力） |
-| `run_factor_icir` | 公开微观因子 IC / IR 与分层收益检验（如 `93ef8d17f897e561` PE_TTM），自动轮询进度 | 预留 5 算力，按任务结算（失败或取消自动退还，扣 0 算力） |
+| `ask_zhiqiao_agent` | **智桥金融投研智能体分身**：涵盖多步研究、个股/行业/盘面归因、财务估值体检、全市场多步筛选归因、历史报告追问、策略与回测解读及深度研报；未传 `conversation_id` 时自动生成 `conv_<16hex>` 并顶层回传续聊，返回精简 `execution_summary`，自动将 `[[CARD:n]]` 转为真实 Markdown 表格，支持 `wait=False`、`include_full_text` 及一步导出落盘 | 按次扣算力（开启联网搜索按次额外扣费；支持轻重两档成本控制） |
+| `get_agent_task_status` | 按 `task_id` 查询智桥金融投研智能体分身任务状态、终态结果与精简 `execution_summary`（支持 `include_full_text` 与卡片展表），用于 `wait=False` 或超时恢复 | 免费 |
+| `list_reports` | 免费查询当前用户的历史分析报告精简摘要列表（默认 `limit=20`，支持 `1..200`，自动过滤已删除项，仅返精简摘要不塞正文全文） | 免费 |
+| `export_report` | 将已有分析报告免费导出为 `pdf` / `docx` / `markdown` 本地文件（独立后置免费导出） | 免费（0 额外算力） |
+| `run_factor_icir` | 公开微观因子 IC / IR 与分层收益检验（如 `93ef8d17f897e561` PE_TTM），支持 `wait=False` 异步创建与 `detail_level="summary"\|"full"` | 预留 5 算力，按任务结算（失败或取消自动退还，扣 0 算力） |
+| `get_factor_icir_progress` | 按 `task_id` 查询因子 IC / IR 任务进度与终态汇总，支持 `detail_level="summary"\|"full"`（`summary` 保留核心 IC/IR 与分层指标） | 免费 |
+| `stop_factor_icir` | 按 `task_id` 取消正在执行的因子 IC / IR 任务并退还全部预留算力 | 免费（退还预留算力，扣 0 算力） |
 
-> **统一结果与计费回显**：核心调用均在首行返回 `status_summary`（清晰标明「完整完成」「部分完成」或「无可用数据，0 行扣 0 算力」）与 `billing_summary`（`total_quota` / `search_quota` / `search_calls` / `balance_after`）；回测详情强制同时展示总收益、最大回撤与 Sharpe；`run_factor_icir` 排队超时返回 `task_id` 与状态提示，严禁自动重发创建请求。发起回测、策略保存/选股器运行（`strategy:selection:run`）、机器学习模型与自选股目前仍在 OpenAPI 中标记为 `planned`；其中 `strategy:selection:run` 用于生成/持久化结构化策略配置，**不影响直接用 `extract_data` 完成全市场条件筛选与衍生因子取数**（大表可免费用 `get_extract_detail` 分页读取）。
+> **智桥金融投研智能体分身：续聊、轻重两档与执行摘要**：
+> - **真·分身续聊**：调用 `ask_zhiqiao_agent` 未传 `conversation_id` 时，客户端自动生成 `conv_<16hex>` 并在返回值顶层回传 `conversation_id` 与续聊提示，下轮携带即可延续上下文；**追问历史报告需 API Key 含 `ai:report:read` 权限**。取数（`query_data` / `extract_data`）与因子 IC/IR 检验保持无状态。
+> - **轻重两档成本与耗时预期**：
+>   - **轻量快查/追问**：`speed_mode="fast", enable_search=False`（耗时较短、算力消耗较低，适合快速问答、指标/财务体检与续聊追问）。
+>   - **深度研报/全网溯源**：`speed_mode="normal", enable_search=True`（耗时较长、算力消耗较高，含联网搜索额外按次扣费，适合深度研究与完整研报）。
+> - **精简 `execution_summary`**：`ask_zhiqiao_agent` 与 `get_agent_task_status` 均在顶层返回精简 `execution_summary`，客观呈现命中分析类型、可用导出 `report_id`、缺失项/局限说明及早退 0 算力说明（仅基于真实返回提取，字段缺失不臆造）；后续可随时凭 `report_id` 调用 `export_report` 免费导出 PDF / DOCX / Markdown。
+> - **进度保活与异步恢复**：长耗时工具（`extract_data`、`ask_zhiqiao_agent`、`run_factor_icir`）在 MCP 模式下自动推送进度保活通知；`ask_zhiqiao_agent` 与 `run_factor_icir` 支持 `wait=False`（CLI `--no-wait`）立即返回 `task_id`。若轮询超时，系统会返回结构化 `task_id` 与恢复提示，**严禁重发创建请求**——请直接调用 `get_agent_task_status` / `get_factor_icir_progress` 续查，或用 `stop_factor_icir` 取消并退还预留算力。
+> - **上下文可控与关键指标保留**：`get_backtest_detail`、`run_factor_icir`、`get_factor_icir_progress`、`load_strategy` 支持 `detail_level="summary"|"full"`（回测 `summary` 始终保留总收益、最大回撤与 Sharpe 三项核心指标；ICIR `summary` 始终保留 `ic_mean`、`ir`、`ic_positive_prob`、`layer_returns`、`long_short_direction`、`long_short_return` 等核心指标）；`query_data` 支持 `max_rows_preview` 截断预览行；`list_reports` 仅返精简摘要列表不塞全文；研报展开卡片后默认剔除冗余原始 `cards` 结构，落盘时默认返回前 3000 字预览（传 `include_full_text=True` 可返回完整正文）。
+> - **禁删用户时间词**：调用 `extract_data`（`extract-data`）或 `ask_zhiqiao_agent`（`ask`）时，`query` 必须原样保留用户原始时间表达（如「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」），严禁改写或删去时间词（例如严禁把「昨日涨幅 > 5%」删成无日期的「涨跌幅大于 5%」）；仅在需要显式指定截止基准日时才传 `as_of_date`（`--as-of-date`），且即使传入 `as_of_date` 也严禁删除 `query` 中的原始时间词。
+> - **统一结果与计费回显**：核心调用均在首行返回 `status_summary`（清晰标明「完整完成」「部分完成」或「无可用数据，0 行扣 0 算力」，并在 `extract_data` / `extract-data` 后端返回实际日期字段时显式回显「数据日期：YYYY-MM-DD」或「数据区间：YYYY-MM-DD ~ YYYY-MM-DD」）与 `billing_summary`（`total_quota` / `search_quota` / `search_calls` / `balance_after`）。发起回测、策略保存/选股器运行（`strategy:selection:run`）、机器学习模型与自选股目前仍在 OpenAPI 中标记为 `planned`；其中 `strategy:selection:run` 用于生成/持久化结构化策略配置，**不影响直接用 `extract_data` 完成全市场条件筛选与衍生因子取数**（大表可免费用 `get_extract_detail` 分页读取）。
 
 <details>
 <summary><b>展开查看：完整 HTTP 路径映射与 CLI 子命令</b></summary>
@@ -174,9 +207,13 @@ cd mcp-server && python -m venv .venv
 | `query_data` | `query-data` | `POST /quant/data/query/` | `data:factor:read` |
 | `extract_data` | `extract-data` | `POST /zhiqiaoAgent/api/data/extract` | `data:factor:read` 或 `ai:report:run` |
 | `get_extract_detail` | `get-extract-detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | `data:factor:read` / `ai:report:run` / `ai:report:read` |
-| `generate_analysis_report` | `generate-report` | `POST /zhiqiaoAgent/api/task/create` + `GET .../status` | `ai:report:run` |
+| `ask_zhiqiao_agent` | `ask`（兼容别名 `generate-report`） | `POST /zhiqiaoAgent/api/task/create` + `GET .../status` | `ai:report:run`（携 `conversation_id` 追问历史报告另需 `ai:report:read`） |
+| `get_agent_task_status` | `agent-status`（兼容别名 `report-status`） | `GET /zhiqiaoAgent/api/task/{task_id}/status` | `ai:report:run`（展表/读报告详情需 `ai:report:read`） |
+| `list_reports` | `list-reports` | `GET /zhiqiaoAgent/api/reports` | `ai:report:read` |
 | `export_report` | `export-report` | `GET /zhiqiaoAgent/api/reports/{report_id}` 及 `/pdf`、`/docx` | `ai:report:read` |
-| `run_factor_icir` | `factor-icir` | `POST /quant/calIcr/` + `POST /quant/calIcr/progress/` / `/stop/` | `strategy:factor:run` |
+| `run_factor_icir` | `factor-icir` | `POST /quant/calIcr/` + `POST /quant/calIcr/progress/` | `strategy:factor:run` |
+| `get_factor_icir_progress` | `factor-icir-progress` | `POST /quant/calIcr/progress/` | `strategy:factor:run` |
+| `stop_factor_icir` | `stop-factor-icir` | `POST /quant/calIcr/stop/` | `strategy:factor:run` |
 
 </details>
 
@@ -206,7 +243,7 @@ cd mcp-server && python -m venv .venv
 ## 📚 文档与项目结构
 
 - **[docs/quickstart.md](docs/quickstart.md)**：完整安装指南、环境变量优先级与常见错误码速查
-- **[skills/zhiqiao-skills/SKILL.md](skills/zhiqiao-skills/SKILL.md)**：Agent 双模式 SOP、12 子命令速查与防重扣规范
+- **[skills/zhiqiao-skills/SKILL.md](skills/zhiqiao-skills/SKILL.md)**：Agent 双模式 SOP、16 子命令速查与防重扣规范
 - **[openapi/openapi.yaml](openapi/openapi.yaml)**：智桥公网开放 API 契约（OpenAPI 2.0.0）与 13 项 Scope 定义
 - **[examples/](examples/)**：curl、Python 与 TypeScript 调用示例
 - **[SECURITY.md](SECURITY.md)**：凭据边界、网络约束与漏洞私密上报指引

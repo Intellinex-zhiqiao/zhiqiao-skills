@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """智桥公网开放 API 零第三方依赖直调脚本（仅使用 Python 3 标准库）。
 
-支持 12 个已上线公网接口：
-  - balance            (免费) GET  /vip/open/balance
-  - list-catalog       (免费) GET  /quant/data/catalog/（支持 keyword/category/stype/limit）
-  - list-strategies    (免费) POST /quant/listStrategiesBySession/
-  - load-strategy      (免费) POST /quant/loadStrategy/
-  - backtest-history   (免费) POST /quant/backtest/history/list/
-  - backtest-detail    (免费) POST /quant/backtest/history/detail/
-  - query-data         (收费) POST /quant/data/query/
-  - extract-data       (收费) POST /zhiqiaoAgent/api/data/extract
-  - get-extract-detail (免费) GET  /zhiqiaoAgent/api/task/{task_id}/extract_detail
-  - generate-report    (收费) POST /zhiqiaoAgent/api/task/create + 轮询 /status + 自动展表/可选落盘
-  - export-report      (免费) GET  /zhiqiaoAgent/api/reports/{report_id}/(pdf|docx) 或 Markdown 展表落盘
-  - factor-icir        (收费) POST /quant/calIcr/ + 轮询 /quant/calIcr/progress/（预留 5 算力，失败/取消扣 0）
+支持 16 个已上线公网接口：
+  - balance              (免费) GET  /vip/open/balance
+  - list-catalog         (免费) GET  /quant/data/catalog/（支持 keyword/category/stype/limit）
+  - list-strategies      (免费) POST /quant/listStrategiesBySession/
+  - load-strategy        (免费) POST /quant/loadStrategy/（支持 --detail-level summary|full）
+  - backtest-history     (免费) POST /quant/backtest/history/list/
+  - backtest-detail      (免费) POST /quant/backtest/history/detail/（支持 --detail-level summary|full）
+  - query-data           (收费) POST /quant/data/query/（支持 --max-rows-preview）
+  - extract-data         (收费) POST /zhiqiaoAgent/api/data/extract
+  - get-extract-detail   (免费) GET  /zhiqiaoAgent/api/task/{task_id}/extract_detail
+  - ask                  (收费) POST /zhiqiaoAgent/api/task/create + 轮询 /status（智桥金融投研智能体分身；兼容别名 generate-report）
+  - agent-status         (免费) GET  /zhiqiaoAgent/api/task/{task_id}/status（完成时自动展表与瘦身；兼容别名 report-status）
+  - list-reports         (免费) GET  /zhiqiaoAgent/api/reports（历史报告精简摘要列表，支持 --limit 1~200）
+  - export-report        (免费) GET  /zhiqiaoAgent/api/reports/{report_id}/(pdf|docx) 或 Markdown 展表落盘
+  - factor-icir          (收费) POST /quant/calIcr/ + 轮询 /quant/calIcr/progress/（预留 5 算力，失败/取消扣 0）
+  - factor-icir-progress (免费) POST /quant/calIcr/progress/（支持 --detail-level summary|full）
+  - stop-factor-icir     (免费) POST /quant/calIcr/stop/（取消任务并退还预留算力，扣 0）
 
 安全约束：
   - API Key 优先从 ZHIQIAO_API_KEY（兼容 ZHIQIAO_OPEN_API_KEY）环境变量读取，未设置时自动从本机系统加密保险箱读取，禁止 CLI 传入明文。
@@ -25,6 +29,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import getpass
 import json
 import os
@@ -77,9 +82,12 @@ LOCAL_HTTP_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}\b")
 _API_KEY_ARG_RE = re.compile(r"(--api[-_]?key(?:=|\s+))(\S+)", re.IGNORECASE)
 _REPORT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 _CARD_ANCHOR_RE = re.compile(r"^[ \t]*\[\[CARD:(\d+)\]\][ \t]*$", re.MULTILINE)
 _INT_STR_RE = re.compile(r"^-?\d+$")
 _DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+_VALID_DETAIL_LEVELS = {"summary", "full"}
+REPORT_PREVIEW_MAX_CHARS = 3000
 
 EXPORT_FORMAT_SPECS: dict[str, dict[str, Any]] = {
     "pdf": {
@@ -553,6 +561,95 @@ def build_billing_summary(data: Mapping[str, Any], *, default_search_zero: bool 
     }
 
 
+CONVERSATION_TIP = "下轮追问请携带此 conversation_id 以延续上下文"
+
+
+def generate_conversation_id() -> str:
+    """生成符合服务端安全字符约束（^[A-Za-z0-9_\\-]{1,64}$）的新会话 ID。"""
+    return f"conv_{uuid.uuid4().hex[:16]}"
+
+
+def build_execution_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """从智能体任务响应中提取精简执行摘要（仅基于真实返回字段，缺失不臆造）。"""
+    summary: dict[str, Any] = {}
+
+    raw_status = payload.get("status")
+    if isinstance(raw_status, str) and raw_status.strip():
+        summary["status"] = raw_status.strip()
+
+    plan_meta = payload.get("planner_output")
+    plan_dict = plan_meta if isinstance(plan_meta, Mapping) else {}
+    for cand in (
+        plan_dict.get("intent_chinese_name"),
+        plan_dict.get("intent"),
+        payload.get("intent_chinese_name"),
+        payload.get("intent"),
+    ):
+        if isinstance(cand, str) and cand.strip():
+            summary["analysis_type"] = cand.strip()
+            break
+
+    raw_rid = payload.get("report_id")
+    if isinstance(raw_rid, str) and raw_rid.strip():
+        summary["exportable_report_id"] = raw_rid.strip()
+
+    review = payload.get("review_artifact")
+    review_dict = review if isinstance(review, Mapping) else {}
+    raw_limits = review_dict.get("limitations")
+    if isinstance(raw_limits, list):
+        cleaned_limits = [str(x).strip() for x in raw_limits if x is not None and str(x).strip()]
+        if cleaned_limits:
+            summary["limitations"] = cleaned_limits
+
+    raw_incomplete = review_dict.get("has_failed_required")
+    if isinstance(raw_incomplete, bool):
+        summary["has_incomplete_data"] = raw_incomplete
+
+    raw_qc = payload.get("quota_consumed")
+    if isinstance(raw_qc, Mapping):
+        qc_amount = _to_int_or_none(raw_qc.get("amount"))
+        qc_skipped = raw_qc.get("skipped") is True
+        if qc_skipped or qc_amount == 0:
+            summary["zero_quota_early_exit"] = True
+            raw_msg = str(raw_qc.get("msg") or "").strip()
+            summary["quota_note"] = (
+                f"未扣减算力（{raw_msg}）" if raw_msg else "任务提前结束或跳过计费，本次未扣减算力。"
+            )
+    elif _to_int_or_none(raw_qc) == 0:
+        summary["zero_quota_early_exit"] = True
+        summary["quota_note"] = "本次未扣减算力。"
+
+    raw_err = payload.get("error_message")
+    if isinstance(raw_err, str) and raw_err.strip():
+        summary["error_message"] = redact_secrets(raw_err.strip())
+
+    return summary
+
+
+def slim_reports_list(raw_items: Any) -> list[dict[str, Any]]:
+    """过滤已删除记录并将历史报告列表裁剪为精简摘要（严禁包含 abstract/preview/正文全文）。"""
+    if not isinstance(raw_items, list):
+        return []
+    reports: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("deleted") is True:
+            continue
+        entry: dict[str, Any] = {
+            "report_id": item.get("report_id"),
+            "title": item.get("title"),
+            "created_at": item.get("created_at"),
+            "analysis_type": item.get("intent_chinese_name") or item.get("intent"),
+            "conversation_id": item.get("conversation_id"),
+            "task_id": item.get("task_id"),
+        }
+        if "status" in item and item.get("status") is not None:
+            entry["status"] = item.get("status")
+        reports.append(entry)
+    return reports
+
+
 def _escape_md_cell(val: Any) -> str:
     if val is None:
         return ""
@@ -729,6 +826,241 @@ def validate_report_id(report_id: str) -> str:
     return cleaned
 
 
+def validate_conversation_id(conversation_id: str | None) -> str | None:
+    if conversation_id is None:
+        return None
+    if not isinstance(conversation_id, str) or not _CONVERSATION_ID_RE.fullmatch(conversation_id):
+        raise CliError(
+            "validation_error",
+            "INVALID_CONVERSATION_ID",
+            "conversation_id 格式非法：仅允许 1~64 位字母、数字、下划线(_)或短横线(-)。",
+        )
+    return conversation_id
+
+
+def validate_detail_level(detail_level: str) -> str:
+    if not isinstance(detail_level, str):
+        raise CliError("validation_error", "INVALID_DETAIL_LEVEL", "detail-level 仅允许 summary 或 full。")
+    norm = detail_level.strip().lower()
+    if norm not in _VALID_DETAIL_LEVELS:
+        raise CliError("validation_error", "INVALID_DETAIL_LEVEL", f"detail-level 仅允许 summary 或 full，收到：{detail_level!r}。")
+    return norm
+
+
+_BACKTEST_HEAVY_KEYS = frozenset({
+    "nav_series", "equity_curve", "daily_nav", "daily_returns", "returns_series",
+    "dates", "values", "curve", "net_value", "net_values", "benchmark_curve",
+    "benchmark_values", "positions", "daily_positions", "holdings", "daily_holdings",
+    "trades", "trade_records", "orders", "transactions", "executions", "signals",
+    "daily_pnl", "drawdown_series", "records", "series", "kline", "bars", "details",
+    "daily_detail", "position_history", "trade_history",
+})
+
+_ICIR_HEAVY_KEYS = frozenset({
+    "ic_series", "rank_ic_series", "daily_ic", "daily_rank_ic", "ic_dates", "dates",
+    "layer_nav", "layer_curves", "layer_series", "group_nav", "group_curves",
+    "long_short_nav", "long_short_series", "period_details", "daily_details",
+    "details", "records", "series", "values", "cum_ic", "cumulative_ic",
+})
+
+_STRATEGY_HEAVY_KEYS = frozenset({
+    "ast", "nodes", "tree", "graph", "edges", "blocks", "conditions", "rules",
+    "steps", "strategy_json", "config", "raw_config", "formula_tree", "expressions",
+    "factors", "signals", "buy_rules", "sell_rules", "children", "workflow", "dag",
+})
+
+
+def _count_structure_size(val: Any) -> int:
+    if isinstance(val, list):
+        return len(val)
+    if isinstance(val, Mapping):
+        total = len(val)
+        for v in val.values():
+            if isinstance(v, (list, Mapping)):
+                total += len(v)
+        return total
+    if isinstance(val, str):
+        return len(val)
+    return 1
+
+
+def _slim_mapping_recursive(
+    data: Mapping[str, Any],
+    *,
+    heavy_keys: frozenset[str],
+    protected_keys: frozenset[str],
+    list_threshold: int,
+    trimmed_fields: dict[str, int],
+    prefix: str = "",
+    trim_heavy_dicts: bool = False,
+    depth: int = 0,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in data.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        key_lower = str(key).lower()
+        if key in protected_keys:
+            out[key] = val
+            continue
+        if isinstance(val, list):
+            if key_lower in heavy_keys or len(val) > list_threshold:
+                trimmed_fields[path] = len(val)
+                continue
+            out[key] = val
+            continue
+        if isinstance(val, Mapping):
+            if trim_heavy_dicts and (key_lower in heavy_keys or _count_structure_size(val) > 30):
+                trimmed_fields[path] = _count_structure_size(val)
+                continue
+            if depth < 2:
+                out[key] = _slim_mapping_recursive(
+                    val,
+                    heavy_keys=heavy_keys,
+                    protected_keys=protected_keys,
+                    list_threshold=list_threshold,
+                    trimmed_fields=trimmed_fields,
+                    prefix=path,
+                    trim_heavy_dicts=trim_heavy_dicts,
+                    depth=depth + 1,
+                )
+            else:
+                out[key] = dict(val)
+            continue
+        if trim_heavy_dicts and isinstance(val, str) and key_lower in heavy_keys and len(val) > 2000:
+            trimmed_fields[path] = len(val)
+            continue
+        out[key] = val
+    return out
+
+
+def slim_backtest_detail(data: Mapping[str, Any], detail_level: str = "summary") -> dict[str, Any]:
+    level = validate_detail_level(detail_level)
+    if level == "full":
+        return {"detail_level": "full", **dict(data)}
+    trimmed: dict[str, int] = {}
+    protected = frozenset({
+        "total_return", "max_drawdown", "sharpe", "metrics_summary",
+        "task_id", "id501", "name", "strategy_name", "title", "status",
+        "start_date", "end_date", "benchmark", "summary", "metrics",
+    })
+    slimmed = _slim_mapping_recursive(
+        data, heavy_keys=_BACKTEST_HEAVY_KEYS, protected_keys=protected,
+        list_threshold=20, trimmed_fields=trimmed,
+    )
+    slimmed["detail_level"] = "summary"
+    slimmed["trimmed_fields"] = trimmed
+    if trimmed:
+        slimmed["detail_hint"] = "已按 detail_level='summary' 裁剪逐日净值/持仓/成交明细数组；如需完整明细请传 --detail-level full。"
+    return slimmed
+
+
+def slim_factor_icir(data: Mapping[str, Any], detail_level: str = "summary") -> dict[str, Any]:
+    level = validate_detail_level(detail_level)
+    if level == "full":
+        return {"detail_level": "full", **dict(data)}
+    trimmed: dict[str, int] = {}
+    protected = frozenset({
+        "task_id", "status", "summary", "billing", "quota_consumed", "meta",
+        "progress", "message", "hint", "poll_path", "stop_path", "poll_tool", "stop_tool",
+        "ic_mean", "ir", "ic_positive_prob", "win_rate", "long_short_direction", "long_short_return",
+        "rank_ic_mean", "rank_ic_ir", "layer_summary", "group_summary",
+    })
+    slimmed = _slim_mapping_recursive(
+        data, heavy_keys=_ICIR_HEAVY_KEYS, protected_keys=protected,
+        list_threshold=25, trimmed_fields=trimmed,
+    )
+    slimmed["detail_level"] = "summary"
+    slimmed["trimmed_fields"] = trimmed
+    if trimmed:
+        slimmed["detail_hint"] = "已按 detail_level='summary' 裁剪逐日 IC 序列/明细数组；如需完整序列请传 --detail-level full。"
+    return slimmed
+
+
+def slim_strategy_detail(data: Mapping[str, Any], detail_level: str = "summary") -> dict[str, Any]:
+    level = validate_detail_level(detail_level)
+    if level == "full":
+        return {"detail_level": "full", **dict(data)}
+    trimmed: dict[str, int] = {}
+    protected = frozenset({
+        "id501", "name", "strategy_name", "title", "description", "desc",
+        "summary", "status", "type", "category", "period", "period_type",
+        "stock_pool", "benchmark", "created_at", "updated_at", "tags", "version",
+    })
+    slimmed = _slim_mapping_recursive(
+        data, heavy_keys=_STRATEGY_HEAVY_KEYS, protected_keys=protected,
+        list_threshold=20, trimmed_fields=trimmed, trim_heavy_dicts=True,
+    )
+    slimmed["detail_level"] = "summary"
+    slimmed["trimmed_fields"] = trimmed
+    if trimmed:
+        slimmed["detail_hint"] = "已按 detail_level='summary' 裁剪策略嵌套节点/配置；如需完整配置请传 --detail-level full。"
+    return slimmed
+
+
+def slim_query_data(data: Mapping[str, Any], max_rows_preview: int = 100) -> dict[str, Any]:
+    if isinstance(max_rows_preview, bool) or not isinstance(max_rows_preview, int) or max_rows_preview < 1:
+        raise CliError("validation_error", "INVALID_MAX_ROWS_PREVIEW", "max-rows-preview 必须为 >= 1 的整数。")
+    out = dict(data)
+    rows = out.get("rows")
+    if isinstance(rows, list):
+        total_rows = len(rows)
+        if total_rows > max_rows_preview:
+            out["rows"] = rows[:max_rows_preview]
+            out["truncated"] = True
+            out["returned_rows"] = max_rows_preview
+            out["total_rows"] = total_rows
+            out["truncation_hint"] = (
+                f"共返回 {total_rows} 行，已按 max_rows_preview={max_rows_preview} 截断预览；"
+                "建议缩小日期区间或标的范围，或调大 --max-rows-preview。"
+            )
+        else:
+            out["truncated"] = False
+            out["returned_rows"] = total_rows
+            out["total_rows"] = total_rows
+    else:
+        out["truncated"] = False
+        out["returned_rows"] = 0
+        out["total_rows"] = 0
+    return out
+
+
+def slim_report_text(
+    data: Mapping[str, Any],
+    *,
+    include_full_text: bool = False,
+    max_chars: int = REPORT_PREVIEW_MAX_CHARS,
+    exported_file: str | None = None,
+) -> dict[str, Any]:
+    out = dict(data)
+    full_text = str(out.get("final_result") or out.get("markdown") or out.get("content") or "")
+    total_chars = len(full_text)
+    if exported_file:
+        out["exported_file"] = exported_file
+    if not include_full_text and total_chars > max_chars:
+        preview = full_text[:max_chars]
+        out["final_result"] = preview
+        for alt_key in ("markdown", "content"):
+            if isinstance(out.get(alt_key), str) and len(out[alt_key]) > max_chars:
+                out[alt_key] = out[alt_key][:max_chars]
+        out["content_truncated"] = True
+        out["total_chars"] = total_chars
+        out["preview_chars"] = len(preview)
+        if exported_file:
+            out["full_text_hint"] = (
+                f"完整正文（共 {total_chars} 字）已落盘至 {exported_file}；"
+                "如需在响应中返回全量正文请传 --include-full-text。"
+            )
+        else:
+            out["full_text_hint"] = (
+                f"正文共 {total_chars} 字，已截取前 {max_chars} 字预览；"
+                "如需全量正文请传 --include-full-text，或调用 export-report 免费落盘。"
+            )
+    else:
+        out["content_truncated"] = False
+        out["total_chars"] = total_chars
+    return out
+
+
 def validate_export_path(output_path: str, fmt: str) -> tuple[str, Path]:
     norm_fmt = str(fmt or "").strip().lower()
     if norm_fmt not in EXPORT_FORMAT_SPECS:
@@ -838,6 +1170,11 @@ def _summarize_query_data(data: Mapping[str, Any], billing: Mapping[str, int | N
         return f"无可用数据（0 行，扣 0 算力{bal_part}）。"
 
     cost_part = f"，本次扣 {cost} 算力" if cost is not None else ""
+    trunc_part = (
+        f"（共 {data.get('total_rows')} 行，已预览前 {data.get('returned_rows')} 行）"
+        if data.get("truncated")
+        else ""
+    )
     if failed or missing:
         parts: list[str] = []
         if bad_ids:
@@ -846,8 +1183,172 @@ def _summarize_query_data(data: Mapping[str, Any], billing: Mapping[str, int | N
         miss_ids = [m for m in miss_ids if m]
         if miss_ids:
             parts.append(f"缺失项：{'、'.join(miss_ids)}")
-        return f"部分完成：返回 {len(rows)} 行（{'；'.join(parts)}）{cost_part}{bal_part}。"
-    return f"完整完成：返回 {len(rows)} 行{cost_part}{bal_part}。"
+        return f"部分完成：返回 {len(rows)} 行{trunc_part}（{'；'.join(parts)}）{cost_part}{bal_part}。"
+    return f"完整完成：返回 {len(rows)} 行{trunc_part}{cost_part}{bal_part}。"
+
+
+_DATE_SEP_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:$|[\sT])")
+_DATE_COMPACT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+_DATE_RANGE_KEY_PAIRS: tuple[tuple[str, str], ...] = (
+    ("actual_start_time", "actual_end_time"),
+    ("actual_start_date", "actual_end_date"),
+    ("start_time", "end_time"),
+    ("start_date", "end_date"),
+    ("begin_date", "end_date"),
+    ("from_date", "to_date"),
+)
+_SINGLE_DATE_KEYS: tuple[str, ...] = (
+    "actual_date",
+    "actual_trade_date",
+    "target_date",
+    "trade_date",
+    "data_date",
+    "date",
+)
+_FALLBACK_DATE_KEYS: tuple[str, ...] = (
+    "as_of_date",
+)
+
+
+def _normalize_date_str(val: Any) -> str | None:
+    """将真实返回的日期值严格校验并归一化为 YYYY-MM-DD；非法或缺失返回 None，绝不臆造。"""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        raw = str(val)
+    elif isinstance(val, str):
+        raw = val.strip()
+    else:
+        return None
+    if not raw:
+        return None
+
+    m = _DATE_SEP_RE.match(raw) or _DATE_COMPACT_RE.match(raw)
+    if not m:
+        return None
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1900 <= year <= 2100):
+        return None
+    try:
+        dt = datetime.date(year, month, day)
+    except ValueError:
+        return None
+    return dt.isoformat()
+
+
+def _extract_date_range_from_mapping(
+    obj: Any,
+    *,
+    include_fallback: bool = False,
+) -> tuple[str, str] | None:
+    if not isinstance(obj, Mapping):
+        return None
+    if not include_fallback:
+        for start_key, end_key in _DATE_RANGE_KEY_PAIRS:
+            s = _normalize_date_str(obj.get(start_key))
+            e = _normalize_date_str(obj.get(end_key))
+            if s and e:
+                return (s, e) if s <= e else (e, s)
+            if s:
+                return (s, s)
+            if e:
+                return (e, e)
+        for key in _SINGLE_DATE_KEYS:
+            d = _normalize_date_str(obj.get(key))
+            if d:
+                return (d, d)
+        return None
+    for key in _FALLBACK_DATE_KEYS:
+        d = _normalize_date_str(obj.get(key))
+        if d:
+            return (d, d)
+    return None
+
+
+def _format_date_range_label(lo: str, hi: str) -> str:
+    return f"数据日期：{lo}" if lo == hi else f"数据区间：{lo} ~ {hi}"
+
+
+def extract_actual_date_label(payload: Mapping[str, Any]) -> str | None:
+    """从后端真实返回体中稳健提取实际数据日期/区间标签（缺失返回 None，绝不猜测或编造）。
+
+    优先级：
+    1. 明确实际日期/区间字段（actual_*/start_time/end_time/start_date/end_date/target_date/trade_date/data_date/date），
+       依次检索顶层、data、meta、groups 及 groups[].results[]；
+    2. 仅当上述实际日期字段全部缺失时，回退至后端返回的 as_of_date（避免顶层基准日遮盖嵌套实际日期）。
+    - 单日：返回 `数据日期：YYYY-MM-DD`
+    - 区间：返回 `数据区间：YYYY-MM-DD ~ YYYY-MM-DD`
+    """
+    if not isinstance(payload, Mapping):
+        return None
+
+    nested_data = payload.get("data") if isinstance(payload.get("data"), Mapping) else None
+    candidates: list[Any] = [
+        payload,
+        nested_data,
+        payload.get("meta"),
+        nested_data.get("meta") if isinstance(nested_data, Mapping) else None,
+    ]
+    raw_groups = payload.get("groups")
+    if not isinstance(raw_groups, list) and isinstance(nested_data, Mapping):
+        raw_groups = nested_data.get("groups")
+
+    for use_fallback in (False, True):
+        for container in candidates:
+            found = _extract_date_range_from_mapping(container, include_fallback=use_fallback)
+            if found is not None:
+                return _format_date_range_label(found[0], found[1])
+
+        if isinstance(raw_groups, list):
+            group_ranges: list[tuple[str, str]] = []
+            for g in raw_groups:
+                if not isinstance(g, Mapping):
+                    continue
+                gr = (
+                    _extract_date_range_from_mapping(g, include_fallback=use_fallback)
+                    or _extract_date_range_from_mapping(g.get("meta"), include_fallback=use_fallback)
+                )
+                if gr is not None:
+                    group_ranges.append(gr)
+            if group_ranges:
+                lo = min(r[0] for r in group_ranges)
+                hi = max(r[1] for r in group_ranges)
+                return _format_date_range_label(lo, hi)
+
+            row_ranges: list[tuple[str, str]] = []
+            for g in raw_groups:
+                if not isinstance(g, Mapping):
+                    continue
+                results = g.get("results")
+                if not isinstance(results, list):
+                    continue
+                for row in results:
+                    if not isinstance(row, Mapping):
+                        continue
+                    rr = (
+                        _extract_date_range_from_mapping(row, include_fallback=use_fallback)
+                        or _extract_date_range_from_mapping(row.get("meta"), include_fallback=use_fallback)
+                    )
+                    if rr is not None:
+                        row_ranges.append(rr)
+            if row_ranges:
+                lo = min(r[0] for r in row_ranges)
+                hi = max(r[1] for r in row_ranges)
+                return _format_date_range_label(lo, hi)
+
+    return None
+
+
+def append_actual_date_to_summary(summary: str, payload: Mapping[str, Any]) -> str:
+    """将后端实际数据日期/区间显式追加到 status_summary（已有同类文本时不重复追加）。"""
+    date_label = extract_actual_date_label(payload)
+    if not date_label:
+        return summary
+    if date_label in summary or "数据日期：" in summary or "数据区间：" in summary:
+        return summary
+    if summary.endswith("。"):
+        return f"{summary[:-1]}，{date_label}。"
+    return f"{summary}，{date_label}"
 
 
 def _summarize_extract_data(data: Mapping[str, Any], billing: Mapping[str, int | None]) -> str:
@@ -868,8 +1369,10 @@ def _summarize_extract_data(data: Mapping[str, Any], billing: Mapping[str, int |
 
     if total_rows == 0:
         if cost is not None and cost > 0:
-            return f"无可用数据（0 行），本次实扣 {cost} 算力{bal_part}{ref_part}。"
-        return f"无可用数据（0 行，扣 0 算力{bal_part}）{ref_part}。"
+            summary = f"无可用数据（0 行），本次实扣 {cost} 算力{bal_part}{ref_part}。"
+        else:
+            summary = f"无可用数据（0 行，扣 0 算力{bal_part}）{ref_part}。"
+        return append_actual_date_to_summary(summary, data)
     if partial_errors or data.get("truncated"):
         notes: list[str] = []
         if partial_errors:
@@ -877,8 +1380,10 @@ def _summarize_extract_data(data: Mapping[str, Any], billing: Mapping[str, int |
             notes.append(f"失败项：{'、'.join(err_titles)}")
         if data.get("truncated"):
             notes.append("存在大表截断，可分页拉取全量")
-        return f"部分完成：返回 {len(groups)} 组共 {total_rows} 行（{'；'.join(notes)}）{cost_part}{bal_part}{ref_part}。"
-    return f"完整完成：返回 {len(groups)} 组共 {total_rows} 行{cost_part}{bal_part}{ref_part}。"
+        summary = f"部分完成：返回 {len(groups)} 组共 {total_rows} 行（{'；'.join(notes)}）{cost_part}{bal_part}{ref_part}。"
+        return append_actual_date_to_summary(summary, data)
+    summary = f"完整完成：返回 {len(groups)} 组共 {total_rows} 行{cost_part}{bal_part}{ref_part}。"
+    return append_actual_date_to_summary(summary, data)
 
 
 def _summarize_report(
@@ -944,11 +1449,16 @@ def _summarize_backtest_detail(task_id: str, data: Mapping[str, Any]) -> str:
 def _summarize_factor_icir(data: Mapping[str, Any], billing: Mapping[str, int | None]) -> str:
     status = str(data.get("status") or "").strip().lower()
     task_id = str(data.get("task_id") or "").strip()
+    if status in {"pending", "queued", "running"}:
+        return (
+            f"已创建：因子 IC/IR 任务已提交（task_id={task_id}，当前状态={status}）；"
+            "请免费执行 factor-icir-progress 查询进度与结果，或执行 stop-factor-icir 取消（扣 0 算力），严禁重发创建请求。"
+        )
     if status == "timeout":
         return (
             f"轮询超时：因子 IC/IR 任务仍在服务端执行（task_id={task_id}），"
-            "严禁自动重发创建请求以防重复扣费；请凭 task_id 查询 /quant/calIcr/progress/ "
-            "或调用 /quant/calIcr/stop/ 取消（取消退还全部预留算力，扣 0 算力）。"
+            "严禁自动重发创建请求以防重复扣费；请凭 task_id 免费执行 factor-icir-progress "
+            "（POST /quant/calIcr/progress/）或执行 stop-factor-icir（POST /quant/calIcr/stop/）取消（取消退还全部预留算力，扣 0 算力）。"
         )
     summary = data.get("summary") if isinstance(data.get("summary"), Mapping) else {}
     ic_mean = _format_metric_value(summary.get("ic_mean"))
@@ -1013,6 +1523,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_lstr = sub.add_parser("load-strategy", help="读取当前 API Key 归属用户的单条策略详情（免费，需 strategy:config:read）")
     p_lstr.add_argument("--id501", required=True, help="策略唯一标识 id501")
+    p_lstr.add_argument("--detail-level", default="summary", help="返回详细程度：summary（默认，裁剪巨型节点）或 full")
     p_lstr.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
 
     p_bth = sub.add_parser("backtest-history", help="分页查询回测历史摘要（免费，需 strategy:backtest:read）")
@@ -1022,6 +1533,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_btd = sub.add_parser("backtest-detail", help="查询单次回测历史详情（免费，含总收益/最大回撤/Sharpe，需 strategy:backtest:read）")
     p_btd.add_argument("--task-id", required=True, help="回测任务唯一标识 task_id")
+    p_btd.add_argument("--detail-level", default="summary", help="返回详细程度：summary（默认，裁剪逐日/持仓/成交数组）或 full")
     p_btd.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
 
     p_icir = sub.add_parser("factor-icir", help="发起公开因子 IC/IR 与分层收益检验（收费：预留 5 算力，失败/取消扣 0，需 --confirm）")
@@ -1037,13 +1549,37 @@ def _build_parser() -> argparse.ArgumentParser:
     p_icir.add_argument("--idempotency-key", default=None, help="自定义幂等键（未传则自动生成 UUID）")
     p_icir.add_argument("--poll-interval", type=float, default=None, help="轮询间隔秒数（默认 1s）")
     p_icir.add_argument("--timeout", type=float, default=None, help="总轮询超时秒数（默认 300s）")
+    p_icir.add_argument("--no-wait", action="store_true", help="仅创建任务并立即返回 task_id，不阻塞轮询")
+    p_icir.add_argument("--detail-level", default="summary", help="完成结果详细程度：summary（默认）或 full")
     p_icir.add_argument("--confirm", action="store_true", help="用户已明确确认扣费后传此开关")
 
-    p_qry = sub.add_parser("query-data", help="按指标 ID 批量查询因子库时序（收费，需 --confirm）")
+    p_icir_prog = sub.add_parser("factor-icir-progress", help="免费查询因子 IC/IR 任务进度与终态结果（0 额外算力）")
+    p_icir_prog.add_argument("--task-id", required=True, help="factor-icir 返回的 task_id")
+    p_icir_prog.add_argument("--detail-level", default="summary", help="完成结果详细程度：summary（默认）或 full")
+    p_icir_prog.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
+
+    p_icir_stop = sub.add_parser("stop-factor-icir", help="免费取消排队/运行中的因子 IC/IR 任务并退还预留算力（扣 0）")
+    p_icir_stop.add_argument("--task-id", required=True, help="factor-icir 返回的 task_id")
+    p_icir_stop.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
+
+    p_qry = sub.add_parser(
+        "query-data",
+        help=(
+            "按指标 ID 批量查询因子库时序（收费，需 --confirm；"
+            "硬路由禁令：凡涉及全市场条件筛选（如「昨日涨幅 > 5%% 的 A 股」）或复杂衍生因子，"
+            "严禁调用 query-data，必须直接调用 extract-data）"
+        ),
+        description=(
+            "按指标 ID 批量查询因子库时序（收费，按查询规模阶梯扣算力，起步 2 算力，全失败自动退还，需 --confirm）。"
+            "硬路由禁令：凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，"
+            "严禁调用 query-data，必须直接调用 extract-data。"
+        ),
+    )
     p_qry.add_argument("--ids", required=True, action="append", help="指标 ID（真实 16 位 id6），支持逗号分隔或重复传参（最多 10 个）")
     p_qry.add_argument("--start", required=True, help="开始日期 YYYY-MM-DD")
     p_qry.add_argument("--end", required=True, help="结束日期 YYYY-MM-DD（含首尾最多 30 天）")
     p_qry.add_argument("--codes", action="append", default=None, help="股票代码，支持逗号分隔或重复传参（最多 20 个）")
+    p_qry.add_argument("--max-rows-preview", type=int, default=100, help="最大返回预览行数（须 >=1，默认 100）")
     p_qry.add_argument("--idempotency-key", default=None, help="自定义幂等键（未传则自动生成 UUID）")
     p_qry.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
     p_qry.add_argument("--confirm", action="store_true", help="用户已明确确认扣费后传此开关")
@@ -1051,13 +1587,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ext = sub.add_parser(
         "extract-data",
         help=(
-            "自然语言一步提取结构化金融数据：支持指定标的/多指标取数、"
-            "全市场条件筛选（不受 query-data 20 只代码上限限制，大表可免费用 get-extract-detail 分页读取）"
+            "自然语言一步提取结构化金融数据：硬路由规则——凡涉及全市场条件筛选（如「昨日涨幅 > 5%% 的 A 股」）"
+            "或复杂衍生因子，严禁调用 query-data，必须直接调用 extract-data；"
+            "禁删用户时间词：--query 必须原样保留用户原始时间表达（如「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」），"
+            "严禁改写或删去时间词（例如严禁把「昨日涨幅 > 5%%」删成无日期的「涨跌幅大于 5%%」），"
+            "仅在需要显式指定截止基准日时传 --as-of-date，且即使传入也严禁删除 --query 中的原始时间词；"
+            "支持指定标的/多指标取数、全市场条件筛选（不受 query-data 20 只代码上限限制，大表可免费用 get-extract-detail 分页读取）"
             "及复杂衍生/组合公式因子现场计算（不限于 list-catalog 已有单指标）（收费，需 --confirm）"
         ),
         description=(
             "自然语言一步提取结构化行情/财务/因子数据（收费，扣算力，需 --confirm）。"
-            "原生支持：(1) 指定标的/多指标取数；(2) 全市场条件筛选（如「某日涨幅大于 8% 的 A 股」，"
+            "硬路由规则：凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，"
+            "严禁调用 query-data，必须直接调用 extract-data。"
+            "禁删用户时间词：--query 必须原样保留用户原始时间表达（如「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」），"
+            "严禁改写或删去时间词（例如严禁把「昨日涨幅 > 5%」删成无日期的「涨跌幅大于 5%」）；"
+            "仅在需要显式指定截止基准日时才传 --as-of-date，且即使传入 --as-of-date 也严禁删除 --query 中的原始时间词。"
+            "原生支持：(1) 指定标的/多指标取数；(2) 全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」「某日涨幅大于 8% 的 A 股」，"
             "不受 query-data 20 只代码上限限制，大表可免费用 get-extract-detail 分页读取）；"
             "(3) 复杂衍生/组合公式因子现场计算（如「5 日均线偏离度」「20 日动量」，"
             "不限于 list-catalog 已有单指标）。"
@@ -1065,8 +1610,19 @@ def _build_parser() -> argparse.ArgumentParser:
             "不影响直接用 extract-data 完成全市场条件筛选与衍生因子取数。"
         ),
     )
-    p_ext.add_argument("--query", required=True, help="自然语言取数问题")
-    p_ext.add_argument("--as-of-date", default=None, help="可选截止日期 YYYY-MM-DD")
+    p_ext.add_argument(
+        "--query",
+        required=True,
+        help=(
+            "自然语言取数问题（禁删用户时间词：必须原样保留「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」等原始时间表达，"
+            "严禁改写或把「昨日涨幅 > 5%%」删成无日期的「涨跌幅大于 5%%」；即使传 --as-of-date 也严禁删除）"
+        ),
+    )
+    p_ext.add_argument(
+        "--as-of-date",
+        default=None,
+        help="可选截止基准日 YYYY-MM-DD（仅在需要显式指定截止基准日时传入；即使传入也严禁删除 --query 中的原始时间词）",
+    )
     p_ext.add_argument("--max-rows", type=int, default=None, help="可选最大返回行数")
     p_ext.add_argument("--page-size", type=int, default=None, help="可选首屏预览页大小")
     p_ext.add_argument("--idempotency-key", default=None, help="自定义幂等键（未传则自动生成 UUID）")
@@ -1083,20 +1639,58 @@ def _build_parser() -> argparse.ArgumentParser:
     p_det.add_argument("--include-preset", action="store_true", help="是否包含预设字段")
     p_det.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
 
-    p_rep = sub.add_parser("generate-report", help="创建并轮询 AI 投研分析报告任务（收费，需 --confirm）")
-    p_rep.add_argument("--query", required=True, help="投研分析问题")
-    p_rep.add_argument("--speed-mode", choices=["normal", "fast"], default="normal", help="生成模式（默认 normal）")
+    p_rep = sub.add_parser(
+        "ask",
+        aliases=["generate-report"],
+        help=(
+            "调用智桥金融投研智能体分身（多步研究/归因/财务体检/历史追问/深度研报，收费，需 --confirm；兼容别名 generate-report；"
+            "禁删用户时间词：--query 必须原样保留用户原始时间表达，严禁改写或把「昨日涨幅 > 5%%」删成无日期表述）"
+        ),
+        description=(
+            "调用智桥金融投研智能体分身（收费，需 --confirm；追问历史报告需 ai:report:read）。"
+            "禁删用户时间词：--query 必须原样保留用户原始时间表达（如「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」），"
+            "严禁改写或删去时间词（例如严禁把「昨日涨幅 > 5%」删成无日期的「涨跌幅大于 5%」）。"
+            "轻重档成本与耗时预期："
+            "(1) 轻量快查/追问：--speed-mode fast --no-search（耗时较短、算力消耗较低，适合快速问答、财务体检与续聊追问）；"
+            "(2) 深度研报/全网溯源：--speed-mode normal --enable-search（耗时较长、算力消耗较高，含联网检索配额）。"
+            "未传 --conversation-id 时执行将自动生成 conv_<16hex> 并回传，下轮携带即可延续上下文。"
+        ),
+    )
+    p_rep.add_argument(
+        "--query",
+        required=True,
+        help=(
+            "投研分析问题或追问内容（禁删用户时间词：必须原样保留「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」等原始时间表达，"
+            "严禁改写或把「昨日涨幅 > 5%%」删成无日期的「涨跌幅大于 5%%」）"
+        ),
+    )
+    p_rep.add_argument("--speed-mode", choices=["normal", "fast"], default="normal", help="生成模式：normal（深度，默认）或 fast（轻量快查/追问）")
     search_grp = p_rep.add_mutually_exclusive_group()
-    search_grp.add_argument("--enable-search", dest="enable_search", action="store_true", help="开启联网搜索（默认）")
-    search_grp.add_argument("--no-search", dest="enable_search", action="store_false", help="关闭联网搜索")
+    search_grp.add_argument("--enable-search", dest="enable_search", action="store_true", help="开启联网搜索（默认，按次扣联网配额）")
+    search_grp.add_argument("--no-search", dest="enable_search", action="store_false", help="关闭联网搜索（适合轻量快查与续聊追问）")
     p_rep.set_defaults(enable_search=True)
     p_rep.add_argument("--poll-interval", type=float, default=None, help="轮询间隔秒数（默认 1s）")
     p_rep.add_argument("--timeout", type=float, default=None, help="总轮询超时秒数（默认 300s）")
-    p_rep.add_argument("--no-wait", action="store_true", help="仅创建任务并立即返回 task_id，不轮询")
+    p_rep.add_argument("--no-wait", action="store_true", help="仅创建任务并立即返回 task_id 与 conversation_id，不轮询")
     p_rep.add_argument("--export-format", choices=["pdf", "docx", "markdown"], default=None, help="可选：完成后一步免费导出格式")
     p_rep.add_argument("--output-path", "--output", dest="output_path", default=None, help="可选：与 --export-format 配合指定安全落盘路径")
+    p_rep.add_argument("--include-full-text", action="store_true", help="落盘后仍在响应中返回全量正文（默认仅返前 3000 字预览）")
+    p_rep.add_argument("--conversation-id", default=None, help="可选会话 ID（1~64 位字母/数字/_/-；未传则执行时自动生成 conv_<16hex> 供续聊）")
     p_rep.add_argument("--idempotency-key", default=None, help="自定义幂等键（未传则自动生成 UUID）")
     p_rep.add_argument("--confirm", action="store_true", help="用户已明确确认扣费后传此开关")
+
+    p_rep_st = sub.add_parser(
+        "agent-status",
+        aliases=["report-status"],
+        help="免费查询智桥金融投研智能体任务进度与结果（0 额外算力；兼容别名 report-status）",
+    )
+    p_rep_st.add_argument("--task-id", required=True, help="ask / generate-report 返回的 task_id")
+    p_rep_st.add_argument("--include-full-text", action="store_true", help="已完成时返回全量正文（默认仅返前 3000 字预览）")
+    p_rep_st.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
+
+    p_lrep = sub.add_parser("list-reports", help="免费查询历史投研报告精简摘要列表（0 算力消耗，需 ai:report:read）")
+    p_lrep.add_argument("--limit", type=int, default=20, help="返回条数上限（1~200，默认 20）")
+    p_lrep.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
 
     p_exp = sub.add_parser("export-report", help="免费导出历史分析报告为 PDF / DOCX / Markdown 并安全落盘（0 额外算力）")
     p_exp.add_argument("--report-id", required=True, help="报告 report_id")
@@ -1249,6 +1843,8 @@ def run_cli(
 
     # 收费命令先过确认门，未传 --confirm 直接返回确认 JSON，不发任何请求。
     if args.command == "query-data":
+        if args.max_rows_preview < 1:
+            return 1, CliError("validation_error", "INVALID_MAX_ROWS_PREVIEW", "max-rows-preview 必须为 >= 1 的整数。").to_dict()
         payload: dict[str, Any] = {"ids": _split_csv_args(args.ids), "start": args.start, "end": args.end}
         codes = _split_csv_args(args.codes)
         if codes:
@@ -1271,8 +1867,17 @@ def run_cli(
                 billing_notice="收费操作：扣算力（全失败或超时自动释放）；大表可用 get-extract-detail 免费分页。", parameters=payload,
             )
 
-    elif args.command == "generate-report":
+    elif args.command in {"ask", "generate-report"}:
+        has_conv = args.conversation_id is not None and not (
+            isinstance(args.conversation_id, str) and not args.conversation_id.strip()
+        )
+        try:
+            clean_conv_id = validate_conversation_id(args.conversation_id) if has_conv else None
+        except CliError as exc:
+            return 1, exc.to_dict()
         payload = {"query": args.query, "speed_mode": args.speed_mode, "enable_search": args.enable_search}
+        if clean_conv_id is not None:
+            payload["conversation_id"] = clean_conv_id
         if args.export_format is not None or args.output_path is not None:
             if not args.export_format or not args.output_path:
                 return 1, CliError("validation_error", "INVALID_EXPORT_ARGS", "--export-format 与 --output-path 必须同时提供。").to_dict()
@@ -1281,19 +1886,36 @@ def run_cli(
             except CliError as exc:
                 return 1, exc.to_dict()
         if not args.confirm:
+            mode_notice = (
+                "轻量模式（--speed-mode fast，耗时较短、算力消耗较低）"
+                if args.speed_mode == "fast"
+                else "深度模式（--speed-mode normal，耗时较长、算力消耗较高）"
+            )
             search_notice = (
-                "（已开启联网搜索，将按实际搜索次数额外扣除联网搜索算力）"
+                "已开启联网搜索（将按实际搜索次数额外扣除联网搜索算力）"
                 if args.enable_search
-                else "（已关闭联网搜索，不产生额外搜索算力）"
+                else "已关闭联网搜索（不产生额外搜索算力）"
+            )
+            conv_notice = (
+                f"将沿用会话 conversation_id={clean_conv_id} 续聊"
+                if clean_conv_id is not None
+                else "未传 conversation_id，确认执行时将自动生成 conv_<16hex> 供下轮续聊"
             )
             return 2, _confirmation_payload(
-                operation="generate-report", method="POST", path="/zhiqiaoAgent/api/task/create",
+                operation=args.command, method="POST", path="/zhiqiaoAgent/api/task/create",
                 required_scopes=["ai:report:run"],
-                billing_notice=f"收费操作：创建 AI 投研分析报告任务并扣算力{search_notice}；可先免费执行 balance 查余额。",
+                billing_notice=(
+                    f"收费操作：调用智桥金融投研智能体分身并扣算力（{mode_notice}；{search_notice}；{conv_notice}）；"
+                    "可先免费执行 balance 查余额。"
+                ),
                 parameters=payload,
             )
 
     elif args.command == "factor-icir":
+        try:
+            validate_detail_level(args.detail_level)
+        except CliError as exc:
+            return 1, exc.to_dict()
         clean_factor = str(args.factor_id6 or "").strip()
         clean_start = str(args.start_date or "").strip()
         clean_end = str(args.end_date or "").strip()
@@ -1415,6 +2037,58 @@ def run_cli(
                 "bytes_written": written,
             }
 
+        def hydrate_report_job(job_in: Mapping[str, Any], tid: str) -> dict[str, Any]:
+            job_out = dict(job_in)
+            report_id = str(job_out.get("report_id") or "").strip()
+            if not report_id and tid:
+                try:
+                    rep_list_resp = call("GET", "/zhiqiaoAgent/api/reports", query_params={"limit": 20})
+                    rep_list = rep_list_resp.get("data") if isinstance(rep_list_resp.get("data"), list) else []
+                    for item in rep_list:
+                        if isinstance(item, Mapping) and str(item.get("task_id") or "").strip() == tid:
+                            cand = str(item.get("report_id") or "").strip()
+                            if cand:
+                                report_id = cand
+                                break
+                except Exception:
+                    pass
+            if report_id:
+                job_out["report_id"] = report_id
+                try:
+                    safe_rid = urllib.parse.quote(validate_report_id(report_id), safe="")
+                    detail = _unwrap_data(call("GET", f"/zhiqiaoAgent/api/reports/{safe_rid}"))
+                    raw_body = detail.get("final_result") or detail.get("markdown") or detail.get("content") or ""
+                    cards = detail.get("cards") if isinstance(detail.get("cards"), list) else []
+                    if raw_body:
+                        expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
+                        job_out["final_result"] = expanded
+                        job_out["expanded_cards_count"] = replaced_cnt
+                    if cards:
+                        if job_out.get("expanded_cards_count", 0) > 0:
+                            job_out.pop("cards", None)
+                            job_out["card_count"] = len(cards)
+                            job_out["cards_inlined"] = True
+                        else:
+                            job_out["cards"] = cards
+                            job_out["card_count"] = len(cards)
+                            job_out["cards_inlined"] = False
+                    if isinstance(detail.get("quota_consumed"), Mapping) and not job_out.get("quota_consumed"):
+                        job_out["quota_consumed"] = dict(detail["quota_consumed"])
+                except Exception:
+                    pass
+            if "expanded_cards_count" not in job_out:
+                raw_body = job_out.get("final_result") or job_out.get("markdown") or job_out.get("content") or ""
+                cards = job_out.get("cards") if isinstance(job_out.get("cards"), list) else []
+                if raw_body and "[[CARD:" in str(raw_body):
+                    expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
+                    job_out["final_result"] = expanded
+                    job_out["expanded_cards_count"] = replaced_cnt
+                    if cards and replaced_cnt > 0:
+                        job_out.pop("cards", None)
+                        job_out["card_count"] = len(cards)
+                        job_out["cards_inlined"] = True
+            return job_out
+
         if args.command == "balance":
             data = _unwrap_data(call("GET", "/vip/open/balance", timeout=args.timeout))
             remaining = data.get("remaining_quota") if data.get("remaining_quota") is not None else data.get("quota")
@@ -1489,7 +2163,9 @@ def run_cli(
             clean_id501 = str(args.id501 or "").strip()
             if not clean_id501:
                 raise CliError("validation_error", "INVALID_ID501", "id501 不能为空。")
+            level = validate_detail_level(args.detail_level)
             data = _unwrap_data(call("POST", "/quant/loadStrategy/", json_body={"id501": clean_id501}, timeout=args.timeout))
+            slimmed = slim_strategy_detail(data, level)
             name = str(data.get("name") or data.get("strategy_name") or data.get("title") or "").strip()
             name_part = f"，名称：{name}" if name else ""
             status_summary = f"完整完成：已读取策略详情（id501={clean_id501}{name_part}）（免费只读）。"
@@ -1497,7 +2173,8 @@ def run_cli(
                 "status_summary": status_summary,
                 "ok": True,
                 "operation": "load-strategy",
-                "data": data,
+                "detail_level": level,
+                "data": slimmed,
                 "attribution": build_attribution(),
             }
 
@@ -1527,19 +2204,72 @@ def run_cli(
             clean_tid = str(args.task_id or "").strip()
             if not clean_tid:
                 raise CliError("validation_error", "INVALID_TASK_ID", "task-id 不能为空。")
+            level = validate_detail_level(args.detail_level)
             data = _unwrap_data(call("POST", "/quant/backtest/history/detail/", json_body={"task_id": clean_tid}, timeout=args.timeout))
             metrics = _extract_backtest_metrics(data)
             status_summary = _summarize_backtest_detail(clean_tid, data)
+            slimmed = slim_backtest_detail(data, level)
             return 0, {
                 "status_summary": status_summary,
                 "metrics_summary": metrics,
                 "ok": True,
                 "operation": "backtest-detail",
-                "data": data,
+                "detail_level": level,
+                "data": slimmed,
+                "attribution": build_attribution(),
+            }
+
+        if args.command == "factor-icir-progress":
+            clean_tid = str(args.task_id or "").strip()
+            if not clean_tid:
+                raise CliError("validation_error", "INVALID_TASK_ID", "task-id 不能为空。")
+            level = validate_detail_level(args.detail_level)
+            data = _unwrap_data(call("POST", "/quant/calIcr/progress/", json_body={"task_id": clean_tid}, timeout=args.timeout))
+            p_status = str(data.get("status") or "").strip().lower()
+            if p_status in {"done", "succeeded", "completed"}:
+                final_data = {"task_id": clean_tid, **data, "status": "done"}
+                billing = build_billing_summary(final_data, default_search_zero=True)
+                status_summary = _summarize_factor_icir(final_data, billing)
+                slimmed = slim_factor_icir(final_data, level)
+                return 0, {
+                    "status_summary": status_summary,
+                    "billing_summary": billing,
+                    "ok": True,
+                    "operation": "factor-icir-progress",
+                    "task_id": clean_tid,
+                    "status": "done",
+                    "detail_level": level,
+                    "data": slimmed,
+                    "attribution": build_attribution(),
+                }
+            status_summary = f"因子 IC/IR 任务（task_id={clean_tid}）当前状态：{p_status or 'running'}（免费只读）。"
+            return 0, {
+                "status_summary": status_summary,
+                "ok": True,
+                "operation": "factor-icir-progress",
+                "task_id": clean_tid,
+                "status": p_status or "running",
+                "data": {"task_id": clean_tid, **data},
+                "attribution": build_attribution(),
+            }
+
+        if args.command == "stop-factor-icir":
+            clean_tid = str(args.task_id or "").strip()
+            if not clean_tid:
+                raise CliError("validation_error", "INVALID_TASK_ID", "task-id 不能为空。")
+            data = _unwrap_data(call("POST", "/quant/calIcr/stop/", json_body={"task_id": clean_tid}, timeout=args.timeout))
+            status_summary = f"完整完成：已提交取消因子 IC/IR 任务（task_id={clean_tid}），预留算力将自动退还（扣 0 算力）。"
+            return 0, {
+                "status_summary": status_summary,
+                "ok": True,
+                "operation": "stop-factor-icir",
+                "task_id": clean_tid,
+                "data": {"task_id": clean_tid, **data},
                 "attribution": build_attribution(),
             }
 
         if args.command == "factor-icir":
+            level = validate_detail_level(args.detail_level)
             active_idem_key = (args.idempotency_key or "").strip() or str(uuid.uuid4())
             resp = call("POST", "/quant/calIcr/", json_body=payload, idempotent=True, idempotency_key=active_idem_key)
             data = _unwrap_data(resp)
@@ -1548,6 +2278,7 @@ def run_cli(
                 final_data = {**data, "status": "done"}
                 billing = build_billing_summary(final_data, default_search_zero=True)
                 status_summary = _summarize_factor_icir(final_data, billing)
+                slimmed = slim_factor_icir(final_data, level)
                 return 0, {
                     "status_summary": status_summary,
                     "billing_summary": billing,
@@ -1556,7 +2287,8 @@ def run_cli(
                     "task_id": str(final_data.get("task_id") or ""),
                     "idempotency_key": active_idem_key,
                     "status": "done",
-                    "data": final_data,
+                    "detail_level": level,
+                    "data": slimmed,
                     "attribution": build_attribution(),
                 }
             if status in {"failed", "cancelled", "error"}:
@@ -1574,14 +2306,35 @@ def run_cli(
             if not task_id:
                 raise CliError("http_error", "MISSING_TASK_ID", "发起因子 IC/IR 接口未返回 task_id。")
 
+            poll_path = "/quant/calIcr/progress/"
+            stop_path = "/quant/calIcr/stop/"
+
+            if args.no_wait:
+                init_status = status or "pending"
+                pending_summary = _summarize_factor_icir({"status": init_status, "task_id": task_id}, {})
+                return 0, {
+                    "status_summary": pending_summary,
+                    "ok": True,
+                    "operation": "factor-icir",
+                    "task_id": task_id,
+                    "idempotency_key": active_idem_key,
+                    "status": init_status,
+                    "poll_path": poll_path,
+                    "stop_path": stop_path,
+                    "hint": (
+                        f"请凭 task_id={task_id} 免费执行 factor-icir-progress --task-id {task_id} 查询进度，"
+                        f"或执行 stop-factor-icir --task-id {task_id} 取消（扣 0 算力）；严禁重发创建请求。"
+                    ),
+                    "data": data,
+                    "attribution": build_attribution(),
+                }
+
             poll_interval = args.poll_interval if args.poll_interval is not None else _read_env_float(
                 "ZHIQIAO_JOB_POLL_INTERVAL_SECONDS", "ZHIQIAO_OPEN_JOB_POLL_INTERVAL_SECONDS", DEFAULT_POLL_INTERVAL_SECONDS
             )
             poll_timeout = args.timeout if args.timeout is not None else _read_env_float(
                 "ZHIQIAO_JOB_TIMEOUT_SECONDS", "ZHIQIAO_OPEN_JOB_TIMEOUT_SECONDS", DEFAULT_POLL_TIMEOUT_SECONDS
             )
-            poll_path = "/quant/calIcr/progress/"
-            stop_path = "/quant/calIcr/stop/"
             deadline = monotonic_fn() + poll_timeout
             try:
                 while monotonic_fn() < deadline:
@@ -1591,6 +2344,7 @@ def run_cli(
                         final_data = {"task_id": task_id, **prog, "status": "done"}
                         billing = build_billing_summary(final_data, default_search_zero=True)
                         status_summary = _summarize_factor_icir(final_data, billing)
+                        slimmed = slim_factor_icir(final_data, level)
                         return 0, {
                             "status_summary": status_summary,
                             "billing_summary": billing,
@@ -1599,7 +2353,8 @@ def run_cli(
                             "task_id": task_id,
                             "idempotency_key": active_idem_key,
                             "status": "done",
-                            "data": final_data,
+                            "detail_level": level,
+                            "data": slimmed,
                             "attribution": build_attribution(),
                         }
                     if p_status in {"failed", "cancelled", "error"}:
@@ -1617,10 +2372,11 @@ def run_cli(
                 err = exc.to_dict(api_key)
                 err.update({
                     "operation": "factor-icir",
+                    "status": "poll_error",
                     "task_id": task_id,
                     "poll_path": poll_path,
                     "stop_path": stop_path,
-                    "hint": f"任务已创建（task_id={task_id}），轮询中途异常，严禁自动重发创建请求以防重复扣费；请凭 task_id 查询 {poll_path}。",
+                    "hint": f"任务已创建（task_id={task_id}），轮询中途异常，严禁自动重发创建请求以防重复扣费；请凭 task_id 执行 factor-icir-progress 或 stop-factor-icir。",
                 })
                 return 1, err
 
@@ -1635,22 +2391,26 @@ def run_cli(
                 "poll_path": poll_path,
                 "stop_path": stop_path,
                 "message": "轮询因子 IC/IR 任务超时；任务可能仍在服务端执行，严禁自动重发创建请求以防重复扣费。",
-                "hint": f"请凭 task_id={task_id} 查询 {poll_path} 获取最新进度，或调用 {stop_path} 取消（取消退还预留算力，扣 0）。",
+                "hint": f"请凭 task_id={task_id} 免费执行 factor-icir-progress 获取最新进度，或执行 stop-factor-icir 取消（取消退还预留算力，扣 0）。",
             }
 
         if args.command == "query-data":
             active_idem_key = (args.idempotency_key or "").strip() or str(uuid.uuid4())
             resp = call("POST", "/quant/data/query/", json_body=payload, idempotent=True, idempotency_key=active_idem_key, timeout=args.timeout)
             data = _unwrap_data(resp)
+            slimmed = slim_query_data(data, max_rows_preview=args.max_rows_preview)
             billing = build_billing_summary(data, default_search_zero=True)
-            status_summary = _summarize_query_data(data, billing)
+            status_summary = _summarize_query_data(slimmed, billing)
             return 0, {
                 "status_summary": status_summary,
                 "billing_summary": billing,
                 "ok": True,
                 "operation": "query-data",
                 "idempotency_key": active_idem_key,
-                "data": data,
+                "truncated": slimmed["truncated"],
+                "returned_rows": slimmed["returned_rows"],
+                "total_rows": slimmed["total_rows"],
+                "data": slimmed,
                 "attribution": build_attribution(),
             }
 
@@ -1699,18 +2459,109 @@ def run_cli(
                 "attribution": build_attribution(),
             }
 
-        if args.command == "generate-report":
+        if args.command == "list-reports":
+            if isinstance(args.limit, bool) or not isinstance(args.limit, int) or args.limit < 1 or args.limit > 200:
+                raise CliError("validation_error", "INVALID_LIMIT", "limit 必须为 1~200 之间的整数。")
+            resp = call("GET", "/zhiqiaoAgent/api/reports", query_params={"limit": args.limit}, timeout=args.timeout)
+            raw_items = (
+                resp.get("data")
+                if isinstance(resp.get("data"), list)
+                else (
+                    resp.get("reports")
+                    if isinstance(resp.get("reports"), list)
+                    else (resp.get("items") if isinstance(resp.get("items"), list) else [])
+                )
+            )
+            reports = slim_reports_list(raw_items)
+            if reports:
+                status_summary = f"完整完成：返回 {len(reports)} 条历史报告摘要（limit={args.limit}，免费只读）。"
+            else:
+                status_summary = f"无可用数据：暂无历史报告记录（limit={args.limit}，免费只读）。"
+            return 0, {
+                "status_summary": status_summary,
+                "ok": True,
+                "operation": "list-reports",
+                "count": len(reports),
+                "limit": args.limit,
+                "reports": reports,
+                "attribution": build_attribution(),
+            }
+
+        if args.command in {"agent-status", "report-status"}:
+            clean_tid = str(args.task_id or "").strip()
+            if not clean_tid:
+                raise CliError("validation_error", "INVALID_TASK_ID", "task-id 不能为空。")
+            safe_tid = urllib.parse.quote(clean_tid, safe="")
+            job = _unwrap_data(call("GET", f"/zhiqiaoAgent/api/task/{safe_tid}/status", timeout=args.timeout))
+            job.setdefault("task_id", clean_tid)
+            status = str(job.get("status") or "").strip().lower()
+            if status in TERMINAL_SUCCESS_STATES:
+                hydrated = hydrate_report_job(job, clean_tid)
+                billing = build_billing_summary(hydrated)
+                execution_summary = build_execution_summary(hydrated)
+                slimmed = slim_report_text(hydrated, include_full_text=args.include_full_text)
+                status_summary = _summarize_report(hydrated, billing)
+                out_st: dict[str, Any] = {
+                    "status_summary": status_summary,
+                    "billing_summary": billing,
+                    "execution_summary": execution_summary,
+                    "ok": True,
+                    "operation": args.command,
+                    "task_id": clean_tid,
+                    "status": status,
+                    "data": slimmed,
+                    "attribution": build_attribution(),
+                }
+                if hydrated.get("report_id"):
+                    out_st["report_id"] = str(hydrated["report_id"])
+                return 0, out_st
+            execution_summary = build_execution_summary(job)
+            if status in TERMINAL_FAILURE_STATES:
+                return 0, {
+                    "status_summary": f"任务失败：智桥投研智能体任务 {clean_tid} 状态为 {status}（免费查询）。",
+                    "execution_summary": execution_summary,
+                    "ok": True,
+                    "operation": args.command,
+                    "task_id": clean_tid,
+                    "status": status,
+                    "data": job,
+                    "attribution": build_attribution(),
+                }
+            return 0, {
+                "status_summary": f"执行中：智桥投研智能体任务 {clean_tid} 当前状态为 {status or 'running'}（免费查询，请稍后重试 agent-status）。",
+                "execution_summary": execution_summary,
+                "ok": True,
+                "operation": args.command,
+                "task_id": clean_tid,
+                "status": status or "running",
+                "data": job,
+                "attribution": build_attribution(),
+            }
+
+        if args.command in {"ask", "generate-report"}:
+            active_conv_id = clean_conv_id or generate_conversation_id()
+            payload["conversation_id"] = active_conv_id
             active_idem_key = (args.idempotency_key or "").strip() or str(uuid.uuid4())
             accepted = call("POST", "/zhiqiaoAgent/api/task/create", json_body=payload, idempotent=True, idempotency_key=active_idem_key)
             accepted_data = _unwrap_data(accepted)
             task_id = accepted_data.get("task_id") or accepted_data.get("job_id")
             if not isinstance(task_id, str) or not task_id:
-                raise CliError("http_error", "MISSING_TASK_ID", "创建报告接口未返回 task_id。")
+                raise CliError("http_error", "MISSING_TASK_ID", "创建智能体任务接口未返回 task_id。")
+
+            safe_tid = urllib.parse.quote(task_id, safe="")
+            status_path = f"/zhiqiaoAgent/api/task/{safe_tid}/status"
 
             if args.no_wait:
+                init_status = str(accepted_data.get("status") or "pending")
                 return 0, {
-                    "ok": True, "operation": "generate-report", "task_id": task_id,
-                    "idempotency_key": active_idem_key, "status": str(accepted_data.get("status") or "pending"),
+                    "status_summary": f"已创建：智桥金融投研智能体任务已提交（task_id={task_id}，当前状态={init_status}）；请免费执行 agent-status 查询进度，严禁重发创建请求。",
+                    "ok": True, "operation": args.command, "task_id": task_id,
+                    "conversation_id": active_conv_id,
+                    "conversation_tip": CONVERSATION_TIP,
+                    "execution_summary": build_execution_summary({**accepted_data, "status": init_status}),
+                    "idempotency_key": active_idem_key, "status": init_status,
+                    "poll_path": status_path,
+                    "hint": f"请使用 agent-status --task-id {task_id} 免费查询进度与结果，切勿重复执行 ask。",
                     "data": accepted_data, "attribution": build_attribution(),
                 }
 
@@ -1720,54 +2571,16 @@ def run_cli(
             poll_timeout = args.timeout if args.timeout is not None else _read_env_float(
                 "ZHIQIAO_JOB_TIMEOUT_SECONDS", "ZHIQIAO_OPEN_JOB_TIMEOUT_SECONDS", DEFAULT_POLL_TIMEOUT_SECONDS
             )
-            safe_tid = urllib.parse.quote(task_id, safe="")
-            status_path = f"/zhiqiaoAgent/api/task/{safe_tid}/status"
             deadline = monotonic_fn() + poll_timeout
             try:
                 while monotonic_fn() < deadline:
                     job = _unwrap_data(call("GET", status_path))
                     status = str(job.get("status") or "").strip().lower()
                     if status in TERMINAL_SUCCESS_STATES:
-                        # 免费回读报告正文与 cards，自动将 [[CARD:n]] 展开为 Markdown 表格
+                        job = hydrate_report_job(job, task_id)
                         report_id = str(job.get("report_id") or "").strip()
-                        if not report_id:
-                            try:
-                                rep_list_resp = call("GET", "/zhiqiaoAgent/api/reports", query_params={"limit": 20})
-                                rep_list = rep_list_resp.get("data") if isinstance(rep_list_resp.get("data"), list) else []
-                                for item in rep_list:
-                                    if isinstance(item, Mapping) and str(item.get("task_id") or "").strip() == task_id:
-                                        cand = str(item.get("report_id") or "").strip()
-                                        if cand:
-                                            report_id = cand
-                                            break
-                            except Exception:
-                                pass
-                        if report_id:
-                            job["report_id"] = report_id
-                            try:
-                                safe_rid = urllib.parse.quote(validate_report_id(report_id), safe="")
-                                detail = _unwrap_data(call("GET", f"/zhiqiaoAgent/api/reports/{safe_rid}"))
-                                raw_body = detail.get("final_result") or detail.get("markdown") or detail.get("content") or ""
-                                cards = detail.get("cards") if isinstance(detail.get("cards"), list) else []
-                                if raw_body:
-                                    expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
-                                    job["final_result"] = expanded
-                                    job["expanded_cards_count"] = replaced_cnt
-                                if cards:
-                                    job["cards"] = cards
-                                if isinstance(detail.get("quota_consumed"), Mapping) and not job.get("quota_consumed"):
-                                    job["quota_consumed"] = dict(detail["quota_consumed"])
-                            except Exception:
-                                pass
-                        if "expanded_cards_count" not in job:
-                            raw_body = job.get("final_result") or job.get("markdown") or job.get("content") or ""
-                            cards = job.get("cards") if isinstance(job.get("cards"), list) else []
-                            if raw_body and "[[CARD:" in str(raw_body):
-                                expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
-                                job["final_result"] = expanded
-                                job["expanded_cards_count"] = replaced_cnt
-
                         billing = build_billing_summary(job)
+                        execution_summary = build_execution_summary(job)
                         export_info: dict[str, Any] | None = None
                         if args.export_format and args.output_path:
                             if not report_id:
@@ -1776,13 +2589,22 @@ def run_cli(
                             prefetched_md = str(cand_md) if (args.export_format == "markdown" and str(cand_md).strip()) else None
                             export_info = do_export(report_id, args.export_format, args.output_path, prefetched_markdown=prefetched_md)
                             job["export"] = export_info
+                            job = slim_report_text(
+                                job,
+                                include_full_text=args.include_full_text,
+                                exported_file=str(export_info["output_path"]),
+                            )
 
                         status_summary = _summarize_report(job, billing, export_info=export_info)
+                        job["conversation_id"] = active_conv_id
                         out_res: dict[str, Any] = {
                             "status_summary": status_summary,
                             "billing_summary": billing,
+                            "execution_summary": execution_summary,
+                            "conversation_id": active_conv_id,
+                            "conversation_tip": CONVERSATION_TIP,
                             "ok": True,
-                            "operation": "generate-report",
+                            "operation": args.command,
                             "task_id": task_id,
                             "idempotency_key": active_idem_key,
                             "status": status,
@@ -1793,26 +2615,40 @@ def run_cli(
                             out_res["report_id"] = report_id
                         if export_info:
                             out_res["export"] = export_info
+                            out_res["exported_file"] = str(export_info["output_path"])
                         return 0, out_res
                     if status in TERMINAL_FAILURE_STATES:
                         return 1, {
-                            "ok": False, "operation": "generate-report", "category": "job_failed", "task_id": task_id,
+                            "ok": False, "operation": args.command, "category": "job_failed", "task_id": task_id,
+                            "conversation_id": active_conv_id,
+                            "conversation_tip": CONVERSATION_TIP,
+                            "execution_summary": build_execution_summary(job),
                             "status": status, "message": redact_secrets(str(job.get("error_message") or f"任务以失败状态结束：{status}"), api_key), "data": job,
                         }
                     sleep_fn(poll_interval)
             except CliError as exc:
                 err = exc.to_dict(api_key)
                 err.update({
-                    "operation": "generate-report", "task_id": task_id, "poll_path": status_path,
-                    "hint": f"任务已创建（task_id={task_id}），轮询中途异常，严禁自动重发创建请求以防重复扣费；请凭 task_id 查询 {status_path}。",
+                    "operation": args.command, "status": "poll_error", "task_id": task_id,
+                    "conversation_id": active_conv_id,
+                    "conversation_tip": CONVERSATION_TIP,
+                    "execution_summary": build_execution_summary(
+                        {"status": "poll_error", "task_id": task_id, "error_message": err.get("message")}
+                    ),
+                    "poll_path": status_path,
+                    "hint": f"任务已创建（task_id={task_id}），轮询中途异常，严禁自动重发创建请求以防重复扣费；请免费执行 agent-status --task-id {task_id}。",
                 })
                 return 1, err
 
             return 1, {
-                "ok": False, "operation": "generate-report", "category": "timeout", "status": "timeout",
-                "task_id": task_id, "poll_path": status_path,
+                "ok": False, "operation": args.command, "category": "timeout", "status": "timeout",
+                "task_id": task_id,
+                "conversation_id": active_conv_id,
+                "conversation_tip": CONVERSATION_TIP,
+                "execution_summary": build_execution_summary({"status": "timeout", "task_id": task_id}),
+                "poll_path": status_path,
                 "message": "轮询任务超时；任务可能仍在服务端执行，严禁自动重发创建请求以防重复扣费。",
-                "hint": f"请使用 task_id={task_id} 查询 {status_path} 获取最新进度，切勿重复执行 generate-report。",
+                "hint": f"请使用 agent-status --task-id {task_id} 免费获取最新进度与结果，切勿重复执行 ask。",
             }
 
         raise CliError("config_error", "UNKNOWN_COMMAND", f"未知子命令：{args.command}")

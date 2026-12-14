@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import inspect
 import os
 import re
 import tempfile
@@ -11,7 +13,7 @@ import urllib.parse
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Awaitable, Callable, Literal, Mapping
 
 import httpx
 
@@ -43,9 +45,14 @@ def build_attribution() -> dict[str, str]:
 _VALID_AUTH_SCHEMES = {"x-api-key", "bearer"}
 _SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}\b")
 _REPORT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 _CARD_ANCHOR_RE = re.compile(r"^[ \t]*\[\[CARD:(\d+)\]\][ \t]*$", re.MULTILINE)
 _INT_STR_RE = re.compile(r"^-?\d+$")
 _DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
+_VALID_DETAIL_LEVELS = {"summary", "full"}
+REPORT_PREVIEW_MAX_CHARS = 3000
+
+ProgressCallback = Callable[[float, float | None, str | None], Awaitable[None] | None]
 
 
 def _redact_secrets(text: str, api_key: str | None = None) -> str:
@@ -53,6 +60,55 @@ def _redact_secrets(text: str, api_key: str | None = None) -> str:
     if api_key:
         cleaned = cleaned.replace(api_key, "[REDACTED]")
     return _SK_TOKEN_RE.sub("[REDACTED]", cleaned)
+
+
+redact_secrets = _redact_secrets
+
+
+async def _invoke_progress_callback(
+    cb: ProgressCallback | None,
+    progress: float,
+    total: float | None = None,
+    message: str | None = None,
+) -> None:
+    """安全触发可选进度回调：回调异常静默捕获，严禁中断主流程。"""
+    if cb is None:
+        return
+    try:
+        res = cb(progress, total, message)
+        if inspect.isawaitable(res):
+            await res
+    except Exception:
+        pass
+
+
+CONVERSATION_TIP = "下轮追问请携带此 conversation_id 以延续上下文"
+
+
+def generate_conversation_id() -> str:
+    """生成符合服务端安全字符约束（^[A-Za-z0-9_\\-]{1,64}$）的新会话 ID。"""
+    return f"conv_{uuid.uuid4().hex[:16]}"
+
+
+def validate_conversation_id(conversation_id: str | None) -> str | None:
+    """严格校验可选 conversation_id：仅允许 ^[A-Za-z0-9_\\-]{1,64}$。"""
+    if conversation_id is None:
+        return None
+    if not isinstance(conversation_id, str) or not _CONVERSATION_ID_RE.fullmatch(conversation_id):
+        raise ValueError(
+            "conversation_id 格式非法：仅允许 1~64 位字母、数字、下划线(_)或短横线(-)。"
+        )
+    return conversation_id
+
+
+def validate_detail_level(detail_level: str) -> Literal["summary", "full"]:
+    """校验 detail_level 仅允许 'summary' 或 'full'。"""
+    if not isinstance(detail_level, str):
+        raise ValueError("detail_level must be 'summary' or 'full'")
+    norm = detail_level.strip().lower()
+    if norm not in _VALID_DETAIL_LEVELS:
+        raise ValueError(f"detail_level must be 'summary' or 'full', got {detail_level!r}")
+    return norm  # type: ignore[return-value]
 
 EXPORT_FORMAT_SPECS: dict[str, dict[str, Any]] = {
     "pdf": {
@@ -481,19 +537,70 @@ class ZhiqiaoOpenClient:
             return dict(data) if isinstance(data, Mapping) else {"result": data}
         return dict(payload)
 
-    async def poll_job(self, job_id: str, status_path: str) -> dict[str, Any]:
+    async def poll_job(
+        self,
+        job_id: str,
+        status_path: str,
+        *,
+        progress_callback: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
         deadline = time.monotonic() + self.poll.timeout_seconds
         formatted_path = status_path.format(job_id=job_id, task_id=job_id)
+        poll_count = 0
         while time.monotonic() < deadline:
+            poll_count += 1
             response = await self.request("GET", formatted_path)
             job = self._data(response)
             status = str(job.get("status") or "").strip().lower()
+            raw_prog = job.get("progress")
+            prog_val: float = float(poll_count)
+            prog_total: float | None = None
+            if isinstance(raw_prog, (int, float)) and not isinstance(raw_prog, bool):
+                prog_val = float(raw_prog)
+                prog_total = 100.0 if prog_val <= 100.0 else None
+            stage = str(job.get("stage") or job.get("message") or status or "running").strip()
+            await _invoke_progress_callback(
+                progress_callback,
+                prog_val,
+                prog_total,
+                f"任务 {job_id} 进度：{stage}（第 {poll_count} 次轮询）",
+            )
             if status in TERMINAL_SUCCESS_STATES:
                 return job
             if status in TERMINAL_FAILURE_STATES:
                 raise JobFailedError(job)
             await asyncio.sleep(self.poll.interval_seconds)
         raise JobTimeoutError(f"job {job_id} did not finish before timeout")
+
+    async def get_agent_task_status(self, task_id: str) -> dict[str, Any]:
+        """免费查询智桥金融投研智能体任务状态与结果（GET /zhiqiaoAgent/api/task/{task_id}/status）。"""
+        clean_tid = str(task_id or "").strip()
+        if not clean_tid:
+            raise ValueError("task_id is required")
+        safe_tid = urllib.parse.quote(clean_tid, safe="")
+        resp = await self.request("GET", f"/zhiqiaoAgent/api/task/{safe_tid}/status")
+        data = self._data(resp)
+        data.setdefault("task_id", clean_tid)
+        return data
+
+    # 向下兼容旧客户端方法名
+    get_report_status = get_agent_task_status
+
+    async def list_reports(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """免费查询当前用户的历史投研报告精简摘要列表（GET /zhiqiaoAgent/api/reports，需 ai:report:read）。"""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 200:
+            raise ValueError("limit 必须为 1~200 之间的整数。")
+        resp = await self.request("GET", "/zhiqiaoAgent/api/reports", params={"limit": limit})
+        raw_items = (
+            resp.get("data")
+            if isinstance(resp.get("data"), list)
+            else (
+                resp.get("reports")
+                if isinstance(resp.get("reports"), list)
+                else (resp.get("items") if isinstance(resp.get("items"), list) else [])
+            )
+        )
+        return slim_reports_list(raw_items)
 
     async def paid_request(
         self,
@@ -527,6 +634,7 @@ class ZhiqiaoOpenClient:
         operation: str,
         idempotency_key: str | None = None,
         extra_confirm_notice: str = "",
+        progress_callback: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         self.require_confirmation(require_confirm, operation, extra_notice=extra_confirm_notice)
         accepted = await self.request(
@@ -540,7 +648,7 @@ class ZhiqiaoOpenClient:
         job_id = accepted_data.get("job_id") or accepted_data.get("task_id")
         if not isinstance(job_id, str) or not job_id:
             raise GatewayError("gateway returned async payload without job_id or task_id")
-        return await self.poll_job(job_id, status_path)
+        return await self.poll_job(job_id, status_path, progress_callback=progress_callback)
 
     async def load_strategy(self, id501: str) -> dict[str, Any]:
         """读取当前 API Key 归属用户的单条策略详情（免费只读，需 strategy:config:read）。"""
@@ -618,10 +726,13 @@ class ZhiqiaoOpenClient:
         stock_pool: str | None = None,
         require_confirm: bool = False,
         idempotency_key: str | None = None,
+        wait: bool = True,
+        progress_callback: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         """发起公开因子 IC/IR 检验并轮询进度（收费：预留 5 算力，失败/取消扣 0，需 strategy:factor:run）。
 
-        超时绝不重发创建 POST /quant/calIcr/，而是返回 task_id 与状态提示。
+        - wait=False：创建任务后立即返回 task_id 与初始状态，供后续免费调用 get_factor_icir_progress / stop_factor_icir。
+        - wait=True：轮询直至完成；超时或中途轮询异常绝不重发创建 POST /quant/calIcr/，返回结构化 status 与 task_id。
         """
         clean_factor = str(factor_id6 or "").strip()
         clean_start = str(start_date or "").strip()
@@ -677,30 +788,61 @@ class ZhiqiaoOpenClient:
         if not task_id:
             raise GatewayError("gateway returned async ICIR payload without task_id")
 
+        if not wait:
+            init_status = status or "pending"
+            extra = {k: v for k, v in data.items() if k not in {"status", "task_id"}}
+            return {
+                "status": init_status,
+                "task_id": task_id,
+                "poll_tool": "get_factor_icir_progress",
+                "stop_tool": "stop_factor_icir",
+                "poll_path": "/quant/calIcr/progress/",
+                "stop_path": "/quant/calIcr/stop/",
+                "message": "因子 IC/IR 任务已创建（异步模式，未阻塞等待）。",
+                "hint": (
+                    f"请凭 task_id={task_id} 免费调用 get_factor_icir_progress（POST /quant/calIcr/progress/）查询进度与结果，"
+                    "或调用 stop_factor_icir（POST /quant/calIcr/stop/）取消（取消退还全部预留算力，扣 0 算力）；严禁重发创建请求。"
+                ),
+                **extra,
+            }
+
         deadline = time.monotonic() + self.poll.timeout_seconds
+        poll_count = 0
         try:
             while time.monotonic() < deadline:
+                poll_count += 1
                 prog = await self.get_factor_icir_progress(task_id)
                 p_status = str(prog.get("status") or "").strip().lower()
+                raw_prog = prog.get("progress")
+                prog_val = float(raw_prog) if isinstance(raw_prog, (int, float)) and not isinstance(raw_prog, bool) else float(poll_count)
+                prog_total = 100.0 if isinstance(raw_prog, (int, float)) and not isinstance(raw_prog, bool) and raw_prog <= 100.0 else None
+                await _invoke_progress_callback(
+                    progress_callback,
+                    prog_val,
+                    prog_total,
+                    f"因子 IC/IR 任务 {task_id} 状态：{p_status or 'running'}（第 {poll_count} 次轮询）",
+                )
                 if p_status in {"done", "succeeded", "completed"}:
                     return {"task_id": task_id, **prog, "status": "done"}
                 if p_status in {"failed", "cancelled", "error"}:
                     raise JobFailedError({"task_id": task_id, **prog})
                 await asyncio.sleep(self.poll.interval_seconds)
-        except JobFailedError:
+        except (JobFailedError, asyncio.CancelledError):
             raise
-        except GatewayError as exc:
+        except Exception as exc:
             # 轮询中途网络/HTTP 异常严禁重发创建 POST /quant/calIcr/，返回 task_id 与防重发提示。
             return {
                 "status": "poll_error",
                 "task_id": task_id,
+                "poll_tool": "get_factor_icir_progress",
+                "stop_tool": "stop_factor_icir",
                 "poll_path": "/quant/calIcr/progress/",
                 "stop_path": "/quant/calIcr/stop/",
                 "error": _redact_secrets(str(exc), self._api_key),
                 "message": "因子 IC/IR 任务已创建，但轮询进度中途发生异常；严禁自动重发创建请求以防重复扣费。",
                 "hint": (
-                    f"请凭 task_id={task_id} 查询 POST /quant/calIcr/progress/ 获取最新进度，"
-                    "或调用 POST /quant/calIcr/stop/ 取消（取消退还全部预留算力，扣 0 算力）。"
+                    f"请凭 task_id={task_id} 免费调用 get_factor_icir_progress（POST /quant/calIcr/progress/）获取最新进度，"
+                    "或调用 stop_factor_icir（POST /quant/calIcr/stop/）取消（取消退还全部预留算力，扣 0 算力）。"
                 ),
             }
 
@@ -708,12 +850,14 @@ class ZhiqiaoOpenClient:
         return {
             "status": "timeout",
             "task_id": task_id,
+            "poll_tool": "get_factor_icir_progress",
+            "stop_tool": "stop_factor_icir",
             "poll_path": "/quant/calIcr/progress/",
             "stop_path": "/quant/calIcr/stop/",
             "message": "轮询因子 IC/IR 任务超时；任务可能仍在服务端执行，严禁自动重发创建请求以防重复扣费。",
             "hint": (
-                f"请凭 task_id={task_id} 查询 POST /quant/calIcr/progress/ 获取最新进度，"
-                "或调用 POST /quant/calIcr/stop/ 取消（取消退还全部预留算力，扣 0 算力）。"
+                f"请凭 task_id={task_id} 免费调用 get_factor_icir_progress（POST /quant/calIcr/progress/）获取最新进度，"
+                "或调用 stop_factor_icir（POST /quant/calIcr/stop/）取消（取消退还全部预留算力，扣 0 算力）。"
             ),
         }
 
@@ -799,6 +943,87 @@ def build_billing_summary(
         "search_calls": search_calls,
         "balance_after": balance_after,
     }
+
+
+def build_execution_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """从智能体任务响应中提取精简执行摘要（仅基于真实返回字段，缺失不臆造）。"""
+    summary: dict[str, Any] = {}
+
+    raw_status = payload.get("status")
+    if isinstance(raw_status, str) and raw_status.strip():
+        summary["status"] = raw_status.strip()
+
+    plan_meta = payload.get("planner_output")
+    plan_dict = plan_meta if isinstance(plan_meta, Mapping) else {}
+    for cand in (
+        plan_dict.get("intent_chinese_name"),
+        plan_dict.get("intent"),
+        payload.get("intent_chinese_name"),
+        payload.get("intent"),
+    ):
+        if isinstance(cand, str) and cand.strip():
+            summary["analysis_type"] = cand.strip()
+            break
+
+    raw_rid = payload.get("report_id")
+    if isinstance(raw_rid, str) and raw_rid.strip():
+        summary["exportable_report_id"] = raw_rid.strip()
+
+    review = payload.get("review_artifact")
+    review_dict = review if isinstance(review, Mapping) else {}
+    raw_limits = review_dict.get("limitations")
+    if isinstance(raw_limits, list):
+        cleaned_limits = [str(x).strip() for x in raw_limits if x is not None and str(x).strip()]
+        if cleaned_limits:
+            summary["limitations"] = cleaned_limits
+
+    raw_incomplete = review_dict.get("has_failed_required")
+    if isinstance(raw_incomplete, bool):
+        summary["has_incomplete_data"] = raw_incomplete
+
+    raw_qc = payload.get("quota_consumed")
+    if isinstance(raw_qc, Mapping):
+        qc_amount = _to_int_or_none(raw_qc.get("amount"))
+        qc_skipped = raw_qc.get("skipped") is True
+        if qc_skipped or qc_amount == 0:
+            summary["zero_quota_early_exit"] = True
+            raw_msg = str(raw_qc.get("msg") or "").strip()
+            summary["quota_note"] = (
+                f"未扣减算力（{raw_msg}）" if raw_msg else "任务提前结束或跳过计费，本次未扣减算力。"
+            )
+    elif _to_int_or_none(raw_qc) == 0:
+        summary["zero_quota_early_exit"] = True
+        summary["quota_note"] = "本次未扣减算力。"
+
+    raw_err = payload.get("error_message")
+    if isinstance(raw_err, str) and raw_err.strip():
+        summary["error_message"] = _redact_secrets(raw_err.strip())
+
+    return summary
+
+
+def slim_reports_list(raw_items: Any) -> list[dict[str, Any]]:
+    """过滤已删除记录并将历史报告列表裁剪为精简摘要（严禁包含 abstract/preview/正文全文）。"""
+    if not isinstance(raw_items, list):
+        return []
+    reports: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("deleted") is True:
+            continue
+        entry: dict[str, Any] = {
+            "report_id": item.get("report_id"),
+            "title": item.get("title"),
+            "created_at": item.get("created_at"),
+            "analysis_type": item.get("intent_chinese_name") or item.get("intent"),
+            "conversation_id": item.get("conversation_id"),
+            "task_id": item.get("task_id"),
+        }
+        if "status" in item and item.get("status") is not None:
+            entry["status"] = item.get("status")
+        reports.append(entry)
+    return reports
 
 
 def _escape_md_cell(val: Any) -> str:
@@ -1098,6 +1323,472 @@ def format_metric_value(val: Any) -> str:
         return f"{val:.4f}".rstrip("0").rstrip(".") or "0"
     s = str(val).strip()
     return s or "N/A"
+
+
+_BACKTEST_HEAVY_KEYS = frozenset({
+    "nav_series",
+    "equity_curve",
+    "daily_nav",
+    "daily_returns",
+    "returns_series",
+    "dates",
+    "values",
+    "curve",
+    "net_value",
+    "net_values",
+    "benchmark_curve",
+    "benchmark_values",
+    "positions",
+    "daily_positions",
+    "holdings",
+    "daily_holdings",
+    "trades",
+    "trade_records",
+    "orders",
+    "transactions",
+    "executions",
+    "signals",
+    "daily_pnl",
+    "drawdown_series",
+    "records",
+    "series",
+    "kline",
+    "bars",
+    "details",
+    "daily_detail",
+    "position_history",
+    "trade_history",
+})
+
+_ICIR_HEAVY_KEYS = frozenset({
+    "ic_series",
+    "rank_ic_series",
+    "daily_ic",
+    "daily_rank_ic",
+    "ic_dates",
+    "dates",
+    "layer_nav",
+    "layer_curves",
+    "layer_series",
+    "group_nav",
+    "group_curves",
+    "long_short_nav",
+    "long_short_series",
+    "period_details",
+    "daily_details",
+    "details",
+    "records",
+    "series",
+    "values",
+    "cum_ic",
+    "cumulative_ic",
+})
+
+_STRATEGY_HEAVY_KEYS = frozenset({
+    "ast",
+    "nodes",
+    "tree",
+    "graph",
+    "edges",
+    "blocks",
+    "conditions",
+    "rules",
+    "steps",
+    "strategy_json",
+    "config",
+    "raw_config",
+    "formula_tree",
+    "expressions",
+    "factors",
+    "signals",
+    "buy_rules",
+    "sell_rules",
+    "children",
+    "workflow",
+    "dag",
+})
+
+
+def _count_structure_size(val: Any) -> int:
+    if isinstance(val, list):
+        return len(val)
+    if isinstance(val, Mapping):
+        total = len(val)
+        for v in val.values():
+            if isinstance(v, list):
+                total += len(v)
+            elif isinstance(v, Mapping):
+                total += len(v)
+        return total
+    if isinstance(val, str):
+        return len(val)
+    return 1
+
+
+def _slim_mapping_recursive(
+    data: Mapping[str, Any],
+    *,
+    heavy_keys: frozenset[str],
+    protected_keys: frozenset[str],
+    list_threshold: int,
+    trimmed_fields: dict[str, int],
+    prefix: str = "",
+    trim_heavy_dicts: bool = False,
+    depth: int = 0,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in data.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        key_lower = str(key).lower()
+        if key in protected_keys:
+            out[key] = val
+            continue
+        if isinstance(val, list):
+            if key_lower in heavy_keys or len(val) > list_threshold:
+                trimmed_fields[path] = len(val)
+                continue
+            out[key] = val
+            continue
+        if isinstance(val, Mapping):
+            if trim_heavy_dicts and (key_lower in heavy_keys or _count_structure_size(val) > 30):
+                trimmed_fields[path] = _count_structure_size(val)
+                continue
+            if depth < 2:
+                sub = _slim_mapping_recursive(
+                    val,
+                    heavy_keys=heavy_keys,
+                    protected_keys=protected_keys,
+                    list_threshold=list_threshold,
+                    trimmed_fields=trimmed_fields,
+                    prefix=path,
+                    trim_heavy_dicts=trim_heavy_dicts,
+                    depth=depth + 1,
+                )
+                out[key] = sub
+            else:
+                out[key] = dict(val)
+            continue
+        if trim_heavy_dicts and isinstance(val, str) and key_lower in heavy_keys and len(val) > 2000:
+            trimmed_fields[path] = len(val)
+            continue
+        out[key] = val
+    return out
+
+
+def slim_backtest_detail(data: Mapping[str, Any], detail_level: str = "summary") -> dict[str, Any]:
+    """按 detail_level 瘦身回测详情：summary 强制保留三指标与元信息，裁剪巨型逐日/持仓/成交数组。"""
+    level = validate_detail_level(detail_level)
+    if level == "full":
+        return {"detail_level": "full", **dict(data)}
+    trimmed: dict[str, int] = {}
+    protected = frozenset({
+        "total_return", "max_drawdown", "sharpe", "metrics_summary",
+        "task_id", "id501", "name", "strategy_name", "title", "status",
+        "start_date", "end_date", "benchmark", "summary", "metrics",
+    })
+    slimmed = _slim_mapping_recursive(
+        data,
+        heavy_keys=_BACKTEST_HEAVY_KEYS,
+        protected_keys=protected,
+        list_threshold=20,
+        trimmed_fields=trimmed,
+    )
+    slimmed["detail_level"] = "summary"
+    slimmed["trimmed_fields"] = trimmed
+    if trimmed:
+        slimmed["detail_hint"] = (
+            "已按 detail_level='summary' 裁剪逐日净值/持仓/成交明细数组；"
+            "如需完整明细请传 detail_level='full'。"
+        )
+    return slimmed
+
+
+def slim_factor_icir(data: Mapping[str, Any], detail_level: str = "summary") -> dict[str, Any]:
+    """按 detail_level 瘦身因子 IC/IR 结果：summary 保留核心统计与分层汇总，裁剪逐日 IC 序列与明细。"""
+    level = validate_detail_level(detail_level)
+    if level == "full":
+        return {"detail_level": "full", **dict(data)}
+    trimmed: dict[str, int] = {}
+    protected = frozenset({
+        "task_id", "status", "summary", "billing", "quota_consumed", "meta",
+        "progress", "message", "hint", "poll_path", "stop_path", "poll_tool", "stop_tool",
+        "ic_mean", "ir", "ic_positive_prob", "win_rate", "long_short_direction", "long_short_return",
+        "rank_ic_mean", "rank_ic_ir", "layer_summary", "group_summary",
+    })
+    slimmed = _slim_mapping_recursive(
+        data,
+        heavy_keys=_ICIR_HEAVY_KEYS,
+        protected_keys=protected,
+        list_threshold=25,
+        trimmed_fields=trimmed,
+    )
+    slimmed["detail_level"] = "summary"
+    slimmed["trimmed_fields"] = trimmed
+    if trimmed:
+        slimmed["detail_hint"] = (
+            "已按 detail_level='summary' 裁剪逐日 IC 序列/明细数组；"
+            "如需完整序列请传 detail_level='full'。"
+        )
+    return slimmed
+
+
+def slim_strategy_detail(data: Mapping[str, Any], detail_level: str = "summary") -> dict[str, Any]:
+    """按 detail_level 瘦身策略详情：summary 保留元信息与摘要，裁剪巨型嵌套 AST/节点数组。"""
+    level = validate_detail_level(detail_level)
+    if level == "full":
+        return {"detail_level": "full", **dict(data)}
+    trimmed: dict[str, int] = {}
+    protected = frozenset({
+        "id501", "name", "strategy_name", "title", "description", "desc",
+        "summary", "status", "type", "category", "period", "period_type",
+        "stock_pool", "benchmark", "created_at", "updated_at", "tags", "version",
+    })
+    slimmed = _slim_mapping_recursive(
+        data,
+        heavy_keys=_STRATEGY_HEAVY_KEYS,
+        protected_keys=protected,
+        list_threshold=20,
+        trimmed_fields=trimmed,
+        trim_heavy_dicts=True,
+    )
+    slimmed["detail_level"] = "summary"
+    slimmed["trimmed_fields"] = trimmed
+    if trimmed:
+        slimmed["detail_hint"] = (
+            "已按 detail_level='summary' 裁剪策略嵌套节点/配置；"
+            "如需完整配置请传 detail_level='full'。"
+        )
+    return slimmed
+
+
+def slim_query_data(data: Mapping[str, Any], max_rows_preview: int = 100) -> dict[str, Any]:
+    """对 query_data 返回行列表按 max_rows_preview 截断并附截断元信息。"""
+    if isinstance(max_rows_preview, bool) or not isinstance(max_rows_preview, int) or max_rows_preview < 1:
+        raise ValueError("max_rows_preview must be an integer >= 1")
+    out = dict(data)
+    rows = out.get("rows")
+    if isinstance(rows, list):
+        total_rows = len(rows)
+        if total_rows > max_rows_preview:
+            out["rows"] = rows[:max_rows_preview]
+            out["truncated"] = True
+            out["returned_rows"] = max_rows_preview
+            out["total_rows"] = total_rows
+            out["truncation_hint"] = (
+                f"共返回 {total_rows} 行，已按 max_rows_preview={max_rows_preview} 截断预览；"
+                "建议缩小日期区间或标的范围，或调大 max_rows_preview。"
+            )
+        else:
+            out["truncated"] = False
+            out["returned_rows"] = total_rows
+            out["total_rows"] = total_rows
+    else:
+        out["truncated"] = False
+        out["returned_rows"] = 0
+        out["total_rows"] = 0
+    return out
+
+
+def slim_report_text(
+    data: Mapping[str, Any],
+    *,
+    include_full_text: bool = False,
+    max_chars: int = REPORT_PREVIEW_MAX_CHARS,
+    exported_file: str | None = None,
+) -> dict[str, Any]:
+    """按需将报告正文裁剪为前 max_chars 字预览并标注 content_truncated / total_chars。"""
+    out = dict(data)
+    full_text = str(out.get("final_result") or out.get("markdown") or out.get("content") or "")
+    total_chars = len(full_text)
+    if exported_file:
+        out["exported_file"] = exported_file
+    if not include_full_text and total_chars > max_chars:
+        preview = full_text[:max_chars]
+        out["final_result"] = preview
+        for alt_key in ("markdown", "content"):
+            if isinstance(out.get(alt_key), str) and len(out[alt_key]) > max_chars:
+                out[alt_key] = out[alt_key][:max_chars]
+        out["content_truncated"] = True
+        out["total_chars"] = total_chars
+        out["preview_chars"] = len(preview)
+        if exported_file:
+            out["full_text_hint"] = (
+                f"完整正文（共 {total_chars} 字）已落盘至 {exported_file}；"
+                "如需在响应中返回全量正文请传 include_full_text=True。"
+            )
+        else:
+            out["full_text_hint"] = (
+                f"正文共 {total_chars} 字，已截取前 {max_chars} 字预览；"
+                "如需全量正文请传 include_full_text=True，或调用 export_report 免费落盘。"
+            )
+    else:
+        out["content_truncated"] = False
+        out["total_chars"] = total_chars
+    return out
+
+
+_DATE_SEP_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:$|[\sT])")
+_DATE_COMPACT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+_DATE_RANGE_KEY_PAIRS: tuple[tuple[str, str], ...] = (
+    ("actual_start_time", "actual_end_time"),
+    ("actual_start_date", "actual_end_date"),
+    ("start_time", "end_time"),
+    ("start_date", "end_date"),
+    ("begin_date", "end_date"),
+    ("from_date", "to_date"),
+)
+_SINGLE_DATE_KEYS: tuple[str, ...] = (
+    "actual_date",
+    "actual_trade_date",
+    "target_date",
+    "trade_date",
+    "data_date",
+    "date",
+)
+_FALLBACK_DATE_KEYS: tuple[str, ...] = (
+    "as_of_date",
+)
+
+
+def _normalize_date_str(val: Any) -> str | None:
+    """将真实返回的日期值严格校验并归一化为 YYYY-MM-DD；非法或缺失返回 None，绝不臆造。"""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        raw = str(val)
+    elif isinstance(val, str):
+        raw = val.strip()
+    else:
+        return None
+    if not raw:
+        return None
+
+    m = _DATE_SEP_RE.match(raw) or _DATE_COMPACT_RE.match(raw)
+    if not m:
+        return None
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1900 <= year <= 2100):
+        return None
+    try:
+        dt = datetime.date(year, month, day)
+    except ValueError:
+        return None
+    return dt.isoformat()
+
+
+def _extract_date_range_from_mapping(
+    obj: Any,
+    *,
+    include_fallback: bool = False,
+) -> tuple[str, str] | None:
+    if not isinstance(obj, Mapping):
+        return None
+    if not include_fallback:
+        for start_key, end_key in _DATE_RANGE_KEY_PAIRS:
+            s = _normalize_date_str(obj.get(start_key))
+            e = _normalize_date_str(obj.get(end_key))
+            if s and e:
+                return (s, e) if s <= e else (e, s)
+            if s:
+                return (s, s)
+            if e:
+                return (e, e)
+        for key in _SINGLE_DATE_KEYS:
+            d = _normalize_date_str(obj.get(key))
+            if d:
+                return (d, d)
+        return None
+    for key in _FALLBACK_DATE_KEYS:
+        d = _normalize_date_str(obj.get(key))
+        if d:
+            return (d, d)
+    return None
+
+
+def _format_date_range_label(lo: str, hi: str) -> str:
+    return f"数据日期：{lo}" if lo == hi else f"数据区间：{lo} ~ {hi}"
+
+
+def extract_actual_date_label(payload: Mapping[str, Any]) -> str | None:
+    """从后端真实返回体中稳健提取实际数据日期/区间标签（缺失返回 None，绝不猜测或编造）。
+
+    优先级：
+    1. 明确实际日期/区间字段（actual_*/start_time/end_time/start_date/end_date/target_date/trade_date/data_date/date），
+       依次检索顶层、data、meta、groups 及 groups[].results[]；
+    2. 仅当上述实际日期字段全部缺失时，回退至后端返回的 as_of_date（避免顶层基准日遮盖嵌套实际日期）。
+    - 单日：返回 `数据日期：YYYY-MM-DD`
+    - 区间：返回 `数据区间：YYYY-MM-DD ~ YYYY-MM-DD`
+    """
+    if not isinstance(payload, Mapping):
+        return None
+
+    nested_data = payload.get("data") if isinstance(payload.get("data"), Mapping) else None
+    candidates: list[Any] = [
+        payload,
+        nested_data,
+        payload.get("meta"),
+        nested_data.get("meta") if isinstance(nested_data, Mapping) else None,
+    ]
+    raw_groups = payload.get("groups")
+    if not isinstance(raw_groups, list) and isinstance(nested_data, Mapping):
+        raw_groups = nested_data.get("groups")
+
+    for use_fallback in (False, True):
+        for container in candidates:
+            found = _extract_date_range_from_mapping(container, include_fallback=use_fallback)
+            if found is not None:
+                return _format_date_range_label(found[0], found[1])
+
+        if isinstance(raw_groups, list):
+            group_ranges: list[tuple[str, str]] = []
+            for g in raw_groups:
+                if not isinstance(g, Mapping):
+                    continue
+                gr = (
+                    _extract_date_range_from_mapping(g, include_fallback=use_fallback)
+                    or _extract_date_range_from_mapping(g.get("meta"), include_fallback=use_fallback)
+                )
+                if gr is not None:
+                    group_ranges.append(gr)
+            if group_ranges:
+                lo = min(r[0] for r in group_ranges)
+                hi = max(r[1] for r in group_ranges)
+                return _format_date_range_label(lo, hi)
+
+            row_ranges: list[tuple[str, str]] = []
+            for g in raw_groups:
+                if not isinstance(g, Mapping):
+                    continue
+                results = g.get("results")
+                if not isinstance(results, list):
+                    continue
+                for row in results:
+                    if not isinstance(row, Mapping):
+                        continue
+                    rr = (
+                        _extract_date_range_from_mapping(row, include_fallback=use_fallback)
+                        or _extract_date_range_from_mapping(row.get("meta"), include_fallback=use_fallback)
+                    )
+                    if rr is not None:
+                        row_ranges.append(rr)
+            if row_ranges:
+                lo = min(r[0] for r in row_ranges)
+                hi = max(r[1] for r in row_ranges)
+                return _format_date_range_label(lo, hi)
+
+    return None
+
+
+def append_actual_date_to_summary(summary: str, payload: Mapping[str, Any]) -> str:
+    """将后端实际数据日期/区间显式追加到 status_summary（已有同类文本时不重复追加）。"""
+    date_label = extract_actual_date_label(payload)
+    if not date_label:
+        return summary
+    if date_label in summary or "数据日期：" in summary or "数据区间：" in summary:
+        return summary
+    if summary.endswith("。"):
+        return f"{summary[:-1]}，{date_label}。"
+    return f"{summary}，{date_label}"
 
 
 # 向下兼容旧类名。

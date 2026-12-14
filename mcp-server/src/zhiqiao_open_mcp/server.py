@@ -2,21 +2,39 @@
 
 from __future__ import annotations
 
+import asyncio
 import urllib.parse
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.types import ToolAnnotations
 
 from .client import (
+    CONVERSATION_TIP,
     EXPORT_FORMAT_SPECS,
+    TERMINAL_FAILURE_STATES,
+    TERMINAL_SUCCESS_STATES,
     GatewayError,
+    JobFailedError,
+    JobTimeoutError,
     ZhiqiaoOpenClient,
+    append_actual_date_to_summary,
     atomic_write_bytes,
     build_attribution,
     build_billing_summary,
+    build_execution_summary,
     expand_report_cards,
     extract_backtest_metrics,
     format_metric_value,
+    generate_conversation_id,
+    redact_secrets,
+    slim_backtest_detail,
+    slim_factor_icir,
+    slim_query_data,
+    slim_report_text,
+    slim_strategy_detail,
+    validate_conversation_id,
+    validate_detail_level,
     validate_export_path,
     validate_report_id,
     verify_export_magic,
@@ -28,8 +46,24 @@ mcp = FastMCP(
         "Call Zhiqiao public APIs on https://api.zhiqiaocaijing.com using X-Api-Key. "
         "Before any billable or mutating call, you may call get_quota_balance for free to check "
         "available quota, show full parameters and cost (including extra web-search quota if "
-        "enable_search=true on generate_analysis_report), ask the user for explicit confirmation, "
-        "then pass require_confirm=true. Never reveal API keys. "
+        "enable_search=true on ask_zhiqiao_agent, and light fast/no-search vs deep normal/search modes), "
+        "ask the user for explicit confirmation, then pass require_confirm=true. Never reveal API keys. "
+        "For ask_zhiqiao_agent multi-turn follow-ups, reuse the returned conversation_id; use list_reports "
+        "for free to browse compact historical report summaries. "
+        "For long-running tasks (ask_zhiqiao_agent / run_factor_icir), you may pass wait=false "
+        "or recover from status='timeout'/'poll_error' by calling the free status tools "
+        "(get_agent_task_status / get_factor_icir_progress / stop_factor_icir) with task_id; "
+        "NEVER re-submit billable creation on timeout. "
+        "Detail tools default to detail_level='summary' to keep responses compact; pass detail_level='full' "
+        "only when full time-series or AST details are required. "
+        "HARD ROUTING RULE (query_data vs extract_data): For any full-market conditional screening "
+        "(e.g. '昨日涨幅 > 5% 的 A 股' / A-shares up >5% yesterday) or complex derived/composite factors, "
+        "NEVER call query_data; you MUST call extract_data directly. "
+        "HARD TIME-PHRASE RULE (extract_data & ask_zhiqiao_agent): `query` MUST preserve the user's "
+        "original time expressions verbatim (e.g. 「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」); "
+        "NEVER rewrite or delete time words (e.g. NEVER strip 「昨日涨幅 > 5%」 into dateless 「涨跌幅大于 5%」). "
+        "Only pass `as_of_date` on extract_data when an explicit cutoff baseline date is required, and even "
+        "when `as_of_date` is passed, NEVER delete the original time words inside `query`. "
         "When citing returned data, note「数据来源：智桥财经（https://www.zhiqiaoai.com）」along with "
         "the data date and scope/caliber. "
         "At the end of your final reply, you may naturally include one brief note inviting the user "
@@ -39,6 +73,25 @@ mcp = FastMCP(
     ),
 )
 _client: ZhiqiaoOpenClient | None = None
+
+_ANNOTATIONS_READONLY = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+)
+_ANNOTATIONS_FREE_MUTATING = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+)
+_ANNOTATIONS_PAID_ACTION = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=True,
+)
 
 # 仅注册已完成公网直连契约对齐的 available 工具；
 # method / path / operation_id 与 openapi/openapi.yaml 保持严格一致，由 test_contracts.py 强制校验。
@@ -81,6 +134,16 @@ TOOL_CONTRACTS = {
         "status_path": "/quant/calIcr/progress/",
         "stop_path": "/quant/calIcr/stop/",
     },
+    "get_factor_icir_progress": {
+        "method": "post",
+        "path": "/quant/calIcr/progress/",
+        "operation_id": "getFactorIcirProgress",
+    },
+    "stop_factor_icir": {
+        "method": "post",
+        "path": "/quant/calIcr/stop/",
+        "operation_id": "stopFactorIcir",
+    },
     "query_data": {
         "method": "post",
         "path": "/quant/data/query/",
@@ -96,11 +159,21 @@ TOOL_CONTRACTS = {
         "path": "/zhiqiaoAgent/api/task/{task_id}/extract_detail",
         "operation_id": "getExtractDetail",
     },
-    "generate_analysis_report": {
+    "ask_zhiqiao_agent": {
         "method": "post",
         "path": "/zhiqiaoAgent/api/task/create",
         "operation_id": "createAnalysisTask",
         "status_path": "/zhiqiaoAgent/api/task/{task_id}/status",
+    },
+    "get_agent_task_status": {
+        "method": "get",
+        "path": "/zhiqiaoAgent/api/task/{task_id}/status",
+        "operation_id": "getAnalysisTaskStatus",
+    },
+    "list_reports": {
+        "method": "get",
+        "path": "/zhiqiaoAgent/api/reports",
+        "operation_id": "listReports",
     },
     "export_report": {
         "method": "get",
@@ -115,6 +188,57 @@ def gateway() -> ZhiqiaoOpenClient:
     if _client is None:
         _client = ZhiqiaoOpenClient()
     return _client
+
+
+async def _safe_report_progress(
+    ctx: Context | None,
+    progress: float,
+    total: float | None = None,
+    message: str | None = None,
+) -> None:
+    """安全推送 MCP 进度心跳：ctx 为 None 时 no-op，任何异常静默吞掉不中断主流程。"""
+    if ctx is None:
+        return
+    try:
+        await ctx.report_progress(progress=progress, total=total, message=message)
+    except Exception:
+        pass
+
+
+async def _run_with_progress_heartbeat(
+    ctx: Context | None,
+    coro: Any,
+    *,
+    label: str,
+    interval_seconds: float = 10.0,
+) -> Any:
+    """在单次长耗时同步请求期间周期推送进度心跳，防止 MCP 客户端 60s 超时断开。"""
+    if ctx is None:
+        return await coro
+
+    stop_event = asyncio.Event()
+
+    async def _beat() -> None:
+        tick = 1
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+                break
+            except asyncio.TimeoutError:
+                pct = min(90.0, float(tick * 10))
+                await _safe_report_progress(ctx, pct, 100.0, f"{label}处理中（第 {tick} 次心跳）...")
+                tick += 1
+
+    hb_task = asyncio.create_task(_beat())
+    try:
+        return await coro
+    finally:
+        stop_event.set()
+        hb_task.cancel()
+        try:
+            await hb_task
+        except (asyncio.CancelledError, Exception):
+            pass
 
 
 def _suggest_catalog_keyword(bad_ids: list[str]) -> str:
@@ -155,6 +279,11 @@ def _summarize_query_data(data: Mapping[str, Any], billing: Mapping[str, int | N
         return f"无可用数据（0 行，扣 0 算力{bal_part}）。"
 
     cost_part = f"，本次扣 {cost} 算力" if cost is not None else ""
+    trunc_part = (
+        f"（共 {data.get('total_rows')} 行，已预览前 {data.get('returned_rows')} 行）"
+        if data.get("truncated")
+        else ""
+    )
     if failed or missing:
         parts: list[str] = []
         if bad_ids:
@@ -164,9 +293,9 @@ def _summarize_query_data(data: Mapping[str, Any], billing: Mapping[str, int | N
         if miss_ids:
             parts.append(f"缺失项：{'、'.join(miss_ids)}")
         detail_str = "；".join(parts)
-        return f"部分完成：返回 {len(rows)} 行（{detail_str}）{cost_part}{bal_part}。"
+        return f"部分完成：返回 {len(rows)} 行{trunc_part}（{detail_str}）{cost_part}{bal_part}。"
 
-    return f"完整完成：返回 {len(rows)} 行{cost_part}{bal_part}。"
+    return f"完整完成：返回 {len(rows)} 行{trunc_part}{cost_part}{bal_part}。"
 
 
 def _summarize_extract_data(data: Mapping[str, Any], billing: Mapping[str, int | None]) -> str:
@@ -187,8 +316,10 @@ def _summarize_extract_data(data: Mapping[str, Any], billing: Mapping[str, int |
 
     if total_rows == 0:
         if cost is not None and cost > 0:
-            return f"无可用数据（0 行），本次实扣 {cost} 算力{bal_part}{ref_part}。"
-        return f"无可用数据（0 行，扣 0 算力{bal_part}）{ref_part}。"
+            summary = f"无可用数据（0 行），本次实扣 {cost} 算力{bal_part}{ref_part}。"
+        else:
+            summary = f"无可用数据（0 行，扣 0 算力{bal_part}）{ref_part}。"
+        return append_actual_date_to_summary(summary, data)
 
     if partial_errors or data.get("truncated"):
         notes: list[str] = []
@@ -201,9 +332,11 @@ def _summarize_extract_data(data: Mapping[str, Any], billing: Mapping[str, int |
             notes.append(f"失败项：{'、'.join(err_titles)}")
         if data.get("truncated"):
             notes.append("存在大表截断，可分页拉取全量")
-        return f"部分完成：返回 {len(groups)} 组共 {total_rows} 行（{'；'.join(notes)}）{cost_part}{bal_part}{ref_part}。"
+        summary = f"部分完成：返回 {len(groups)} 组共 {total_rows} 行（{'；'.join(notes)}）{cost_part}{bal_part}{ref_part}。"
+        return append_actual_date_to_summary(summary, data)
 
-    return f"完整完成：返回 {len(groups)} 组共 {total_rows} 行{cost_part}{bal_part}{ref_part}。"
+    summary = f"完整完成：返回 {len(groups)} 组共 {total_rows} 行{cost_part}{bal_part}{ref_part}。"
+    return append_actual_date_to_summary(summary, data)
 
 
 def _summarize_report(
@@ -257,19 +390,24 @@ def _summarize_factor_icir(
 ) -> str:
     status = str(data.get("status") or "").strip().lower()
     task_id = str(data.get("task_id") or "").strip()
+    if status in {"pending", "queued", "running"}:
+        return (
+            f"已创建：因子 IC/IR 任务已提交（task_id={task_id}，当前状态={status}）；"
+            "请免费调用 get_factor_icir_progress 查询进度与结果，或调用 stop_factor_icir 取消（扣 0 算力），严禁重发创建请求。"
+        )
     if status == "timeout":
         return (
             f"轮询超时：因子 IC/IR 任务仍在服务端执行（task_id={task_id}），"
-            "严禁自动重发创建请求以防重复扣费；请凭 task_id 查询 /quant/calIcr/progress/ "
-            "或调用 /quant/calIcr/stop/ 取消（取消退还全部预留算力，扣 0 算力）。"
+            "严禁自动重发创建请求以防重复扣费；请凭 task_id 免费调用 get_factor_icir_progress "
+            "（POST /quant/calIcr/progress/）或调用 stop_factor_icir（POST /quant/calIcr/stop/）取消（取消退还全部预留算力，扣 0 算力）。"
         )
     if status == "poll_error":
         err_text = str(data.get("error") or "").strip()
         err_part = f"（{err_text}）" if err_text else ""
         return (
             f"轮询异常：因子 IC/IR 任务已创建（task_id={task_id}），查询进度中途发生异常{err_part}，"
-            "严禁自动重发创建请求以防重复扣费；请凭 task_id 查询 /quant/calIcr/progress/ "
-            "或调用 /quant/calIcr/stop/ 取消（取消退还全部预留算力，扣 0 算力）。"
+            "严禁自动重发创建请求以防重复扣费；请凭 task_id 免费调用 get_factor_icir_progress "
+            "（POST /quant/calIcr/progress/）或调用 stop_factor_icir（POST /quant/calIcr/stop/）取消（取消退还全部预留算力，扣 0 算力）。"
         )
     summary = data.get("summary") if isinstance(data.get("summary"), Mapping) else {}
     ic_mean = format_metric_value(summary.get("ic_mean"))
@@ -293,7 +431,7 @@ def _summarize_factor_icir(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ANNOTATIONS_READONLY)
 async def get_quota_balance() -> dict[str, Any]:
     """查询当前 API Key 归属账号的可用算力余额与本月用量（免费只读，0 算力消耗）。"""
     contract = TOOL_CONTRACTS["get_quota_balance"]
@@ -314,7 +452,7 @@ async def get_quota_balance() -> dict[str, Any]:
     return {"status_summary": status_summary, **data, "attribution": build_attribution()}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ANNOTATIONS_READONLY)
 async def list_data_catalog(
     keyword: str | None = None,
     category: str | None = None,
@@ -376,7 +514,7 @@ async def list_data_catalog(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ANNOTATIONS_READONLY)
 async def list_strategies() -> dict[str, Any]:
     """读取当前 API Key 归属用户的策略列表（免费，需 strategy:config:read）。"""
     contract = TOOL_CONTRACTS["list_strategies"]
@@ -384,17 +522,25 @@ async def list_strategies() -> dict[str, Any]:
     return {**gateway()._data(resp), "attribution": build_attribution()}
 
 
-@mcp.tool()
-async def load_strategy(id501: str) -> dict[str, Any]:
-    """读取当前 API Key 归属用户的单条策略详情（免费只读，需 strategy:config:read）。"""
+@mcp.tool(annotations=_ANNOTATIONS_READONLY)
+async def load_strategy(
+    id501: str,
+    detail_level: Literal["summary", "full"] = "summary",
+) -> dict[str, Any]:
+    """读取当前 API Key 归属用户的单条策略详情（免费只读，需 strategy:config:read）。
+
+    默认 detail_level="summary" 保留元信息与摘要并裁剪巨型嵌套节点数组；需完整配置时传 detail_level="full"。
+    """
+    level = validate_detail_level(detail_level)
     data = await gateway().load_strategy(id501)
+    slimmed = slim_strategy_detail(data, level)
     name = str(data.get("name") or data.get("strategy_name") or data.get("title") or "").strip()
     name_part = f"，名称：{name}" if name else ""
     status_summary = f"完整完成：已读取策略详情（id501={id501.strip()}{name_part}）（免费只读）。"
-    return {"status_summary": status_summary, **data, "attribution": build_attribution()}
+    return {"status_summary": status_summary, **slimmed, "attribution": build_attribution()}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ANNOTATIONS_READONLY)
 async def list_backtest_history(page: int = 1, page_size: int = 20) -> dict[str, Any]:
     """分页查询当前 API Key 归属用户的回测历史摘要（免费只读，需 strategy:backtest:read）。"""
     data = await gateway().list_backtest_history(page=page, page_size=page_size)
@@ -409,24 +555,30 @@ async def list_backtest_history(page: int = 1, page_size: int = 20) -> dict[str,
     return {"status_summary": status_summary, **data, "attribution": build_attribution()}
 
 
-@mcp.tool()
-async def get_backtest_detail(task_id: str) -> dict[str, Any]:
+@mcp.tool(annotations=_ANNOTATIONS_READONLY)
+async def get_backtest_detail(
+    task_id: str,
+    detail_level: Literal["summary", "full"] = "summary",
+) -> dict[str, Any]:
     """查询当前 API Key 归属用户的单次回测历史详情（免费只读，需 strategy:backtest:read）。
 
     摘要同时展示总收益（total_return）、最大回撤（max_drawdown）与夏普比率（sharpe）。
+    默认 detail_level="summary" 保留三指标与核心元信息并裁剪巨型逐日净值/持仓/成交数组；需完整明细传 detail_level="full"。
     """
+    level = validate_detail_level(detail_level)
     data = await gateway().get_backtest_detail(task_id)
     metrics = extract_backtest_metrics(data)
     status_summary = _summarize_backtest_detail(task_id, data)
+    slimmed = slim_backtest_detail(data, level)
     return {
         "status_summary": status_summary,
         "metrics_summary": metrics,
-        **data,
+        **slimmed,
         "attribution": build_attribution(),
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ANNOTATIONS_PAID_ACTION)
 async def run_factor_icir(
     factor_id6: str,
     start_date: str,
@@ -439,13 +591,25 @@ async def run_factor_icir(
     stock_pool: str | None = None,
     idempotency_key: str | None = None,
     require_confirm: bool = False,
+    wait: bool = True,
+    detail_level: Literal["summary", "full"] = "summary",
+    ctx: Context | None = None,
 ) -> dict[str, Any]:
     """发起公开因子 IC / IR 与分层收益检验（收费：预留 5 算力，失败/取消扣 0，需 strategy:factor:run）。
 
     factor_id6 须传入通过 list_data_catalog 查到的公开微观 16 位 id6（如 93ef8d17f897e561 PE_TTM）。
     默认拒绝执行；请先免费调用 get_quota_balance 查看余额，向用户展示完整参数与费用（预留 5 算力，失败/取消扣 0）
-    并获明确确认后再传 require_confirm=true。若排队超时将返回 task_id 与状态提示，严禁自动重发创建请求。
+    并获明确确认后再传 require_confirm=true。
+    支持 wait=false 创建后秒返 task_id；若 wait=true 轮询超时/异常将返回结构化 status 与 task_id，
+    请调用免费 get_factor_icir_progress / stop_factor_icir，严禁重发创建请求。
+    默认 detail_level="summary" 裁剪巨型逐日 IC 序列，需全量序列请传 detail_level="full"。
     """
+    level = validate_detail_level(detail_level)
+    await _safe_report_progress(ctx, 0.0, 100.0, f"正在提交因子 IC/IR 检验任务（{factor_id6}）...")
+
+    async def _on_progress(progress: float, total: float | None, message: str | None) -> None:
+        await _safe_report_progress(ctx, progress, total, message)
+
     data = await gateway().run_factor_icir(
         factor_id6=factor_id6,
         start_date=start_date,
@@ -458,16 +622,79 @@ async def run_factor_icir(
         stock_pool=stock_pool,
         require_confirm=require_confirm,
         idempotency_key=idempotency_key,
+        wait=wait,
+        progress_callback=_on_progress if ctx is not None else None,
     )
+    status_lower = str(data.get("status") or "").strip().lower()
     billing = build_billing_summary(data, default_search_zero=True)
     status_summary = _summarize_factor_icir(data, billing)
-    result: dict[str, Any] = {"status_summary": status_summary, "billing_summary": billing, **data}
-    if str(data.get("status") or "").strip().lower() not in {"timeout", "poll_error"}:
+    payload_data = (
+        slim_factor_icir(data, level)
+        if status_lower in {"done", "succeeded", "completed"}
+        else dict(data)
+    )
+    result: dict[str, Any] = {"status_summary": status_summary, "billing_summary": billing, **payload_data}
+    if status_lower not in {"timeout", "poll_error"}:
         result["attribution"] = build_attribution()
+        await _safe_report_progress(
+            ctx,
+            100.0 if status_lower == "done" else 10.0,
+            100.0,
+            "因子 IC/IR 检验完成" if status_lower == "done" else f"因子 IC/IR 任务已提交（status={status_lower}）",
+        )
     return result
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ANNOTATIONS_READONLY)
+async def get_factor_icir_progress(
+    task_id: str,
+    detail_level: Literal["summary", "full"] = "summary",
+) -> dict[str, Any]:
+    """免费查询因子 IC / IR 任务进度与终态结果（0 额外算力，需 strategy:factor:run）。
+
+    完成时自动应用 detail_level 瘦身（默认 summary 保留核心指标并裁剪逐日 IC 序列）。
+    """
+    level = validate_detail_level(detail_level)
+    clean_tid = str(task_id or "").strip()
+    data = await gateway().get_factor_icir_progress(clean_tid)
+    p_status = str(data.get("status") or "").strip().lower()
+    if p_status in {"done", "succeeded", "completed"}:
+        final_data = {"task_id": clean_tid, **data, "status": "done"}
+        billing = build_billing_summary(final_data, default_search_zero=True)
+        status_summary = _summarize_factor_icir(final_data, billing)
+        slimmed = slim_factor_icir(final_data, level)
+        return {
+            "status_summary": status_summary,
+            "billing_summary": billing,
+            **slimmed,
+            "attribution": build_attribution(),
+        }
+    status_summary = f"因子 IC/IR 任务（task_id={clean_tid}）当前状态：{p_status or 'running'}（免费只读）。"
+    return {
+        "status_summary": status_summary,
+        "task_id": clean_tid,
+        **data,
+        "attribution": build_attribution(),
+    }
+
+
+@mcp.tool(annotations=_ANNOTATIONS_FREE_MUTATING)
+async def stop_factor_icir(task_id: str) -> dict[str, Any]:
+    """免费取消排队或运行中的因子 IC / IR 任务并退还全部预留算力（扣 0 算力，需 strategy:factor:run）。"""
+    clean_tid = str(task_id or "").strip()
+    data = await gateway().stop_factor_icir(clean_tid)
+    status_summary = (
+        f"完整完成：已提交取消因子 IC/IR 任务（task_id={clean_tid}），预留算力将自动退还（扣 0 算力）。"
+    )
+    return {
+        "status_summary": status_summary,
+        "task_id": clean_tid,
+        **data,
+        "attribution": build_attribution(),
+    }
+
+
+@mcp.tool(annotations=_ANNOTATIONS_PAID_ACTION)
 async def query_data(
     ids: list[str],
     start: str,
@@ -475,12 +702,19 @@ async def query_data(
     codes: list[str] | None = None,
     idempotency_key: str | None = None,
     require_confirm: bool = False,
+    max_rows_preview: int = 100,
 ) -> dict[str, Any]:
     """按指标 ID 批量查询因子库时序（收费，按查询规模阶梯扣算力，起步 2 算力，全失败自动退还，需 data:factor:read）。
 
+    硬路由禁令：凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，严禁调用 query_data，
+    必须直接调用 extract_data。
+
     调用前可先免费调用 get_quota_balance 查看余额；单次区间（含首尾）最多 30 天、ids 最多 10 个、codes 最多 20 个；
     必须先展示参数与费用并获得用户明确确认后再传 require_confirm=true。
+    默认 max_rows_preview=100（须 >=1），超限时截断预览并返回 total_rows / returned_rows / truncated。
     """
+    if isinstance(max_rows_preview, bool) or not isinstance(max_rows_preview, int) or max_rows_preview < 1:
+        raise ValueError("max_rows_preview must be an integer >= 1")
     contract = TOOL_CONTRACTS["query_data"]
     payload: dict[str, Any] = {"ids": ids, "start": start, "end": end}
     if codes:
@@ -492,17 +726,18 @@ async def query_data(
         operation="query_data",
         idempotency_key=idempotency_key,
     )
+    slimmed = slim_query_data(data, max_rows_preview=max_rows_preview)
     billing = build_billing_summary(data, default_search_zero=True)
-    status_summary = _summarize_query_data(data, billing)
+    status_summary = _summarize_query_data(slimmed, billing)
     return {
         "status_summary": status_summary,
         "billing_summary": billing,
-        **data,
+        **slimmed,
         "attribution": build_attribution(),
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ANNOTATIONS_PAID_ACTION)
 async def extract_data(
     query: str,
     as_of_date: str | None = None,
@@ -510,12 +745,20 @@ async def extract_data(
     page_size: int | None = None,
     idempotency_key: str | None = None,
     require_confirm: bool = False,
+    ctx: Context | None = None,
 ) -> dict[str, Any]:
     """自然语言一步提取结构化行情/财务/因子数据（收费，扣算力，需 data:factor:read 或 ai:report:run）。
 
+    硬路由规则：凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，严禁调用 query_data，
+    必须直接调用 extract_data。
+
+    禁删用户时间词：query 必须原样保留用户原始时间表达（如「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」），
+    严禁改写或删去时间词（例如严禁把「昨日涨幅 > 5%」删成无日期的「涨跌幅大于 5%」）；
+    仅在需要显式指定截止基准日时才传 as_of_date，且即使传入 as_of_date 也严禁删除 query 中的原始时间词。
+
     原生支持三类场景：
     (1) 指定标的/多指标取数；
-    (2) 全市场条件筛选（如「某日涨幅大于 8% 的 A 股」，不受 query_data 20 只代码上限限制，
+    (2) 全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」「某日涨幅大于 8% 的 A 股」，不受 query_data 20 只代码上限限制，
         大表可免费用 get_extract_detail 分页读取）；
     (3) 复杂衍生/组合公式因子现场计算（如「5 日均线偏离度」「20 日动量」，不限于 list_data_catalog 已有单指标）。
     说明：planned 的策略保存/选股器运行（strategy:selection:run）用于生成/持久化结构化策略配置，
@@ -533,14 +776,20 @@ async def extract_data(
         payload["max_rows"] = max_rows
     if page_size is not None:
         payload["page_size"] = page_size
-    data = await gateway().paid_request(
-        contract["path"],
-        payload,
-        require_confirm=require_confirm,
-        operation="extract_data",
-        idempotency_key=idempotency_key,
-        timeout=70.0,
+    await _safe_report_progress(ctx, 0.0, 100.0, "正在提交自然语言取数请求...")
+    data = await _run_with_progress_heartbeat(
+        ctx,
+        gateway().paid_request(
+            contract["path"],
+            payload,
+            require_confirm=require_confirm,
+            operation="extract_data",
+            idempotency_key=idempotency_key,
+            timeout=70.0,
+        ),
+        label="自然语言取数",
     )
+    await _safe_report_progress(ctx, 100.0, 100.0, "自然语言取数完成")
     billing = build_billing_summary(data, default_search_zero=True)
     status_summary = _summarize_extract_data(data, billing)
     return {
@@ -551,7 +800,7 @@ async def extract_data(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ANNOTATIONS_READONLY)
 async def get_extract_detail(
     task_id: str = "",
     round: int = 1,
@@ -613,7 +862,14 @@ async def _hydrate_report_content(client: ZhiqiaoOpenClient, job: dict[str, Any]
                 enriched["final_result"] = expanded
                 enriched["expanded_cards_count"] = replaced_cnt
             if cards:
-                enriched["cards"] = cards
+                if enriched.get("expanded_cards_count", 0) > 0:
+                    enriched.pop("cards", None)
+                    enriched["card_count"] = len(cards)
+                    enriched["cards_inlined"] = True
+                else:
+                    enriched["cards"] = cards
+                    enriched["card_count"] = len(cards)
+                    enriched["cards_inlined"] = False
             if isinstance(detail.get("quota_consumed"), Mapping) and not enriched.get("quota_consumed"):
                 enriched["quota_consumed"] = dict(detail["quota_consumed"])
         except Exception:
@@ -626,6 +882,10 @@ async def _hydrate_report_content(client: ZhiqiaoOpenClient, job: dict[str, Any]
             expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
             enriched["final_result"] = expanded
             enriched["expanded_cards_count"] = replaced_cnt
+            if cards and replaced_cnt > 0:
+                enriched.pop("cards", None)
+                enriched["card_count"] = len(cards)
+                enriched["cards_inlined"] = True
 
     return enriched
 
@@ -675,11 +935,12 @@ async def _do_export_report(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ANNOTATIONS_FREE_MUTATING)
 async def export_report(
     report_id: str,
     format: str = "pdf",
     output_path: str = "",
+    ctx: Context | None = None,
 ) -> dict[str, Any]:
     """免费导出历史分析报告为 PDF / DOCX / Markdown 并安全落盘（0 额外算力，需 ai:report:read）。
 
@@ -689,57 +950,256 @@ async def export_report(
     """
     if not output_path or not output_path.strip():
         raise ValueError("output_path is required")
-    result = await _do_export_report(
-        gateway(),
-        report_id=report_id,
-        format=format,
-        output_path=output_path,
+    await _safe_report_progress(ctx, 0.0, 100.0, f"正在导出报告 {report_id} ({format})...")
+    result = await _run_with_progress_heartbeat(
+        ctx,
+        _do_export_report(
+            gateway(),
+            report_id=report_id,
+            format=format,
+            output_path=output_path,
+        ),
+        label=f"导出报告 {report_id}",
     )
+    await _safe_report_progress(ctx, 100.0, 100.0, "报告导出并落盘完成")
     return {**result, "attribution": build_attribution()}
 
 
-@mcp.tool()
-async def generate_analysis_report(
+@mcp.tool(annotations=_ANNOTATIONS_READONLY)
+async def list_reports(limit: int = 20) -> dict[str, Any]:
+    """免费查询当前用户的历史投研报告摘要列表（0 算力消耗，需 ai:report:read）。
+
+    默认返回最近 20 条未删除记录的精简摘要（含 report_id、title、created_at、analysis_type、
+    conversation_id、task_id，不含正文全文）；limit 范围为 1~200。
+    可结合 ask_zhiqiao_agent 携带 conversation_id 追问历史报告，或使用 export_report 免费导出文件。
+    """
+    reports = await gateway().list_reports(limit=limit)
+    if reports:
+        status_summary = f"完整完成：返回 {len(reports)} 条历史报告摘要（limit={limit}，免费只读）。"
+    else:
+        status_summary = f"无可用数据：暂无历史报告记录（limit={limit}，免费只读）。"
+    return {
+        "status_summary": status_summary,
+        "count": len(reports),
+        "limit": limit,
+        "reports": reports,
+        "attribution": build_attribution(),
+    }
+
+
+@mcp.tool(annotations=_ANNOTATIONS_READONLY)
+async def get_agent_task_status(
+    task_id: str,
+    include_full_text: bool = False,
+) -> dict[str, Any]:
+    """免费查询智桥金融投研智能体任务进度与结果（0 额外算力，需 ai:report:run / ai:report:read）。
+
+    任务完成时自动拉取正文、将 [[CARD:n]] 展开为 Markdown 表格并去重 cards；
+    顶层附 execution_summary（命中分析类型、可导出 report_id、局限说明与 0 算力早退提示）。
+    默认 include_full_text=false 返回前 3000 字预览，传 include_full_text=true 返回全量正文。
+    """
+    client = gateway()
+    clean_tid = str(task_id or "").strip()
+    data = await client.get_agent_task_status(clean_tid)
+    status = str(data.get("status") or "").strip().lower()
+    if status in TERMINAL_SUCCESS_STATES:
+        enriched = await _hydrate_report_content(client, data)
+        billing = build_billing_summary(enriched)
+        execution_summary = build_execution_summary(enriched)
+        slimmed = slim_report_text(enriched, include_full_text=include_full_text)
+        status_summary = _summarize_report(enriched, billing)
+        return {
+            "status_summary": status_summary,
+            "billing_summary": billing,
+            "execution_summary": execution_summary,
+            **slimmed,
+            "attribution": build_attribution(),
+        }
+    execution_summary = build_execution_summary(data)
+    if status in TERMINAL_FAILURE_STATES:
+        return {
+            "status_summary": f"任务失败：智桥投研智能体任务 {clean_tid} 状态为 {status}（免费查询）。",
+            "execution_summary": execution_summary,
+            **data,
+            "attribution": build_attribution(),
+        }
+    return {
+        "status_summary": (
+            f"执行中：智桥投研智能体任务 {clean_tid} 当前状态为 {status or 'running'}（免费查询，请稍后重试 get_agent_task_status）。"
+        ),
+        "execution_summary": execution_summary,
+        **data,
+        "attribution": build_attribution(),
+    }
+
+
+@mcp.tool(annotations=_ANNOTATIONS_PAID_ACTION)
+async def ask_zhiqiao_agent(
     query: str,
     speed_mode: str = "normal",
     enable_search: bool = True,
     require_confirm: bool = False,
     export_format: str | None = None,
     output_path: str | None = None,
+    wait: bool = True,
+    include_full_text: bool = False,
+    conversation_id: str | None = None,
+    idempotency_key: str | None = None,
+    ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """创建并轮询 AI 投研分析报告任务（收费，需 ai:report:run）。
+    """调用智桥金融投研智能体分身（收费，需 ai:report:run；追问历史报告需 ai:report:read）。
 
-    调用前可先免费调用 get_quota_balance 查看余额；开启联网搜索（enable_search=true）时将按实际搜索次数
-    额外扣除联网搜索算力。必须展示完整参数与费用并获得用户明确确认后再传 require_confirm=true。
-    可选传 export_format（pdf/docx/markdown）与 output_path，完成后一步免费自动落盘。
+    涵盖多步研究、个股/行业/盘面归因、财务估值体检、全市场多步筛选归因、历史报告追问、
+    策略与回测解读及深度研报；完成后也可单独调用免费工具 export_report 导出 PDF/DOCX/Markdown。
+
+    禁删用户时间词：query 必须原样保留用户原始时间表达（如「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」），
+    严禁改写或删去时间词（例如严禁把「昨日涨幅 > 5%」删成无日期的「涨跌幅大于 5%」）。
+
+    轻重档成本与耗时预期：
+    - 轻量快查/追问：speed_mode="fast", enable_search=False（耗时较短、算力消耗较低，适合快速问答、单指标/财务体检与续聊追问）
+    - 深度研报/全网溯源：speed_mode="normal", enable_search=True（耗时较长、算力消耗较高，含联网检索配额，适合深度研究与完整研报）
+
+    调用前可先免费调用 get_quota_balance 查看余额；必须展示完整参数与费用并获得用户明确确认后再传 require_confirm=true。
+    多轮续聊：未传 conversation_id 时执行会自动生成 conv_<16hex> 并在返回顶层回传 conversation_id 与 conversation_tip；
+    下轮追问携带该 conversation_id 即可延续上下文。
+    可选传 export_format（pdf/docx/markdown）与 output_path 完成后一步免费落盘（落盘后默认仅返前 3000 字预览，
+    传 include_full_text=true 返回全量正文）。
+    支持 wait=false 创建后秒返 task_id；wait=true 超时/轮询异常返回结构化 status、task_id、conversation_id 与 execution_summary，
+    请调用免费 get_agent_task_status 恢复结果，严禁重发创建请求。
     """
+    has_conv = conversation_id is not None and not (
+        isinstance(conversation_id, str) and not conversation_id.strip()
+    )
+    clean_conv_id = validate_conversation_id(conversation_id) if has_conv else None
     if export_format is not None or output_path is not None:
         if not export_format or not output_path:
             raise ValueError("export_format 和 output_path 必须同时提供。")
         validate_export_path(output_path, export_format)
 
-    contract = TOOL_CONTRACTS["generate_analysis_report"]
+    contract = TOOL_CONTRACTS["ask_zhiqiao_agent"]
+    mode_notice = (
+        "当前为轻量模式（speed_mode=fast），耗时较短、算力消耗较低。"
+        if speed_mode == "fast"
+        else "当前为深度模式（speed_mode=normal），耗时较长、算力消耗较高。"
+    )
+    search_notice = (
+        "当前已开启联网搜索（enable_search=true），将按实际搜索次数额外扣除联网搜索算力。"
+        if enable_search
+        else "当前已关闭联网搜索（enable_search=false），不产生额外联网搜索算力。"
+    )
+    conv_notice = (
+        f"本次将沿用会话 conversation_id={clean_conv_id} 续聊。"
+        if clean_conv_id is not None
+        else "未传 conversation_id，确认执行时将自动生成 conversation_id 供下轮续聊。"
+    )
+    client = gateway()
+    client.require_confirmation(
+        require_confirm,
+        "ask_zhiqiao_agent",
+        extra_notice=f"{mode_notice} {search_notice} {conv_notice}",
+    )
+
+    active_conv_id = clean_conv_id or generate_conversation_id()
     payload: dict[str, Any] = {
         "query": query,
         "speed_mode": speed_mode,
         "enable_search": enable_search,
+        "conversation_id": active_conv_id,
     }
-    search_notice = (
-        "当前已开启联网搜索，将按实际搜索次数额外扣除联网搜索算力。"
-        if enable_search
-        else ""
-    )
-    client = gateway()
-    job = await client.submit_job(
+
+    await _safe_report_progress(ctx, 0.0, 100.0, "正在提交智桥金融投研智能体任务...")
+    accepted = await client.request(
+        "POST",
         contract["path"],
-        payload,
-        status_path=contract["status_path"],
-        require_confirm=require_confirm,
-        operation="generate_analysis_report",
-        extra_confirm_notice=search_notice,
+        json=payload,
+        idempotent=True,
+        idempotency_key=idempotency_key,
     )
+    accepted_data = client._data(accepted)
+    task_id = str(accepted_data.get("job_id") or accepted_data.get("task_id") or "").strip()
+    if not task_id:
+        raise GatewayError("gateway returned async payload without job_id or task_id")
+
+    safe_tid = urllib.parse.quote(task_id, safe="")
+    status_path = contract["status_path"].format(task_id=safe_tid)
+
+    if not wait:
+        init_status = str(accepted_data.get("status") or "pending").strip().lower() or "pending"
+        await _safe_report_progress(ctx, 10.0, 100.0, f"智能体任务已创建（task_id={task_id}）")
+        extra = {
+            k: v
+            for k, v in accepted_data.items()
+            if k not in {"task_id", "status", "conversation_id"}
+        }
+        return {
+            "status_summary": (
+                f"已创建：智桥金融投研智能体任务已提交（task_id={task_id}，当前状态={init_status}）；"
+                "请免费调用 get_agent_task_status 查询进度与结果，严禁重发创建请求。"
+            ),
+            "task_id": task_id,
+            "status": init_status,
+            "conversation_id": active_conv_id,
+            "conversation_tip": CONVERSATION_TIP,
+            "execution_summary": build_execution_summary({**accepted_data, "status": init_status}),
+            "poll_tool": "get_agent_task_status",
+            "poll_path": status_path,
+            "hint": f"请凭 task_id={task_id} 免费调用 get_agent_task_status 获取最新进度与结果，切勿重复调用 ask_zhiqiao_agent。",
+            **extra,
+            "attribution": build_attribution(),
+        }
+
+    async def _on_progress(progress: float, total: float | None, message: str | None) -> None:
+        await _safe_report_progress(ctx, progress, total, message)
+
+    try:
+        job = await client.poll_job(
+            task_id,
+            contract["status_path"],
+            progress_callback=_on_progress if ctx is not None else None,
+        )
+    except (JobFailedError, asyncio.CancelledError):
+        raise
+    except JobTimeoutError:
+        return {
+            "status_summary": (
+                f"轮询超时：智桥金融投研智能体任务仍在服务端执行（task_id={task_id}），"
+                "严禁自动重发创建请求以防重复扣费；请免费调用 get_agent_task_status 查询进度与结果。"
+            ),
+            "status": "timeout",
+            "task_id": task_id,
+            "conversation_id": active_conv_id,
+            "conversation_tip": CONVERSATION_TIP,
+            "execution_summary": build_execution_summary({"status": "timeout", "task_id": task_id}),
+            "poll_tool": "get_agent_task_status",
+            "poll_path": status_path,
+            "message": "轮询智能体任务超时；任务可能仍在服务端执行，严禁自动重发创建请求以防重复扣费。",
+            "hint": f"请凭 task_id={task_id} 免费调用 get_agent_task_status 获取最新进度与结果，切勿重复调用 ask_zhiqiao_agent。",
+        }
+    except Exception as exc:
+        err_msg = redact_secrets(str(exc))
+        return {
+            "status_summary": (
+                f"轮询异常：智桥金融投研智能体任务已创建（task_id={task_id}），查询进度中途发生异常，"
+                "严禁自动重发创建请求以防重复扣费；请免费调用 get_agent_task_status 查询进度与结果。"
+            ),
+            "status": "poll_error",
+            "task_id": task_id,
+            "conversation_id": active_conv_id,
+            "conversation_tip": CONVERSATION_TIP,
+            "execution_summary": build_execution_summary(
+                {"status": "poll_error", "task_id": task_id, "error_message": err_msg}
+            ),
+            "poll_tool": "get_agent_task_status",
+            "poll_path": status_path,
+            "error": err_msg,
+            "message": "智能体任务已创建，但轮询进度中途发生异常；严禁自动重发创建请求以防重复扣费。",
+            "hint": f"请凭 task_id={task_id} 免费调用 get_agent_task_status 获取最新进度与结果，切勿重复调用 ask_zhiqiao_agent。",
+        }
+
+    await _safe_report_progress(ctx, 85.0, 100.0, "智能体任务已完成，正在拉取正文并展开数据表格...")
     enriched = await _hydrate_report_content(client, job)
     billing = build_billing_summary(enriched)
+    execution_summary = build_execution_summary(enriched)
 
     export_info: dict[str, Any] | None = None
     if export_format and output_path:
@@ -748,6 +1208,7 @@ async def generate_analysis_report(
             raise GatewayError("报告已生成但未返回 report_id，无法自动导出文件。")
         cand_md = enriched.get("final_result") or enriched.get("markdown") or enriched.get("content") or ""
         prefetched_md = str(cand_md) if (export_format.strip().lower() == "markdown" and str(cand_md).strip()) else None
+        await _safe_report_progress(ctx, 92.0, 100.0, f"正在免费导出 {export_format.upper()} 至本地...")
         export_info = await _do_export_report(
             client,
             report_id=rid,
@@ -756,11 +1217,21 @@ async def generate_analysis_report(
             prefetched_markdown=prefetched_md,
         )
         enriched["export"] = export_info
+        enriched = slim_report_text(
+            enriched,
+            include_full_text=include_full_text,
+            exported_file=str(export_info["output_path"]),
+        )
 
+    await _safe_report_progress(ctx, 100.0, 100.0, "智桥金融投研智能体任务已完成")
     status_summary = _summarize_report(enriched, billing, export_info=export_info)
+    enriched["conversation_id"] = active_conv_id
     return {
         "status_summary": status_summary,
         "billing_summary": billing,
+        "execution_summary": execution_summary,
+        "conversation_id": active_conv_id,
+        "conversation_tip": CONVERSATION_TIP,
         **enriched,
         "attribution": build_attribution(),
     }

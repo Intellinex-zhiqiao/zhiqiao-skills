@@ -4,6 +4,7 @@ import email.message
 import importlib.util
 import io
 import json
+import re
 import sys
 import urllib.error
 from pathlib import Path
@@ -161,6 +162,7 @@ def test_get_extract_detail_and_bearer_fallback_env(monkeypatch: pytest.MonkeyPa
     [
         (["query-data", "--ids", "30c51cfd8cc2fe09,3c37a33fc7959e45", "--start", "2025-01-01", "--end", "2025-01-10"], "query-data", "/quant/data/query/"),
         (["extract-data", "--query", "茅台收盘价"], "extract-data", "/zhiqiaoAgent/api/data/extract"),
+        (["ask", "--query", "分析白酒行业"], "ask", "/zhiqiaoAgent/api/task/create"),
         (["generate-report", "--query", "分析白酒行业"], "generate-report", "/zhiqiaoAgent/api/task/create"),
     ],
 )
@@ -181,7 +183,7 @@ def test_billable_commands_refuse_without_confirm(argv: list[str], expected_op: 
     assert out["path"] == expected_path
     assert "--confirm" in out["hint"]
     assert "balance" in out["hint"]
-    if expected_op == "generate-report":
+    if expected_op in ("ask", "generate-report"):
         assert "联网搜索" in out["billing_notice"]
 
 
@@ -795,12 +797,22 @@ def test_generate_report_auto_hydrates_cards_and_one_step_export(monkeypatch: py
         monotonic_fn=lambda: 0.0,
     )
     assert code == 0
-    assert create_bodies == [{"query": "分析茅台", "speed_mode": "normal", "enable_search": True}]
+    assert len(create_bodies) == 1
+    assert create_bodies[0]["query"] == "分析茅台"
+    assert create_bodies[0]["speed_mode"] == "normal"
+    assert create_bodies[0]["enable_search"] is True
+    assert re.fullmatch(r"conv_[0-9a-f]{16}", create_bodies[0]["conversation_id"])
+    assert out["conversation_id"] == create_bodies[0]["conversation_id"]
+    assert "conversation_id" in out["conversation_tip"]
+    assert out["execution_summary"]["exportable_report_id"] == "rpt_888"
     assert out["report_id"] == "rpt_888"
     assert "[[CARD:" not in out["data"]["final_result"]
     assert "| 股票 | PE |" in out["data"]["final_result"]
     assert "| ROE | 31% | +1.2% |" in out["data"]["final_result"]
-    assert len(out["data"]["cards"]) == 2
+    assert "cards" not in out["data"]
+    assert out["data"]["card_count"] == 2
+    assert out["data"]["cards_inlined"] is True
+    assert out["data"]["expanded_cards_count"] == 2
     assert out["billing_summary"] == {
         "total_quota": 12,
         "search_quota": 3,
@@ -1092,7 +1104,7 @@ def test_wave_b_cli_factor_icir_preview_confirm_poll_and_timeout_no_retry(
     assert "attribution" not in o_pe
 
 
-def test_all_12_cli_commands_attach_isolated_attribution_and_skip_non_success(
+def test_all_16_cli_commands_attach_isolated_attribution_and_skip_non_success(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1140,6 +1152,8 @@ def test_all_12_cli_commands_attach_isolated_attribution_and_skip_non_success(
                 "report_id": "rpt_cli_attr_1",
                 "final_result": "# 报告正文",
             })
+        if "/zhiqiaoAgent/api/reports?" in url or url.endswith("/zhiqiaoAgent/api/reports"):
+            return FakeResponse([{"report_id": "rpt_cli_attr_1", "task_id": "tsk_cli_attr_1", "title": "白酒报告", "deleted": False}])
         if url.endswith("/zhiqiaoAgent/api/reports/rpt_cli_attr_1"):
             return FakeResponse({"report_id": "rpt_cli_attr_1", "final_result": "# 报告正文", "cards": []})
         if url.endswith("/zhiqiaoAgent/api/reports/rpt_cli_attr_1/pdf"):
@@ -1160,6 +1174,23 @@ def test_all_12_cli_commands_attach_isolated_attribution_and_skip_non_success(
                     },
                 },
             })
+        if url.endswith("/quant/calIcr/progress/"):
+            return FakeResponse({
+                "msg": True,
+                "data": {
+                    "status": "done",
+                    "task_id": "icir_cli_attr_1",
+                    "summary": {
+                        "ic_mean": 0.03,
+                        "ir": 0.5,
+                        "ic_positive_prob": 0.6,
+                        "long_short_direction": "L5-L1",
+                        "long_short_return": 0.08,
+                    },
+                },
+            })
+        if url.endswith("/quant/calIcr/stop/"):
+            return FakeResponse({"msg": True, "data": {"cancelled": True, "task_id": "icir_cli_attr_1"}})
         raise AssertionError(f"unexpected url: {url}")
 
     commands: dict[str, list[str]] = {
@@ -1172,8 +1203,8 @@ def test_all_12_cli_commands_attach_isolated_attribution_and_skip_non_success(
         "query-data": ["query-data", "--ids", "30c51cfd8cc2fe09", "--start", "2025-01-02", "--end", "2025-01-10", "--confirm"],
         "extract-data": ["extract-data", "--query", "贵州茅台收盘价", "--confirm"],
         "get-extract-detail": ["get-extract-detail", "--task-id", "ext_1"],
-        "generate-report": [
-            "generate-report",
+        "ask": [
+            "ask",
             "--query",
             "分析白酒",
             "--export-format",
@@ -1182,6 +1213,8 @@ def test_all_12_cli_commands_attach_isolated_attribution_and_skip_non_success(
             "cli_inline.pdf",
             "--confirm",
         ],
+        "agent-status": ["agent-status", "--task-id", "tsk_cli_attr_1"],
+        "list-reports": ["list-reports"],
         "export-report": ["export-report", "--report-id", "rpt_cli_attr_1", "--format", "pdf", "--output", "cli_standalone.pdf"],
         "factor-icir": [
             "factor-icir",
@@ -1193,6 +1226,8 @@ def test_all_12_cli_commands_attach_isolated_attribution_and_skip_non_success(
             "2025-06-30",
             "--confirm",
         ],
+        "factor-icir-progress": ["factor-icir-progress", "--task-id", "icir_cli_attr_1"],
+        "stop-factor-icir": ["stop-factor-icir", "--task-id", "icir_cli_attr_1"],
     }
 
     seen_ids: set[int] = set()
@@ -1208,10 +1243,16 @@ def test_all_12_cli_commands_attach_isolated_attribution_and_skip_non_success(
         seen_ids.add(id(attr))
         outputs[op] = out
 
-    # 校验 generate-report --no-wait 同样带顶层 attribution，且嵌套 export 不重复冗余
-    c_nw, o_nw = cli.run_cli(["generate-report", "--query", "分析白酒", "--no-wait", "--confirm"], opener=fake_opener)
+    # 校验 ask --no-wait 同样带顶层 attribution，且嵌套 export 不重复冗余
+    c_nw, o_nw = cli.run_cli(["ask", "--query", "分析白酒", "--no-wait", "--confirm"], opener=fake_opener)
     assert c_nw == 0 and o_nw["ok"] is True and o_nw["attribution"] == expected_attr
-    assert "attribution" not in outputs["generate-report"]["export"]
+    assert "attribution" not in outputs["ask"]["export"]
+
+    # 校验向下兼容别名 generate-report / report-status 同样生效
+    c_alias1, o_alias1 = cli.run_cli(["generate-report", "--query", "分析白酒", "--no-wait", "--confirm"], opener=fake_opener)
+    assert c_alias1 == 0 and o_alias1["ok"] is True and o_alias1["operation"] == "generate-report"
+    c_alias2, o_alias2 = cli.run_cli(["report-status", "--task-id", "tsk_cli_attr_1"], opener=fake_opener)
+    assert c_alias2 == 0 and o_alias2["ok"] is True and o_alias2["operation"] == "report-status"
 
     # 校验预览（未传 --confirm）、报错与本地凭据管理子命令不误标 attribution
     c_prev, o_prev = cli.run_cli(["query-data", "--ids", "30c51cfd8cc2fe09", "--start", "2025-01-02", "--end", "2025-01-10"], opener=fake_opener)
@@ -1225,3 +1266,359 @@ def test_all_12_cli_commands_attach_isolated_attribution_and_skip_non_success(
 
     c_err, o_err = cli.run_cli(["balance"], opener=err_opener)
     assert c_err == 1 and "attribution" not in o_err
+
+
+def test_cli_new_subcommands_slimming_no_wait_and_conversation_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+    seen_bodies: list[tuple[str, Any]] = []
+    long_text = "正文" * 2000 + "\n\n[[CARD:1]]"
+
+    def fake_opener(req, timeout=None):
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
+        seen_bodies.append((req.full_url, body))
+        url = req.full_url
+        if url.endswith("/zhiqiaoAgent/api/task/create"):
+            return FakeResponse({"task_id": "tsk_conv_1", "status": "pending", "query": body["query"]})
+        if "/zhiqiaoAgent/api/task/tsk_conv_1/status" in url:
+            return FakeResponse({"task_id": "tsk_conv_1", "status": "completed", "report_id": "rpt_conv_1", "final_result": ""})
+        if url.endswith("/zhiqiaoAgent/api/reports/rpt_conv_1"):
+            return FakeResponse({
+                "report_id": "rpt_conv_1",
+                "final_result": long_text,
+                "cards": [{"id": 1, "type": "kv", "title": "指标", "items": [{"k": "PE", "v": "18"}]}],
+            })
+        if url.endswith("/quant/calIcr/"):
+            return FakeResponse({"msg": True, "data": {"status": "queued", "task_id": "icir_nw_1"}}, status=202)
+        if url.endswith("/quant/calIcr/progress/"):
+            return FakeResponse({
+                "msg": True,
+                "data": {
+                    "status": "done",
+                    "task_id": "icir_nw_1",
+                    "summary": {"ic_mean": 0.04, "ir": 0.7, "ic_positive_prob": 0.6, "long_short_direction": "L5-L1", "long_short_return": 0.08},
+                    "ic": [0.01] * 80,
+                },
+            })
+        if url.endswith("/quant/calIcr/stop/"):
+            return FakeResponse({"msg": True, "data": {"cancelled": True, "task_id": body["task_id"]}})
+        if url.endswith("/quant/backtest/history/detail/"):
+            return FakeResponse({
+                "statusCode": 200,
+                "data": {
+                    "task_id": "bt_slim_cli",
+                    "total_return": 0.22,
+                    "max_drawdown": -0.07,
+                    "sharpe": 1.5,
+                    "output": {"daily_nav": [1.0] * 300},
+                },
+            })
+        if url.endswith("/quant/data/query/"):
+            return FakeResponse({
+                "statusCode": 200,
+                "data": {
+                    "columns": ["id", "name", "date", "code", "value"],
+                    "rows": [["30c51cfd8cc2fe09", "收盘价", f"2025-01-{i:02d}", "600519", 1500 + i] for i in range(1, 16)],
+                    "missing": [],
+                    "failed": [],
+                    "quota_cost": 2,
+                },
+            })
+        raise AssertionError(f"unexpected url: {url}")
+
+    # 1. Invalid conversation_id rejected
+    c_bad, o_bad = cli.run_cli(
+        ["generate-report", "--query", "追问", "--conversation-id", "bad space!", "--no-wait", "--confirm"],
+        opener=fake_opener,
+    )
+    assert c_bad == 1 and o_bad["ok"] is False
+
+    # 2. Valid conversation_id passed through with --no-wait
+    c_ok, o_ok = cli.run_cli(
+        ["generate-report", "--query", "追问", "--conversation-id", "conv_cli-01", "--no-wait", "--confirm"],
+        opener=fake_opener,
+    )
+    assert c_ok == 0 and o_ok["data"]["task_id"] == "tsk_conv_1"
+    assert seen_bodies[-1][1]["conversation_id"] == "conv_cli-01"
+
+    # 3. report-status strips cards & truncates preview unless --include-full-text
+    c_rs, o_rs = cli.run_cli(["report-status", "--task-id", "tsk_conv_1"], opener=fake_opener)
+    assert c_rs == 0
+    assert "cards" not in o_rs["data"]
+    assert o_rs["data"]["cards_inlined"] is True
+    assert o_rs["data"]["content_truncated"] is True
+    assert o_rs["data"]["preview_chars"] == 3000
+
+    c_rs_full, o_rs_full = cli.run_cli(
+        ["report-status", "--task-id", "tsk_conv_1", "--include-full-text"], opener=fake_opener
+    )
+    assert c_rs_full == 0
+    assert o_rs_full["data"]["content_truncated"] is False
+    assert "| PE | 18 |" in o_rs_full["data"]["final_result"]
+
+    # 4. factor-icir --no-wait -> factor-icir-progress (summary/full) -> stop-factor-icir
+    c_nw, o_nw = cli.run_cli(
+        [
+            "factor-icir",
+            "--factor-id6", "93ef8d17f897e561",
+            "--start-date", "2025-01-01",
+            "--end-date", "2025-06-30",
+            "--no-wait",
+            "--confirm",
+        ],
+        opener=fake_opener,
+    )
+    assert c_nw == 0 and o_nw["data"]["task_id"] == "icir_nw_1"
+
+    c_ps, o_ps = cli.run_cli(
+        ["factor-icir-progress", "--task-id", "icir_nw_1", "--detail-level", "summary"], opener=fake_opener
+    )
+    assert c_ps == 0 and o_ps["data"]["summary"]["ir"] == 0.7
+    assert "ic" in o_ps["data"].get("trimmed_fields", {})
+
+    c_pf, o_pf = cli.run_cli(
+        ["factor-icir-progress", "--task-id", "icir_nw_1", "--detail-level", "full"], opener=fake_opener
+    )
+    assert c_pf == 0 and len(o_pf["data"]["ic"]) == 80
+
+    c_st, o_st = cli.run_cli(["stop-factor-icir", "--task-id", "icir_nw_1"], opener=fake_opener)
+    assert c_st == 0 and o_st["data"]["cancelled"] is True
+
+    # 5. backtest-detail --detail-level summary keeps 3 metrics
+    c_bt, o_bt = cli.run_cli(
+        ["backtest-detail", "--task-id", "bt_slim_cli", "--detail-level", "summary"], opener=fake_opener
+    )
+    assert c_bt == 0
+    assert o_bt["metrics_summary"] == {"total_return": 0.22, "max_drawdown": -0.07, "sharpe": 1.5}
+    assert o_bt["data"].get("trimmed_fields")
+
+    # 6. query-data --max-rows-preview truncates rows
+    c_qd, o_qd = cli.run_cli(
+        [
+            "query-data",
+            "--ids", "30c51cfd8cc2fe09",
+            "--start", "2025-01-01",
+            "--end", "2025-01-15",
+            "--max-rows-preview", "4",
+            "--confirm",
+        ],
+        opener=fake_opener,
+    )
+    assert c_qd == 0
+    assert o_qd["data"]["truncated"] is True
+    assert o_qd["data"]["returned_rows"] == 4
+    assert o_qd["data"]["total_rows"] == 15
+    assert len(o_qd["data"]["rows"]) == 4
+
+
+def test_cli_ask_agent_status_list_reports_and_execution_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+    seen_urls: list[str] = []
+
+    def fake_opener(req, timeout=None):
+        seen_urls.append(req.full_url)
+        url = req.full_url
+        if url.endswith("/zhiqiaoAgent/api/task/create"):
+            return FakeResponse({"task_id": "tsk_ask_1", "status": "pending"})
+        if "/zhiqiaoAgent/api/task/tsk_ask_1/status" in url:
+            return FakeResponse({
+                "task_id": "tsk_ask_1",
+                "status": "completed",
+                "report_id": "rpt_ask_1",
+                "final_result": "# 快查结论",
+                "planner_output": {"intent": "stock_check", "intent_chinese_name": "个股财务体检"},
+                "review_artifact": {"limitations": ["部分季报未披露"], "has_failed_required": False},
+                "quota_consumed": {"amount": 0, "skipped": True},
+            })
+        if "/zhiqiaoAgent/api/reports/rpt_ask_1" in url:
+            return FakeResponse({"report_id": "rpt_ask_1", "final_result": "# 快查结论", "cards": []})
+        if "/zhiqiaoAgent/api/reports?" in url:
+            return FakeResponse([
+                {
+                    "report_id": "rpt_ask_1",
+                    "task_id": "tsk_ask_1",
+                    "conversation_id": "conv_0123456789abcdef",
+                    "title": "茅台快查",
+                    "created_at": "2026-12-10T12:00:00Z",
+                    "intent_chinese_name": "个股财务体检",
+                    "abstract": "不应返回",
+                    "preview": "不应返回",
+                    "deleted": False,
+                },
+                {"report_id": "rpt_del", "title": "已删", "deleted": True},
+            ])
+        raise AssertionError(f"unexpected url: {url}")
+
+    # 1. ask 自动生成 conversation_id + execution_summary（含早退 0 算力）
+    c_ask, o_ask = cli.run_cli(
+        ["ask", "--query", "快查茅台", "--speed-mode", "fast", "--no-search", "--confirm"],
+        opener=fake_opener,
+        sleep_fn=lambda _: None,
+        monotonic_fn=lambda: 0.0,
+    )
+    assert c_ask == 0 and o_ask["operation"] == "ask"
+    assert re.fullmatch(r"conv_[0-9a-f]{16}", o_ask["conversation_id"])
+    assert "conversation_id" in o_ask["conversation_tip"]
+    es = o_ask["execution_summary"]
+    assert es["analysis_type"] == "个股财务体检"
+    assert es["exportable_report_id"] == "rpt_ask_1"
+    assert es["limitations"] == ["部分季报未披露"]
+    assert es["has_incomplete_data"] is False
+    assert es["zero_quota_early_exit"] is True
+
+    # 2. agent-status 返回 execution_summary
+    c_st, o_st = cli.run_cli(["agent-status", "--task-id", "tsk_ask_1"], opener=fake_opener)
+    assert c_st == 0 and o_st["operation"] == "agent-status"
+    assert o_st["execution_summary"]["analysis_type"] == "个股财务体检"
+
+    # 3. list-reports 默认 limit=20，过滤 deleted，瘦身不含 abstract/preview，超界报错
+    c_lr, o_lr = cli.run_cli(["list-reports"], opener=fake_opener)
+    assert c_lr == 0 and o_lr["operation"] == "list-reports"
+    assert o_lr["limit"] == 20 and o_lr["count"] == 1
+    assert any("limit=20" in u for u in seen_urls)
+    item = o_lr["reports"][0]
+    assert item["report_id"] == "rpt_ask_1"
+    assert item["analysis_type"] == "个股财务体检"
+    assert "abstract" not in item and "preview" not in item
+    assert "attribution" in o_lr
+
+    for bad_lim in ("0", "201"):
+        c_bad, o_bad = cli.run_cli(["list-reports", "--limit", bad_lim], opener=fake_opener)
+        assert c_bad == 1 and o_bad["category"] == "validation_error" and o_bad["code"] == "INVALID_LIMIT"
+
+
+def test_cli_query_data_and_extract_data_help_enforce_hard_routing() -> None:
+    parser = cli._build_parser()
+    top_help = re.sub(r"\s+", " ", parser.format_help())
+    assert "query-data" in top_help
+    assert "extract-data" in top_help
+    assert "全市场条件筛选" in top_help
+    assert "复杂衍生因子" in top_help
+    assert "严禁调用 query-data" in top_help
+    assert "必须直接调用 extract-data" in top_help
+
+    sub_actions = [a for a in parser._actions if getattr(a, "choices", None) and isinstance(a.choices, dict)]
+    assert sub_actions, "expected subparsers"
+    choices = sub_actions[0].choices
+    for cmd in ("query-data", "extract-data"):
+        sub_help = re.sub(r"\s+", " ", choices[cmd].format_help())
+        assert "全市场条件筛选" in sub_help, cmd
+        assert "复杂衍生因子" in sub_help, cmd
+        assert "严禁调用 query-data" in sub_help, cmd
+        assert "必须直接调用 extract-data" in sub_help, cmd
+
+
+def test_cli_extract_data_and_ask_help_enforce_time_phrase_rule() -> None:
+    parser = cli._build_parser()
+    top_help = re.sub(r"\s+", " ", parser.format_help())
+    assert "禁删用户时间词" in top_help
+    assert "昨日涨幅 > 5%" in top_help
+
+    sub_actions = [a for a in parser._actions if getattr(a, "choices", None) and isinstance(a.choices, dict)]
+    assert sub_actions, "expected subparsers"
+    choices = sub_actions[0].choices
+
+    for cmd in ("extract-data", "ask"):
+        sub_help = re.sub(r"\s+", " ", choices[cmd].format_help())
+        assert "禁删用户时间词" in sub_help, cmd
+        assert "昨日涨幅 > 5%" in sub_help, cmd
+        assert "涨跌幅大于 5%" in sub_help, cmd
+        for phrase in ("昨日", "今日", "上周五", "2026-12-11", "近5个交易日"):
+            assert phrase in sub_help, (cmd, phrase)
+
+    ext_help = re.sub(r"\s+", " ", choices["extract-data"].format_help())
+    assert "--as-of-date" in ext_help
+    assert "即使传入" in ext_help
+
+
+def test_cli_extract_data_status_summary_actual_date_echo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+
+    # Direct helper checks: single date, range, nested fallback, target_date/as_of_date precedence, safe degradation, dedup
+    assert cli.extract_actual_date_label({"start_time": "2026-12-11", "end_time": "2026-12-11"}) == "数据日期：2026-12-11"
+    assert cli.extract_actual_date_label({"start_time": "2026-12-05", "end_time": "2026-12-11"}) == "数据区间：2026-12-05 ~ 2026-12-11"
+    assert cli.extract_actual_date_label({"data": {"meta": {"trade_date": "2026-12-11"}}}) == "数据日期：2026-12-11"
+    assert cli.extract_actual_date_label({"target_date": "2026-12-11"}) == "数据日期：2026-12-11"
+    assert (
+        cli.extract_actual_date_label({
+            "as_of_date": "2026-12-14",
+            "groups": [{"results": [{"target_date": "2026-12-11"}]}],
+        })
+        == "数据日期：2026-12-11"
+    )
+    assert (
+        cli.extract_actual_date_label({
+            "as_of_date": "2026-12-14",
+            "groups": [{"results": [{"start_date": "2026-12-05", "end_date": "2026-12-11"}]}],
+        })
+        == "数据区间：2026-12-05 ~ 2026-12-11"
+    )
+    assert cli.extract_actual_date_label({"as_of_date": "2026-12-14", "groups": []}) == "数据日期：2026-12-14"
+    assert cli.extract_actual_date_label({"task_id": "ext_none", "groups": []}) is None
+    dedup = cli.append_actual_date_to_summary("完整完成：返回 1 组共 1 行，数据日期：2026-12-11。", {"actual_date": "2026-12-11"})
+    assert dedup.count("数据日期：") == 1
+
+    payloads = iter([
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_cli_d1",
+                "extract_id": "ext_cli_d1",
+                "start_time": "2026-12-11",
+                "end_time": "2026-12-11",
+                "groups": [{"results": [{"code": "600519.SH"}]}],
+                "meta": {"quota_charged": 1},
+            },
+        },
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_cli_d2",
+                "extract_id": "ext_cli_d2",
+                "groups": [{"results": [{"code": "600519.SH"}]}],
+                "meta": {"start_time": "2026-12-05", "end_time": "2026-12-11", "quota_charged": 1},
+            },
+        },
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_cli_d3",
+                "extract_id": "ext_cli_d3",
+                "groups": [{"results": [{"code": "600519.SH"}]}],
+                "meta": {"quota_charged": 1},
+            },
+        },
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_cli_d4",
+                "extract_id": "ext_cli_d4",
+                "as_of_date": "2026-12-14",
+                "groups": [{"results": [{"code": "600519.SH"}]}],
+                "meta": {"quota_charged": 1},
+            },
+        },
+    ])
+
+    def fake_opener(req, timeout=None):
+        assert req.full_url.endswith("/zhiqiaoAgent/api/data/extract")
+        return FakeResponse(next(payloads))
+
+    c1, o1 = cli.run_cli(["extract-data", "--query", "昨日涨幅 > 5% 的 A 股", "--confirm"], opener=fake_opener)
+    assert c1 == 0 and "数据日期：2026-12-11" in o1["status_summary"]
+
+    c2, o2 = cli.run_cli(["extract-data", "--query", "贵州茅台近5个交易日收盘价", "--confirm"], opener=fake_opener)
+    assert c2 == 0 and "数据区间：2026-12-05 ~ 2026-12-11" in o2["status_summary"]
+
+    c3, o3 = cli.run_cli(["extract-data", "--query", "无日期降级", "--confirm"], opener=fake_opener)
+    assert c3 == 0 and "数据日期：" not in o3["status_summary"] and "数据区间：" not in o3["status_summary"]
+
+    c4, o4 = cli.run_cli(["extract-data", "--query", "仅含as_of_date回退", "--confirm"], opener=fake_opener)
+    assert c4 == 0 and "数据日期：2026-12-14" in o4["status_summary"]
+
+

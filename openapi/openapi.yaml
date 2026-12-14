@@ -237,10 +237,13 @@ paths:
     post:
       tags: [Analysis]
       operationId: createAnalysisTask
-      summary: 创建 AI 投研分析报告任务
+      summary: 创建智桥金融投研智能体分身任务
       description: |
-        收费操作；创建异步任务并返回 `task_id`，需轮询 `/zhiqiaoAgent/api/task/{task_id}/status`。
-        若开启 `enable_search=true`，将按实际联网搜索次数额外扣除联网搜索算力。
+        收费操作；向「智桥金融投研智能体分身」发起多步研究、个股/行业/盘面归因、财务估值体检、全市场多步筛选归因、历史报告追问、策略与回测解读或深度研报任务，创建异步任务并返回 `task_id`，需轮询 `/zhiqiaoAgent/api/task/{task_id}/status`。
+        支持两档成本与耗时预期：
+        - 轻量快查/追问：`speed_mode="fast"`、`enable_search=false`（耗时较短、算力消耗较低，适合快速问答、指标/财务体检与续聊追问）；
+        - 深度研报/全网溯源：`speed_mode="normal"`、`enable_search=true`（耗时较长、算力消耗较高，若开启 `enable_search=true` 将按实际联网搜索次数额外扣除联网搜索算力，适合深度研究与完整研报）。
+        支持可选 `conversation_id`（`^[A-Za-z0-9_-]{1,64}$`）实现多轮续聊与基于历史报告的追问（追问历史报告需 API Key 含 `ai:report:read` 权限；MCP/CLI 在未显式传入时会自动生成 `conv_<16hex>` 并在返回值顶层回传供下轮续聊）。
         任务完成后可免费调用 `/zhiqiaoAgent/api/reports/{report_id}` 将 `[[CARD:n]]` 展开为真实 Markdown 表格，或调用 `/pdf` / `/docx` 免费导出文件。
       x-availability: available
       x-required-scopes: [ai:report:run]
@@ -263,7 +266,9 @@ paths:
     get:
       tags: [Analysis]
       operationId: getAnalysisTaskStatus
-      summary: 查询 AI 投研分析任务状态与结果
+      summary: 查询智桥金融投研智能体分身任务状态与结果
+      description: |
+        免费轮询接口（0 额外算力）；传入 `task_id` 查询智桥金融投研智能体分身任务的当前进度、终态结果、可用导出 `report_id`、缺失项/局限说明与算力结算信息（含早退 0 算力说明）。
       x-availability: available
       x-required-scopes: [ai:report:run]
       parameters:
@@ -281,16 +286,19 @@ paths:
     get:
       tags: [Analysis]
       operationId: listReports
-      summary: 获取当前用户的历史分析报告列表
+      summary: 获取当前用户的历史分析报告摘要列表
+      description: |
+        免费只读接口（0 算力消耗）；按倒序返回当前 API Key 归属用户的历史分析报告精简摘要列表（含 `report_id`、`title`、`created_at`、`conversation_id`、`task_id`、分析类型等，MCP/CLI 工具默认 `limit=20` 并自动过滤已删除项且不返回正文全文）。
       x-availability: available
       x-required-scopes: [ai:report:read]
       parameters:
         - name: limit
           in: query
+          description: 返回条数上限（1~200，接口默认 50，MCP/CLI 默认 20）
           schema: {type: integer, minimum: 1, maximum: 200, default: 50}
       responses:
         '200':
-          description: 报告摘要列表
+          description: 报告精简摘要列表
           content:
             application/json:
               schema:
@@ -885,6 +893,10 @@ components:
         enable_search:
           type: boolean
           default: true
+        conversation_id:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{1,64}$'
+          description: 可选会话 ID，用于多轮续聊与追问历史分析报告（追问历史报告需 API Key 含 ai:report:read 权限；MCP/CLI 未传时自动生成 conv_<16hex> 并顶层回传）
     TaskResponse:
       type: object
       required: [task_id, status, query]
