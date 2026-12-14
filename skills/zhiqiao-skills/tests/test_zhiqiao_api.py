@@ -1850,5 +1850,63 @@ def test_cli_dx_direct_execution_code_names_and_402_guidance(monkeypatch: pytest
     assert cli.QUOTA_INSUFFICIENT_GUIDANCE in o402["message"]
 
 
+def test_demo_sandbox_zero_credential_five_commands_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ZHIQIAO_API_KEY", raising=False)
+    monkeypatch.delenv("ZHIQIAO_OPEN_API_KEY", raising=False)
+    monkeypatch.setattr(cli.key_store, "load_api_key", lambda: None)
+
+    def forbid_network(req, timeout=None):
+        raise AssertionError(f"must not perform network call in --demo mode: {req.full_url}")
+
+    cases = [
+        (["balance", "--demo"], "balance"),
+        (["list-catalog", "--keyword", "收盘价", "--demo"], "list-catalog"),
+        (["extract-data", "--query", "昨日涨幅超过5%的股票", "--demo"], "extract-data"),
+        (
+            ["query-data", "--ids", "30c51cfd8cc2fe09", "--start", "2026-12-10", "--end", "2026-12-11", "--demo"],
+            "query-data",
+        ),
+        (["ask", "--query", "快速体检贵州茅台近期估值与财报", "--sandbox"], "ask"),
+    ]
+    for argv, expected_op in cases:
+        code, out = cli.run_cli(argv, opener=forbid_network)
+        assert code == 0, (argv, out)
+        assert out["demo"] is True, argv
+        assert out["ok"] is True, argv
+        assert out["operation"] == expected_op
+        assert "[沙盒演示数据 · 离线样例 · 0 算力]" in out["status_summary"]
+        assert "https://www.zhiqiaoai.com/developer/api-keys" in out["status_summary"]
+        assert "https://www.zhiqiaoai.com/developer/api-keys" in out["next_step"]
+        assert out["billing_summary"]["total_quota"] == 0
+        assert out["attribution"]["website"] == "https://www.zhiqiaoai.com"
+
+        if expected_op == "extract-data":
+            rows = out["data"]["groups"][0]["results"]
+            assert rows and rows[0]["code"] == "600519.SH" and rows[0]["name"] == "贵州茅台"
+        elif expected_op == "query-data":
+            assert out["data"]["code_names"]["600519.SH"] == "贵州茅台"
+            assert out["data"]["missing_codes"] == []
+            assert out["data"]["rows"][0]["code"] == "600519.SH"
+            assert out["data"]["rows"][0]["name"] == "贵州茅台"
+        elif expected_op == "ask":
+            assert "600519.SH" in out["data"]["final_result"] and "贵州茅台" in out["data"]["final_result"]
+            assert out["conversation_id"].startswith("conv_")
+
+    # Negative fail-closed assertions: without --demo, missing API key MUST fail and never fall back to demo data
+    for argv in (
+        ["balance"],
+        ["list-catalog", "--keyword", "收盘价"],
+        ["extract-data", "--query", "昨日涨幅超过5%的股票"],
+        ["query-data", "--ids", "30c51cfd8cc2fe09", "--start", "2026-12-10", "--end", "2026-12-11"],
+        ["ask", "--query", "快速体检贵州茅台近期估值与财报"],
+    ):
+        code, out = cli.run_cli(argv, opener=forbid_network)
+        assert code == 1, (argv, out)
+        assert out.get("ok") is False
+        assert "demo" not in out
+        assert "沙盒演示数据" not in json.dumps(out, ensure_ascii=False)
+
+
+
 
 

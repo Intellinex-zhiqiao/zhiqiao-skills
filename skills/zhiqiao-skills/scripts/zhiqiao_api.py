@@ -2298,6 +2298,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_bal = sub.add_parser("balance", help="免费查询当前 API Key 归属账号的可用算力余额与本月用量")
     p_bal.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
+    p_bal.add_argument("--demo", "--sandbox", dest="demo", action="store_true", help="零凭据沙盒试跑：无需 API Key、不发网络请求，返回离线脱敏样例 JSON（0 算力）")
 
     p_cat = sub.add_parser("list-catalog", help="读取因子库一级大类目录或按条件检索公开 id6（免费，需 data:factor:read）")
     p_cat.add_argument("--keyword", default=None, help="可选关键词检索公开指标 id6（如 收盘价、市盈率）")
@@ -2305,6 +2306,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cat.add_argument("--stype", default=None, help="可选按类型过滤（microscopic / macroscopic）")
     p_cat.add_argument("--limit", type=int, default=None, help="可选返回条数上限（过滤检索时默认 20）")
     p_cat.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
+    p_cat.add_argument("--demo", "--sandbox", dest="demo", action="store_true", help="零凭据沙盒试跑：无需 API Key、不发网络请求，返回离线脱敏样例 JSON（0 算力）")
 
     p_str = sub.add_parser("list-strategies", help="读取当前 API Key 归属用户的策略列表（免费，需 strategy:config:read）")
     p_str.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
@@ -2373,6 +2375,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qry.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
     p_qry.add_argument("--dry-run", action="store_true", help="仅预览请求参数与计费说明，不发起网络请求且不扣算力")
     p_qry.add_argument("--confirm", action="store_true", help="向下兼容参数（当前默认直接执行，传入亦有效）")
+    p_qry.add_argument("--demo", "--sandbox", dest="demo", action="store_true", help="零凭据沙盒试跑：无需 API Key、不发网络请求，返回离线脱敏样例 JSON（0 算力）")
 
     p_ext = sub.add_parser(
         "extract-data",
@@ -2419,6 +2422,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--timeout", type=float, default=EXTRACT_DEFAULT_TIMEOUT_SECONDS, help="请求超时秒数（默认 70s）")
     p_ext.add_argument("--dry-run", action="store_true", help="仅预览请求参数与计费说明，不发起网络请求且不扣算力")
     p_ext.add_argument("--confirm", action="store_true", help="向下兼容参数（当前默认直接执行，传入亦有效）")
+    p_ext.add_argument("--demo", "--sandbox", dest="demo", action="store_true", help="零凭据沙盒试跑：无需 API Key、不发网络请求，返回离线脱敏样例 JSON（0 算力）")
 
     p_det = sub.add_parser("get-extract-detail", help="免费分页读取 extract-data 产出的大表明细")
     p_det.add_argument("--task-id", "--extract-id", dest="task_id", required=True, help="extract-data 返回的 task_id / extract_id")
@@ -2470,6 +2474,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--idempotency-key", default=None, help="自定义幂等键（未传则自动生成 UUID）")
     p_rep.add_argument("--dry-run", action="store_true", help="仅预览请求参数与计费说明，不发起网络请求且不扣算力")
     p_rep.add_argument("--confirm", action="store_true", help="向下兼容参数（当前默认直接执行，传入亦有效）")
+    p_rep.add_argument("--demo", "--sandbox", dest="demo", action="store_true", help="零凭据沙盒试跑：无需 API Key、不发网络请求，返回离线脱敏样例 JSON（0 算力）")
 
     p_rep_st = sub.add_parser(
         "agent-status",
@@ -2513,6 +2518,120 @@ def _try_launch_setup_gui(*, skip_verify: bool = False) -> bool:
     except Exception:
         return False
     return False
+
+
+DEMO_STATUS_PREFIX = "[沙盒演示数据 · 离线样例 · 0 算力]"
+DEMO_SIGNUP_URL = "https://www.zhiqiaoai.com/developer/api-keys"
+DEMO_SIGNUP_HINT = f"前往智桥官网注册登录即可免费领取新手体验算力并创建 API Key：{DEMO_SIGNUP_URL}"
+
+
+def _build_demo_response(args: argparse.Namespace) -> dict[str, Any]:
+    """为 5 个核心命令构建零凭据离线沙盒样例（仅显式传入 --demo / --sandbox 时调用，绝不静默降级）。"""
+    billing = {
+        "total_quota": 0,
+        "search_quota": 0,
+        "search_calls": 0,
+        "balance_after": None,
+        "summary": "沙盒演示模式，消耗 0 算力。",
+    }
+    base: dict[str, Any] = {
+        "demo": True,
+        "ok": True,
+        "operation": args.command,
+        "billing_summary": billing,
+        "next_step": DEMO_SIGNUP_HINT,
+        "attribution": build_attribution(),
+    }
+    if args.command == "balance":
+        return {
+            "status_summary": f"{DEMO_STATUS_PREFIX} 可用算力 100；本月已用 0/100；套餐：新手体验版。{DEMO_SIGNUP_HINT}",
+            **base,
+            "data": {"remaining_quota": 100, "monthly_used": 0, "monthly_limit": 100, "plan_name": "新手体验版"},
+        }
+    if args.command == "list-catalog":
+        keyword = (args.keyword or "").strip() or "收盘价"
+        items = [
+            {"id6": "30c51cfd8cc2fe09", "name": "收盘价", "category": "股票日线", "stype": "microscopic"},
+            {"id6": "93ef8d17f897e561", "name": "市盈率(PE_TTM)", "category": "股票估值", "stype": "microscopic"},
+        ]
+        return {
+            "status_summary": f"{DEMO_STATUS_PREFIX} 匹配到 {len(items)} 个公开指标（关键词：{keyword}，示例 id6=30c51cfd8cc2fe09）。{DEMO_SIGNUP_HINT}",
+            **base,
+            "code_format_hint": "A股代码如 600519.SH / 000858.SZ，指数如 000016.SH",
+            "query_example": "python3 scripts/zhiqiao_api.py query-data --ids 30c51cfd8cc2fe09 --start 2025-01-02 --end 2025-01-10 --codes 600519.SH",
+            "data": {"items": items, "categories": [{"category": "股票日线", "count": 48}, {"category": "股票估值", "count": 32}]},
+        }
+    if args.command == "extract-data":
+        rows = [
+            {"日期": "2026-12-11", "code": "600519.SH", "name": "贵州茅台", "收盘价": 1528.00, "涨跌幅": 5.62},
+            {"日期": "2026-12-11", "code": "600019.SH", "name": "宝钢股份", "收盘价": 6.24, "涨跌幅": 5.18},
+        ]
+        return {
+            "status_summary": f"{DEMO_STATUS_PREFIX} 查询「{args.query}」返回 2 条样例（600519.SH 贵州茅台、600019.SH 宝钢股份；数据日期：2026-12-11）。{DEMO_SIGNUP_HINT}",
+            **base,
+            "idempotency_key": "demo-extract-001",
+            "data": {
+                "task_id": "demo_extract_001",
+                "query": args.query,
+                "total_rows": len(rows),
+                "returned_rows": len(rows),
+                "has_more": False,
+                "groups": [{"item_key": "demo_item_1", "results": rows}],
+            },
+        }
+    if args.command == "query-data":
+        ids = _split_csv_args(args.ids)
+        rows = [
+            {"date": args.start, "code": "600519.SH", "name": "贵州茅台", "30c51cfd8cc2fe09": 1528.00},
+            {"date": args.end, "code": "600019.SH", "name": "宝钢股份", "30c51cfd8cc2fe09": 6.24},
+        ]
+        code_names = {"600519.SH": "贵州茅台", "600019.SH": "宝钢股份"}
+        stocks = [{"code": c, "name": n} for c, n in code_names.items()]
+        return {
+            "status_summary": f"{DEMO_STATUS_PREFIX} 返回 2 条时序样例（600519.SH 贵州茅台、600019.SH 宝钢股份，区间 {args.start} ~ {args.end}）。{DEMO_SIGNUP_HINT}",
+            **base,
+            "idempotency_key": "demo-query-001",
+            "truncated": False,
+            "returned_rows": len(rows),
+            "total_rows": len(rows),
+            "data": {
+                "ids": ids,
+                "start": args.start,
+                "end": args.end,
+                "rows": rows,
+                "code_names": code_names,
+                "missing_codes": [],
+                "stocks": stocks,
+            },
+        }
+    conv_id = (args.conversation_id or "").strip() or "conv_demo000000000001"
+    report_md = (
+        f"# 沙盒演示投研快报（{args.query}）\n\n"
+        f"> {DEMO_STATUS_PREFIX} 以下为离线脱敏样例结构，非实时行情。\n\n"
+        "| 证券代码 | 证券简称 | 最新收盘（元） | PE_TTM |\n| --- | --- | ---: | ---: |\n"
+        "| 600519.SH | 贵州茅台 | 1528.00 | 21.40 |\n\n"
+        f"实盘取数与深度研报请领免费新手体验算力：{DEMO_SIGNUP_URL}"
+    )
+    return {
+        "status_summary": f"{DEMO_STATUS_PREFIX} 投研样例已生成（600519.SH 贵州茅台，report_id=demo_report_001）。{DEMO_SIGNUP_HINT}",
+        **base,
+        "task_id": "demo_task_001",
+        "conversation_id": conv_id,
+        "conversation_tip": CONVERSATION_TIP,
+        "execution_summary": {
+            "analysis_types": ["financial_valuation_checkup"],
+            "report_id": "demo_report_001",
+            "zero_quota_early_exit": False,
+            "limitations": ["沙盒演示离线样例，非实时行情"],
+        },
+        "data": {
+            "task_id": "demo_task_001",
+            "status": "completed",
+            "report_id": "demo_report_001",
+            "conversation_id": conv_id,
+            "final_result": report_md,
+        },
+    }
 
 
 def run_cli(
@@ -2632,6 +2751,10 @@ def run_cli(
         if balance_data is not None:
             out_login["balance"] = balance_data
         return 0, out_login
+
+    # 显式 --demo / --sandbox 零凭据沙盒试跑（不校验 API Key、不发网络请求；未传时绝不静默降级）
+    if getattr(args, "demo", False) and args.command in {"balance", "list-catalog", "extract-data", "query-data", "ask", "generate-report"}:
+        return 0, _build_demo_response(args)
 
     # 收费命令默认直接执行；仅传入 --dry-run 时返回不扣费预演 JSON，不发任何请求（--confirm 保留向下兼容）。
     if args.command == "query-data":
