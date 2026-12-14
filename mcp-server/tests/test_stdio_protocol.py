@@ -282,15 +282,27 @@ async def test_real_mcp_stdio_initialize_list_tools_and_call_with_progress() -> 
                 bal_data = _extract_tool_json(bal_res)
                 assert bal_data["remaining_quota"] == 321
 
-                # 2. Paid tool without require_confirm must error without calling HTTP
+                # 2. Paid tool with dry_run=True or legacy require_confirm=False returns non-charging preview without calling HTTP
                 req_before = len(mock_api.requests)
-                unconfirmed = await session.call_tool(
-                    "extract_data", {"query": "贵州茅台收盘价", "require_confirm": False}
+                dry_res = await session.call_tool(
+                    "extract_data", {"query": "贵州茅台收盘价", "dry_run": True}
                 )
-                assert unconfirmed.isError is True
+                assert dry_res.isError is False
+                dry_data = _extract_tool_json(dry_res)
+                assert dry_data["dry_run"] is True
+                assert dry_data["charged"] is False
                 assert len(mock_api.requests) == req_before
 
-                # 3. Paid tool with progress_callback receives real MCP progress notifications
+                legacy_preview = await session.call_tool(
+                    "extract_data", {"query": "贵州茅台收盘价", "require_confirm": False}
+                )
+                assert legacy_preview.isError is False
+                legacy_data = _extract_tool_json(legacy_preview)
+                assert legacy_data["dry_run"] is True
+                assert legacy_data["charged"] is False
+                assert len(mock_api.requests) == req_before
+
+                # 3. Paid tool executes directly by default (omitting require_confirm) and streams progress notifications
                 progress_events: list[tuple[float, float | None, str | None]] = []
 
                 async def on_progress(
@@ -300,7 +312,7 @@ async def test_real_mcp_stdio_initialize_list_tools_and_call_with_progress() -> 
 
                 ext_res = await session.call_tool(
                     "extract_data",
-                    {"query": "贵州茅台收盘价", "require_confirm": True},
+                    {"query": "贵州茅台收盘价"},
                     progress_callback=on_progress,
                 )
                 assert ext_res.isError is False

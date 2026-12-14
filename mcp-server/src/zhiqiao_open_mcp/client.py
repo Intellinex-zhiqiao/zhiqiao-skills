@@ -32,6 +32,15 @@ ATTRIBUTION_TIP = (
     "数据来源：智桥财经（https://www.zhiqiaoai.com）。"
     "如需可视化盘面追踪、AI 搭建「超级看板」或深度因子/回测研究，欢迎访问官网体验。"
 )
+QUOTA_INSUFFICIENT_GUIDANCE = (
+    "当前账号算力不足，请前往智桥官网（https://www.zhiqiaoai.com）"
+    "登录账号进行算力充值或升级套餐，充值后即可继续调用。"
+)
+
+
+def is_dry_run_request(*, dry_run: bool = False, require_confirm: bool | None = None) -> bool:
+    """判定是否为不扣费预演请求：仅显式传 dry_run=True 或 require_confirm=False 时返回 True。"""
+    return bool(dry_run) or (require_confirm is False)
 
 
 def build_attribution() -> dict[str, str]:
@@ -192,7 +201,7 @@ def _classify_error(
 ) -> str:
     lower = raw_code.strip().lower()
     msg_clean = message.strip()
-    if status_code == 402 or quota_code == 4001 or lower == "quota_insufficient":
+    if status_code == 402 or quota_code == 4001 or lower in {"quota_insufficient", "4001"}:
         return "quota_insufficient"
     if status_code == 401 or lower in {"invalid", "api_key_invalid", "invalid_api_key", "missing"}:
         return "invalid"
@@ -248,62 +257,124 @@ def _format_validation_detail(items: list[Any], *, max_len: int = 300) -> str:
     return joined[:max_len]
 
 
+_FRIENDLY_ERROR_MESSAGES: dict[str, str] = {
+    "invalid_date": "日期格式或区间无效（invalid_date）：请使用 YYYY-MM-DD 格式，确保 start <= end 且为有效日历日期。",
+    "date_range_too_large": "查询日期区间超限（DATE_RANGE_TOO_LARGE）：单次 query_data 含首尾最多支持 30 天，请缩短日期区间或分段查询。",
+    "scope_denied": "API Key 权限不足（scope_denied）：请在官网「开发者 / API Key」重新申请并勾选对应接口所需 Scope 权限。",
+    "insufficient_scope": "API Key 权限不足（insufficient_scope）：请在官网「开发者 / API Key」重新申请并勾选对应接口所需 Scope 权限。",
+    "api_key_route_not_allowed": "当前 API Key 无权访问该接口路由（api_key_route_not_allowed）：请确认该能力已开放或检查 Key 权限配置。",
+    "delegated_route_not_allowed": "当前 API Key 无权访问该接口路由（delegated_route_not_allowed）：请确认该能力已开放或检查 Key 权限配置。",
+    "quota_insufficient": QUOTA_INSUFFICIENT_GUIDANCE,
+    "invalid_api_key": "API Key 无效或已吊销（invalid_api_key）：请检查 ZHIQIAO_API_KEY 或重新运行 setup_key.py / login 配置有效 Key。",
+    "api_key_invalid": "API Key 无效或已吊销（api_key_invalid）：请检查 ZHIQIAO_API_KEY 或重新运行 setup_key.py / login 配置有效 Key。",
+    "rate_limited": "请求触发限流（rate_limited）：请按 Retry-After 稍候重试，避免短时间高频并发。",
+    "quota_concurrency_limited": "触发算力并发上限（quota_concurrency_limited）：请等待当前在途任务完成后再发起新请求。",
+    "daily_quota_exceeded": "已达当日算力或调用上限（daily_quota_exceeded）：请明日重试或前往官网升级套餐。",
+    "too_many_ids": "指标数量超限（too_many_ids）：单次 query_data 最多支持 10 个指标 id6，请分批查询。",
+    "too_many_codes": "标的数量超限（too_many_codes）：单次 query_data 最多支持 20 只标的，全市场筛选请改用 extract_data。",
+    "invalid_id6": "指标 ID 无效（invalid_id6）：请先调用 list_data_catalog 检索真实 16 位公开 id6。",
+    "ip_denied": "当前出口 IP 不在 API Key 白名单内（ip_denied）：请在官网「开发者 / API Key」更新 IP 白名单。",
+}
+
+
+def _enrich_friendly_error_message(code: str, message: str, default_msg: str) -> str:
+    """将生硬的纯英文错误码映射为带原因与建议的中文提示；已有明确中文消息时原样保留。"""
+    clean_code = str(code or "").strip()
+    clean_msg = str(message or "").strip()
+    friendly = _FRIENDLY_ERROR_MESSAGES.get(clean_code.lower())
+    if not friendly:
+        return clean_msg or default_msg
+    if not clean_msg or clean_msg == default_msg or clean_msg.lower() == clean_code.lower():
+        return friendly
+    return clean_msg
+
+
+def _unwrap_error_node(
+    node: Any,
+    default_msg: str,
+    *,
+    depth: int = 0,
+) -> tuple[str | None, str | None, int | None]:
+    """递归解包嵌套 dict/list 形式的错误字段，杜绝吐出原始 Python dict repr。"""
+    if depth > 8 or node is None:
+        return None, None, None
+    if isinstance(node, str):
+        s = node.strip()
+        return (s, s, None) if s else (None, None, None)
+    if isinstance(node, list):
+        return "VALIDATION_ERROR", _format_validation_detail(node), None
+    if not isinstance(node, Mapping):
+        s = str(node).strip()
+        return (s, s, None) if s else (None, None, None)
+
+    quota_code: int | None = None
+    raw_qc = node.get("quota_code")
+    if isinstance(raw_qc, int) and not isinstance(raw_qc, bool):
+        quota_code = raw_qc
+
+    # 先提取本层标量 code/error
+    local_code: str | None = None
+    for k in ("code", "error_code", "error"):
+        val = node.get(k)
+        if isinstance(val, (str, int)) and not isinstance(val, bool) and str(val).strip():
+            local_code = str(val).strip()
+            break
+
+    # 若 detail / error / message / msg / data 为嵌套容器，递归解包
+    for nested_key in ("detail", "error", "message", "msg", "error_message", "data"):
+        nested = node.get(nested_key)
+        if nested is None:
+            continue
+        if isinstance(nested, Mapping):
+            # data 仅在含错误相关键时解包
+            if nested_key == "data" and not any(
+                k in nested for k in ("error", "message", "msg", "detail", "code", "error_code", "error_message")
+            ):
+                continue
+            sub_code, sub_msg, sub_qc = _unwrap_error_node(nested, default_msg, depth=depth + 1)
+            merged_qc = sub_qc if sub_qc is not None else quota_code
+            merged_code = (
+                sub_code
+                if sub_code and sub_code != "HTTP_ERROR"
+                else (local_code or sub_code)
+            )
+            if sub_msg or merged_code:
+                return merged_code, sub_msg or merged_code, merged_qc
+        elif isinstance(nested, list) and nested_key in ("detail", "message", "error"):
+            return local_code or "VALIDATION_ERROR", _format_validation_detail(nested), quota_code
+
+    # 标量 message 提取
+    local_msg: str | None = None
+    for k in ("message", "msg", "error_message", "detail"):
+        val = node.get(k)
+        if isinstance(val, str) and val.strip():
+            local_msg = val.strip()
+            break
+
+    if local_code or local_msg:
+        if not local_code and isinstance(node.get("detail"), str) and node.get("detail", "").strip():
+            d_str = node["detail"].strip()
+            return d_str, d_str, quota_code
+        return local_code or "HTTP_ERROR", local_msg or local_code or default_msg, quota_code
+    return None, None, quota_code
+
+
 def _extract_error_fields(
     status_code: int, body: Any
 ) -> tuple[str, str, int | None]:
-    """解析公网服务的常见错误响应体：
+    """解析公网服务的常见错误响应体（递归解包嵌套 dict，杜绝吐出 dict repr）：
     1. AI 服务（/zhiqiaoAgent）: {"detail": {"code", "message", "quota_code"}}、{"detail": "..."}、{"detail": [...]} 或 {"error": {"code", "message"}}
     2. 量化服务（/quant）: {"statusCode": 4xx/5xx, "data": {"error": "<code>", "message"?: "..."}}
-    3. 通用扁平格式: {"code": "...", "message": "..."}
+    3. 通用扁平/嵌套格式: {"code": "...", "message": ...}
     """
     default_msg = f"HTTP {status_code}"
     if not isinstance(body, Mapping):
         return "HTTP_ERROR", default_msg, None
 
-    quota_code: int | None = None
-
-    # 1) AI 服务 detail（dict / list / str）
-    detail = body.get("detail")
-    if isinstance(detail, Mapping):
-        raw_qc = detail.get("quota_code")
-        if isinstance(raw_qc, int) and not isinstance(raw_qc, bool):
-            quota_code = raw_qc
-        code = str(detail.get("code") or detail.get("error") or "HTTP_ERROR")
-        message = str(detail.get("message") or detail.get("msg") or code)
-        return code, message, quota_code
-    if isinstance(detail, list):
-        return "VALIDATION_ERROR", _format_validation_detail(detail), None
-    if isinstance(detail, str) and detail.strip():
-        return detail.strip(), detail.strip(), None
-
-    # 2) Nested error object (e.g. concurrency 429)
-    error = body.get("error")
-    if isinstance(error, Mapping):
-        code = str(error.get("code") or "HTTP_ERROR")
-        message = str(error.get("message") or default_msg)
-        return code, message, None
-    if isinstance(error, str) and error.strip():
-        return error.strip(), str(body.get("message") or error.strip()), None
-
-    # 3) 量化服务标准包壳: {"statusCode": ..., "data": {"error": "..."}}
-    data = body.get("data")
-    if isinstance(data, Mapping) and data.get("error") is not None:
-        data_err = data.get("error")
-        if isinstance(data_err, Mapping):
-            code = str(data_err.get("code") or "HTTP_ERROR")
-            message = str(data_err.get("message") or default_msg)
-            return code, message, None
-        code = str(data_err).strip() or "HTTP_ERROR"
-        message = str(data.get("message") or code)
-        return code, message, None
-
-    # 4) Flat top-level code/message
-    if "code" in body or "message" in body:
-        code = str(body.get("code") or "HTTP_ERROR")
-        message = str(body.get("message") or default_msg)
-        return code, message, None
-
-    return "HTTP_ERROR", default_msg, None
+    code, message, quota_code = _unwrap_error_node(body, default_msg)
+    final_code = (code or "HTTP_ERROR").strip() or "HTTP_ERROR"
+    final_msg = _enrich_friendly_error_message(final_code, message or default_msg, default_msg)
+    return final_code, final_msg, quota_code
 
 
 @dataclass(frozen=True)
@@ -408,14 +479,16 @@ class ZhiqiaoOpenClient:
 
     @staticmethod
     def require_confirmation(
-        require_confirm: bool,
+        require_confirm: bool | None,
         operation: str,
         *,
+        dry_run: bool = False,
         extra_notice: str = "",
     ) -> None:
-        if require_confirm is not True:
+        if is_dry_run_request(dry_run=dry_run, require_confirm=require_confirm):
             base = (
-                f"{operation} is billable or mutating; set require_confirm=true after user approval. "
+                f"{operation} dry_run preview (no HTTP request sent, 0 quota charged). "
+                "如需正式执行，请省略 dry_run（或传 dry_run=false / require_confirm=true）直接调用；"
                 "可先免费调用 get_quota_balance 查看当前可用算力余额。"
             )
             if extra_notice:
@@ -520,6 +593,17 @@ class ZhiqiaoOpenClient:
             body = None
         code, message, quota_code = _extract_error_fields(response.status_code, body)
         category = _classify_error(response.status_code, code, message, quota_code)
+        if category == "quota_insufficient" and QUOTA_INSUFFICIENT_GUIDANCE not in message:
+            clean_msg = message.strip()
+            if not clean_msg or clean_msg.lower() in {
+                f"http {response.status_code}",
+                "quota_insufficient",
+                "4001",
+            }:
+                message = QUOTA_INSUFFICIENT_GUIDANCE
+            else:
+                sep = "" if clean_msg.endswith(("。", "!", "！", ".", ";", "；")) else "。"
+                message = f"{clean_msg}{sep}{QUOTA_INSUFFICIENT_GUIDANCE}"
         raise ApiError(
             response.status_code,
             _redact_secrets(code, self._api_key),
@@ -534,7 +618,10 @@ class ZhiqiaoOpenClient:
     def _data(payload: Mapping[str, Any]) -> dict[str, Any]:
         if "data" in payload:
             data = payload["data"]
-            return dict(data) if isinstance(data, Mapping) else {"result": data}
+            out = dict(data) if isinstance(data, Mapping) else {"result": data}
+            if isinstance(payload.get("code_names"), Mapping) and "code_names" not in out:
+                out["code_names"] = dict(payload["code_names"])
+            return out
         return dict(payload)
 
     async def poll_job(
@@ -607,13 +694,14 @@ class ZhiqiaoOpenClient:
         path: str,
         payload: Mapping[str, Any],
         *,
-        require_confirm: bool,
+        require_confirm: bool | None = None,
+        dry_run: bool = False,
         operation: str,
         idempotency_key: str | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """同步收费调用：先过确认门，再带唯一 Idempotency-Key 发一次，返回解包后的 data。"""
-        self.require_confirmation(require_confirm, operation)
+        """同步收费调用：默认直接执行；仅 dry_run=True 或 require_confirm=False 时拦截，附唯一 Idempotency-Key。"""
+        self.require_confirmation(require_confirm, operation, dry_run=dry_run)
         resp = await self.request(
             "POST",
             path,
@@ -630,13 +718,19 @@ class ZhiqiaoOpenClient:
         payload: Mapping[str, Any],
         *,
         status_path: str,
-        require_confirm: bool,
+        require_confirm: bool | None = None,
+        dry_run: bool = False,
         operation: str,
         idempotency_key: str | None = None,
         extra_confirm_notice: str = "",
         progress_callback: ProgressCallback | None = None,
     ) -> dict[str, Any]:
-        self.require_confirmation(require_confirm, operation, extra_notice=extra_confirm_notice)
+        self.require_confirmation(
+            require_confirm,
+            operation,
+            dry_run=dry_run,
+            extra_notice=extra_confirm_notice,
+        )
         accepted = await self.request(
             "POST",
             path,
@@ -724,7 +818,8 @@ class ZhiqiaoOpenClient:
         buy_price_id6: str | None = None,
         sell_price_id6: str | None = None,
         stock_pool: str | None = None,
-        require_confirm: bool = False,
+        require_confirm: bool | None = None,
+        dry_run: bool = False,
         idempotency_key: str | None = None,
         wait: bool = True,
         progress_callback: ProgressCallback | None = None,
@@ -768,7 +863,12 @@ class ZhiqiaoOpenClient:
             f"参数：factor_id6={clean_factor}, {clean_start}~{clean_end}, "
             f"buy_offset={buy_offset}, hold_days={hold_days}, layer_count={layer_count}。"
         )
-        self.require_confirmation(require_confirm, "run_factor_icir", extra_notice=notice)
+        self.require_confirmation(
+            require_confirm,
+            "run_factor_icir",
+            dry_run=dry_run,
+            extra_notice=notice,
+        )
 
         resp = await self.request(
             "POST",
@@ -937,12 +1037,19 @@ def build_billing_summary(
             search_quota = 0
         if search_calls is None:
             search_calls = 0
-    return {
+    out: dict[str, Any] = {
         "total_quota": total_quota,
         "search_quota": search_quota,
         "search_calls": search_calls,
         "balance_after": balance_after,
     }
+    if (
+        data.get("idempotent_replayed") is True
+        or billing.get("idempotent_replayed") is True
+        or meta.get("idempotent_replayed") is True
+    ):
+        out["idempotent_replayed"] = True
+    return out
 
 
 def build_execution_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -1305,13 +1412,71 @@ def atomic_write_bytes(target: Path, data: bytes) -> int:
     return len(data)
 
 
+_BACKTEST_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
+    "total_return": (
+        "total_return", "totalReturn", "cum_return", "cumulative_return",
+        "return_rate", "strategy_return", "net_return", "total_profit_rate",
+        "profit_rate", "总收益", "总收益率", "累计收益", "累计收益率", "策略收益", "策略收益率",
+    ),
+    "annual_return": (
+        "annual_return", "annualReturn", "annualized_return", "annual_returns",
+        "cagr", "年化收益", "年化收益率", "策略年化收益", "策略年化收益率",
+    ),
+    "max_drawdown": (
+        "max_drawdown", "maxDrawdown", "mdd", "max_dd", "最大回撤", "最大回撤率",
+    ),
+    "sharpe": (
+        "sharpe", "sharpe_ratio", "sharpeRatio", "sharp_ratio", "sharp", "夏普比率", "夏普比", "夏普",
+    ),
+    "win_rate": (
+        "win_rate", "winRate", "winning_rate", "win_ratio", "胜率", "交易胜率",
+    ),
+}
+
+
+def _iter_backtest_metric_containers(data: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    containers: list[Mapping[str, Any]] = [data]
+    for k in ("metrics", "summary", "output", "result", "performance", "config_dict"):
+        sub = data.get(k)
+        if isinstance(sub, Mapping):
+            containers.append(sub)
+            for k2 in ("metrics", "summary", "performance", "stats", "indicators", "result", "output"):
+                sub2 = sub.get(k2)
+                if isinstance(sub2, Mapping):
+                    containers.append(sub2)
+    return containers
+
+
 def extract_backtest_metrics(data: Mapping[str, Any]) -> dict[str, Any]:
-    """统一提取回测三项核心评估指标（总收益、最大回撤、Sharpe）。"""
-    return {
-        "total_return": data.get("total_return"),
-        "max_drawdown": data.get("max_drawdown"),
-        "sharpe": data.get("sharpe"),
+    """统一提取回测核心评估指标（总收益、最大回撤、Sharpe，以及可用时的年化收益与胜率），
+    兼容嵌套在 output / metrics / summary / result / config_dict 中的中英文键名。
+    """
+    containers = _iter_backtest_metric_containers(data)
+
+    def _find(metric_key: str) -> Any:
+        aliases = _BACKTEST_METRIC_ALIASES[metric_key]
+        for container in containers:
+            for alias in aliases:
+                if alias in container:
+                    val = container.get(alias)
+                    if val is not None and not (isinstance(val, str) and not val.strip()):
+                        return val
+        if metric_key in data:
+            return data.get(metric_key)
+        return None
+
+    out: dict[str, Any] = {
+        "total_return": _find("total_return"),
+        "max_drawdown": _find("max_drawdown"),
+        "sharpe": _find("sharpe"),
     }
+    annual_ret = _find("annual_return")
+    if annual_ret is not None:
+        out["annual_return"] = annual_ret
+    win_rate = _find("win_rate")
+    if win_rate is not None:
+        out["win_rate"] = win_rate
+    return out
 
 
 def format_metric_value(val: Any) -> str:
@@ -1476,13 +1641,13 @@ def _slim_mapping_recursive(
 
 
 def slim_backtest_detail(data: Mapping[str, Any], detail_level: str = "summary") -> dict[str, Any]:
-    """按 detail_level 瘦身回测详情：summary 强制保留三指标与元信息，裁剪巨型逐日/持仓/成交数组。"""
+    """按 detail_level 瘦身回测详情：summary 强制保留核心指标与元信息，裁剪巨型逐日/持仓/成交数组。"""
     level = validate_detail_level(detail_level)
     if level == "full":
         return {"detail_level": "full", **dict(data)}
     trimmed: dict[str, int] = {}
     protected = frozenset({
-        "total_return", "max_drawdown", "sharpe", "metrics_summary",
+        "total_return", "annual_return", "max_drawdown", "sharpe", "win_rate", "metrics_summary",
         "task_id", "id501", "name", "strategy_name", "title", "status",
         "start_date", "end_date", "benchmark", "summary", "metrics",
     })
@@ -1493,6 +1658,10 @@ def slim_backtest_detail(data: Mapping[str, Any], detail_level: str = "summary")
         list_threshold=20,
         trimmed_fields=trimmed,
     )
+    extracted = extract_backtest_metrics(data)
+    for mk, mv in extracted.items():
+        if mv is not None and slimmed.get(mk) is None:
+            slimmed[mk] = mv
     slimmed["detail_level"] = "summary"
     slimmed["trimmed_fields"] = trimmed
     if trimmed:
@@ -1532,11 +1701,38 @@ def slim_factor_icir(data: Mapping[str, Any], detail_level: str = "summary") -> 
     return slimmed
 
 
+_SENSITIVE_STRATEGY_KEYS = frozenset({
+    "token",
+    "access_token",
+    "refresh_token",
+    "session_token",
+    "auth_token",
+    "secret_token",
+    "api_token",
+})
+
+
+def _strip_sensitive_fields(obj: Any) -> Any:
+    """递归移除策略详情中的内部敏感 token 字段（覆盖嵌套 dict 与 list）。"""
+    if isinstance(obj, Mapping):
+        return {
+            k: _strip_sensitive_fields(v)
+            for k, v in obj.items()
+            if str(k).strip().lower() not in _SENSITIVE_STRATEGY_KEYS
+        }
+    if isinstance(obj, list):
+        return [_strip_sensitive_fields(item) for item in obj]
+    return obj
+
+
 def slim_strategy_detail(data: Mapping[str, Any], detail_level: str = "summary") -> dict[str, Any]:
-    """按 detail_level 瘦身策略详情：summary 保留元信息与摘要，裁剪巨型嵌套 AST/节点数组。"""
+    """按 detail_level 瘦身策略详情：summary 与 full 均剔除敏感 token，summary 裁剪巨型嵌套 AST/节点数组。"""
     level = validate_detail_level(detail_level)
+    sanitized = _strip_sensitive_fields(data)
+    if not isinstance(sanitized, dict):
+        sanitized = {}
     if level == "full":
-        return {"detail_level": "full", **dict(data)}
+        return {"detail_level": "full", **sanitized}
     trimmed: dict[str, int] = {}
     protected = frozenset({
         "id501", "name", "strategy_name", "title", "description", "desc",
@@ -1544,7 +1740,7 @@ def slim_strategy_detail(data: Mapping[str, Any], detail_level: str = "summary")
         "stock_pool", "benchmark", "created_at", "updated_at", "tags", "version",
     })
     slimmed = _slim_mapping_recursive(
-        data,
+        sanitized,
         heavy_keys=_STRATEGY_HEAVY_KEYS,
         protected_keys=protected,
         list_threshold=20,
@@ -1589,6 +1785,141 @@ def slim_query_data(data: Mapping[str, Any], max_rows_preview: int = 100) -> dic
     return out
 
 
+def enrich_query_data_code_names(data: Mapping[str, Any]) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """消费后端顶层 code_names 映射，为 query_data 预览行补充证券简称并提取去重 (code, name) 列表。
+
+    兼容带后缀（600519.SH）与纯 6 位代码（600519）双向匹配；code_names 缺失或为空时安全降级不报错。
+    """
+    out = dict(data)
+    raw_map = out.get("code_names")
+    if not isinstance(raw_map, Mapping) or not raw_map:
+        return out, []
+
+    lookup: dict[str, str] = {}
+    for raw_k, raw_v in raw_map.items():
+        if raw_v is None:
+            continue
+        name = str(raw_v).strip()
+        if not name:
+            continue
+        full_k, bare_k = _normalize_stock_code_variants(raw_k)
+        if full_k:
+            lookup[full_k] = name
+        if bare_k:
+            lookup.setdefault(bare_k, name)
+
+    if not lookup:
+        return out, []
+
+    def _resolve_name(raw_code: Any) -> str:
+        full_c, bare_c = _normalize_stock_code_variants(raw_code)
+        if full_c and full_c in lookup:
+            return lookup[full_c]
+        if bare_c and bare_c in lookup:
+            return lookup[bare_c]
+        return ""
+
+    seen_keys: set[str] = set()
+    stocks: list[dict[str, str]] = []
+
+    def _record_stock(raw_code: Any, matched_name: str) -> None:
+        code_str = str(raw_code or "").strip()
+        if not code_str or not matched_name:
+            return
+        full_c, bare_c = _normalize_stock_code_variants(code_str)
+        dedup_key = bare_c or full_c or code_str
+        if dedup_key not in seen_keys:
+            seen_keys.add(dedup_key)
+            stocks.append({"code": code_str, "name": matched_name})
+
+    rows = out.get("rows")
+    columns = out.get("columns")
+    if isinstance(rows, list) and rows:
+        if isinstance(columns, list) and isinstance(rows[0], (list, tuple)):
+            lower_cols = [str(c).strip().lower() for c in columns]
+            code_idx = -1
+            for cand in ("code", "ts_code", "symbol", "stock_code", "证券代码"):
+                if cand in lower_cols:
+                    code_idx = lower_cols.index(cand)
+                    break
+            has_stock_name_col = any(c in ("stock_name", "证券简称", "股票简称", "简称") for c in lower_cols)
+            if code_idx >= 0:
+                matched_names: list[str] = []
+                any_matched = False
+                for r in rows:
+                    if isinstance(r, (list, tuple)) and code_idx < len(r):
+                        m = _resolve_name(r[code_idx])
+                        if m:
+                            any_matched = True
+                            _record_stock(r[code_idx], m)
+                        matched_names.append(m)
+                    else:
+                        matched_names.append("")
+                if any_matched and not has_stock_name_col:
+                    insert_pos = code_idx + 1
+                    new_cols = list(columns)
+                    new_cols.insert(insert_pos, "stock_name")
+                    new_rows: list[Any] = []
+                    for r, m in zip(rows, matched_names):
+                        if isinstance(r, (list, tuple)) and code_idx < len(r):
+                            r_list = list(r)
+                            r_list.insert(insert_pos, m)
+                            new_rows.append(r_list)
+                        else:
+                            new_rows.append(r)
+                    out["columns"] = new_cols
+                    out["rows"] = new_rows
+        elif isinstance(rows[0], Mapping):
+            new_dict_rows: list[Any] = []
+            for r in rows:
+                if not isinstance(r, Mapping):
+                    new_dict_rows.append(r)
+                    continue
+                r_copy = dict(r)
+                code_val = None
+                for ck in ("code", "ts_code", "symbol", "stock_code", "证券代码"):
+                    if r_copy.get(ck) is not None and str(r_copy.get(ck)).strip():
+                        code_val = r_copy[ck]
+                        break
+                if code_val is not None:
+                    m = _resolve_name(code_val)
+                    if m:
+                        _record_stock(code_val, m)
+                        if not str(r_copy.get("stock_name") or "").strip():
+                            r_copy["stock_name"] = m
+                        if "name" not in r_copy:
+                            r_copy["name"] = m
+                new_dict_rows.append(r_copy)
+            out["rows"] = new_dict_rows
+
+    if not stocks:
+        for raw_k, raw_v in raw_map.items():
+            name = str(raw_v or "").strip()
+            if name:
+                _record_stock(raw_k, name)
+
+    if stocks:
+        out["stocks"] = stocks
+    return out, stocks
+
+
+def format_stocks_note(stocks: list[Mapping[str, Any]], *, max_display: int = 5) -> str:
+    """将去重 (code, name) 列表格式化为简洁的「标的：600519（贵州茅台）、...」摘要。"""
+    if not stocks:
+        return ""
+    pairs = [
+        f"{str(s.get('code') or '').strip()}（{str(s.get('name') or '').strip()}）"
+        for s in stocks
+        if str(s.get("code") or "").strip() and str(s.get("name") or "").strip()
+    ]
+    if not pairs:
+        return ""
+    if len(pairs) > max_display:
+        shown = "、".join(pairs[:max_display])
+        return f"标的：{shown} 等 {len(pairs)} 只"
+    return f"标的：{'、'.join(pairs)}"
+
+
 def slim_report_text(
     data: Mapping[str, Any],
     *,
@@ -1627,6 +1958,396 @@ def slim_report_text(
     return out
 
 
+_AGENT_BASE_WHITELIST: tuple[str, ...] = (
+    "task_id",
+    "status",
+    "progress",
+    "stage",
+    "message",
+    "error_message",
+    "error",
+    "created_at",
+    "updated_at",
+    "completed_at",
+    "finished_at",
+    "conversation_id",
+    "report_id",
+    "title",
+    "analysis_type",
+    "intent",
+    "intent_chinese_name",
+    "speed_mode",
+    "enable_search",
+    "idempotent_replayed",
+)
+
+_AGENT_SUCCESS_EXTRA_WHITELIST: tuple[str, ...] = (
+    "content_truncated",
+    "total_chars",
+    "preview_chars",
+    "full_text_hint",
+    "exported_file",
+    "export",
+    "expanded_cards_count",
+    "card_count",
+    "cards_inlined",
+)
+
+
+def project_agent_task_payload(
+    data: Mapping[str, Any],
+    *,
+    include_full_text: bool = False,
+    exported_file: str | None = None,
+    is_terminal_success: bool = False,
+) -> dict[str, Any]:
+    """严格白名单投影智能体任务返回体，彻底剔除 steps/tool_outputs/data_packs/raw_cards/plan 等原始大包。"""
+    source: Mapping[str, Any] = (
+        slim_report_text(data, include_full_text=include_full_text, exported_file=exported_file)
+        if is_terminal_success
+        else data
+    )
+    out: dict[str, Any] = {}
+    for key in _AGENT_BASE_WHITELIST:
+        if key in source and source[key] is not None:
+            val = source[key]
+            if key in ("error_message", "error") and isinstance(val, str):
+                val = _redact_secrets(val)
+            out[key] = val
+
+    if is_terminal_success:
+        # 仅保留单份正文，避免 final_result + markdown + content 多份重复膨胀
+        if "final_result" in source and source["final_result"] is not None:
+            out["final_result"] = source["final_result"]
+        elif "markdown" in source and source["markdown"] is not None:
+            out["final_result"] = source["markdown"]
+        elif "content" in source and source["content"] is not None:
+            out["final_result"] = source["content"]
+
+        for key in _AGENT_SUCCESS_EXTRA_WHITELIST:
+            if key in source and source[key] is not None:
+                out[key] = source[key]
+
+        if source.get("cards_inlined") is False and isinstance(source.get("cards"), list):
+            out["cards"] = source["cards"]
+
+    return out
+
+
+_A_SHARE_COMMON_KEYWORDS: tuple[str, ...] = (
+    "收盘价", "开盘价", "最高价", "最低价", "成交量", "成交额", "换手率",
+    "涨跌幅", "涨幅", "市盈率", "市净率", "市销率", "市现率",
+    "pe", "pb", "ps", "roe", "roa", "eps",
+    "总市值", "流通市值", "市值", "净利润", "营业收入", "营收", "每股收益", "股息率",
+    "量比", "振幅", "均线", "macd", "rsi", "kdj",
+)
+
+_NOISY_CATALOG_PREFIXES: tuple[str, ...] = (
+    "白银延期", "黄金延期", "招银", "期货", "现货", "伦敦", "纽约", "芝加哥",
+)
+
+
+def _is_a_share_common_keyword(keyword: str | None) -> bool:
+    if not keyword or not keyword.strip():
+        return False
+    kw_lower = keyword.strip().lower()
+    return any(tok in kw_lower for tok in _A_SHARE_COMMON_KEYWORDS)
+
+
+def rerank_catalog_items(
+    items: list[Any],
+    *,
+    keyword: str | None = None,
+    stype: str | None = None,
+) -> list[Any]:
+    """当未显式指定 stype='macroscopic' 时，对 A 股通用词或混合结果优先提升 microscopic 股票级指标排序权重。"""
+    if not items:
+        return items
+    if stype and stype.strip().lower() == "macroscopic":
+        return items
+    has_micro = any(
+        isinstance(it, Mapping) and str(it.get("stype") or "").strip().lower() == "microscopic"
+        for it in items
+    )
+    if not has_micro and not _is_a_share_common_keyword(keyword):
+        return items
+
+    kw_clean = (keyword or "").strip().lower()
+
+    def _sort_key(indexed: tuple[int, Any]) -> tuple[int, int, int, int]:
+        idx, item = indexed
+        if not isinstance(item, Mapping):
+            return (3, 1, 1, idx)
+        item_stype = str(item.get("stype") or "").strip().lower()
+        name = str(item.get("name") or item.get("title") or "").strip()
+        name_lower = name.lower()
+        if item_stype == "microscopic":
+            stype_rank = 0
+        elif item_stype == "macroscopic":
+            stype_rank = 2
+        else:
+            stype_rank = 1
+
+        is_noisy = 1 if any(p in name for p in _NOISY_CATALOG_PREFIXES) else 0
+        if kw_clean:
+            if name_lower == kw_clean or name_lower.startswith(kw_clean):
+                match_rank = 0
+            elif kw_clean in name_lower:
+                match_rank = 1
+            else:
+                match_rank = 2
+        else:
+            match_rank = 1
+        return (stype_rank, is_noisy, match_rank, idx)
+
+    return [item for _, item in sorted(enumerate(items), key=_sort_key)]
+
+
+_RATIO_COLUMN_KEYWORDS: tuple[str, ...] = (
+    "涨跌幅", "涨幅", "换手率", "乖离率", "pct_chg", "change_pct", "turnover_rate",
+)
+
+
+def _is_ratio_col_name(col_name: Any) -> bool:
+    s = str(col_name or "").strip().lower()
+    if not s:
+        return False
+    return any(tok in s for tok in _RATIO_COLUMN_KEYWORDS)
+
+
+def _try_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or "%" in s:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _normalize_stock_code_variants(raw: Any) -> tuple[str, str]:
+    """返回 (完整大写代码, 去市场前后缀后的核心代码)，用于兼容 600519.SH / 600519 / SH600519 对比。"""
+    s = str(raw or "").strip().upper()
+    if not s:
+        return "", ""
+    core = s
+    if "." in core:
+        core = core.split(".", 1)[0]
+    for prefix in ("SH", "SZ", "BJ"):
+        if core.startswith(prefix) and len(core) > len(prefix) and core[len(prefix):].isdigit():
+            core = core[len(prefix):]
+            break
+    return s, core
+
+
+def extract_missing_codes_info(
+    data: Mapping[str, Any],
+    requested_codes: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """提取缺失股票代码信息：
+    1. 优先消费后端返回的 missing_codes / requested_code_count / returned_code_count（兼容顶层、meta、groups[]）；
+    2. 若后端未提供 missing_codes 但调用方传入了 requested_codes，则对比 rows 中实际返回的代码集合。
+    """
+    if not isinstance(data, Mapping):
+        return None
+
+    missing_codes: list[str] = []
+    seen_missing: set[str] = set()
+    req_count: int | None = None
+    ret_count: int | None = None
+
+    def _collect_from_container(obj: Any) -> None:
+        nonlocal req_count, ret_count
+        if not isinstance(obj, Mapping):
+            return
+        raw_mc = obj.get("missing_codes")
+        if isinstance(raw_mc, list):
+            for c in raw_mc:
+                cs = str(c or "").strip()
+                if cs and cs not in seen_missing:
+                    seen_missing.add(cs)
+                    missing_codes.append(cs)
+        if req_count is None:
+            rc = _to_int_or_none(obj.get("requested_code_count"))
+            if rc is not None:
+                req_count = rc
+        if ret_count is None:
+            rtc = _to_int_or_none(obj.get("returned_code_count"))
+            if rtc is not None:
+                ret_count = rtc
+
+    _collect_from_container(data)
+    _collect_from_container(data.get("meta"))
+    nested_data = data.get("data") if isinstance(data.get("data"), Mapping) else None
+    if nested_data is not None:
+        _collect_from_container(nested_data)
+        _collect_from_container(nested_data.get("meta"))
+
+    raw_groups = data.get("groups")
+    if not isinstance(raw_groups, list) and nested_data is not None:
+        raw_groups = nested_data.get("groups")
+    if isinstance(raw_groups, list):
+        for g in raw_groups:
+            if isinstance(g, Mapping):
+                _collect_from_container(g)
+                _collect_from_container(g.get("meta"))
+
+    if not missing_codes and requested_codes:
+        unique_req: list[str] = []
+        seen_req: set[str] = set()
+        for c in requested_codes:
+            cs = str(c or "").strip()
+            full_u, _ = _normalize_stock_code_variants(cs)
+            if cs and full_u not in seen_req:
+                seen_req.add(full_u)
+                unique_req.append(cs)
+
+        if unique_req:
+            returned_full: set[str] = set()
+            returned_core: set[str] = set()
+
+            def _add_returned(val: Any) -> None:
+                fu, co = _normalize_stock_code_variants(val)
+                if fu:
+                    returned_full.add(fu)
+                if co:
+                    returned_core.add(co)
+
+            rows = data.get("rows")
+            columns = data.get("columns") if isinstance(data.get("columns"), list) else None
+            if isinstance(rows, list):
+                code_col_idx: int | None = None
+                if columns:
+                    for idx, col in enumerate(columns):
+                        if str(col or "").strip().lower() in ("code", "stock_code", "symbol", "ts_code", "证券代码", "股票代码"):
+                            code_col_idx = idx
+                            break
+                for row in rows:
+                    if isinstance(row, Mapping):
+                        for ck in ("code", "stock_code", "symbol", "ts_code", "证券代码", "股票代码"):
+                            if row.get(ck):
+                                _add_returned(row.get(ck))
+                                break
+                    elif isinstance(row, (list, tuple)) and code_col_idx is not None and code_col_idx < len(row):
+                        _add_returned(row[code_col_idx])
+
+            for orig in unique_req:
+                fu, co = _normalize_stock_code_variants(orig)
+                if fu not in returned_full and co not in returned_core:
+                    missing_codes.append(orig)
+            if missing_codes:
+                req_count = len(unique_req)
+                ret_count = len(unique_req) - len(missing_codes)
+
+    if not missing_codes:
+        return None
+
+    if req_count is None and requested_codes:
+        req_count = len({str(c or "").strip().upper() for c in requested_codes if str(c or "").strip()})
+    if ret_count is None and req_count is not None:
+        ret_count = max(0, req_count - len(missing_codes))
+
+    return {
+        "requested_count": req_count,
+        "returned_count": ret_count,
+        "missing_codes": missing_codes,
+    }
+
+
+def format_missing_codes_note(info: Mapping[str, Any]) -> str:
+    """将缺失代码信息格式化为清晰中文提示（含沪深 A 股覆盖与北交所/停牌说明）。"""
+    missing = info.get("missing_codes") if isinstance(info.get("missing_codes"), list) else []
+    if not missing:
+        return ""
+    preview = ", ".join(str(c) for c in missing[:10])
+    if len(missing) > 10:
+        preview = f"{preview} 等共 {len(missing)} 只"
+    req_cnt = info.get("requested_count")
+    ret_cnt = info.get("returned_count")
+    count_prefix = (
+        f"请求 {req_cnt} 只、返回 {ret_cnt} 只、"
+        if req_cnt is not None and ret_cnt is not None
+        else ""
+    )
+    return (
+        f"{count_prefix}缺失：[{preview}]"
+        "（当前因子/行情主要覆盖沪深 A 股，北交所 .BJ/8/4/920 或停牌标的可能无数据）"
+    )
+
+
+def detect_decimal_ratio_unit_note(payload: Mapping[str, Any]) -> str | None:
+    """检测返回表中的涨幅/涨跌幅/换手率/乖离率列是否为纯小数口径（如 0.1 = 10%），返回清晰说明。"""
+    if not isinstance(payload, Mapping):
+        return None
+
+    col_samples: dict[str, list[float]] = {}
+    col_has_percent_str: set[str] = set()
+
+    def _record(col_name: str, val: Any) -> None:
+        if isinstance(val, str) and "%" in val:
+            col_has_percent_str.add(col_name)
+            return
+        fv = _try_float(val)
+        if fv is not None:
+            col_samples.setdefault(col_name, []).append(fv)
+
+    # 1) extract_data: groups[].results[] / groups[].rows[]
+    groups = payload.get("groups")
+    if isinstance(groups, list):
+        for g in groups:
+            if not isinstance(g, Mapping):
+                continue
+            rows = g.get("results") if isinstance(g.get("results"), list) else g.get("rows")
+            if not isinstance(rows, list):
+                continue
+            for row in rows[:50]:
+                if isinstance(row, Mapping):
+                    for k, v in row.items():
+                        if _is_ratio_col_name(k):
+                            _record(str(k), v)
+
+    # 2) query_data: rows (list of dict or columns + list of list)
+    rows = payload.get("rows")
+    columns = payload.get("columns") if isinstance(payload.get("columns"), list) else None
+    if isinstance(rows, list):
+        col_idx_map = {str(c).strip().lower(): i for i, c in enumerate(columns or [])}
+        name_idx = col_idx_map.get("name")
+        val_idx = col_idx_map.get("value")
+        for row in rows[:50]:
+            if isinstance(row, Mapping):
+                for k, v in row.items():
+                    if _is_ratio_col_name(k):
+                        _record(str(k), v)
+                if _is_ratio_col_name(row.get("name")) and "value" in row:
+                    _record(str(row.get("name")), row.get("value"))
+            elif isinstance(row, (list, tuple)) and columns:
+                if name_idx is not None and val_idx is not None and max(name_idx, val_idx) < len(row):
+                    if _is_ratio_col_name(row[name_idx]):
+                        _record(str(row[name_idx]), row[val_idx])
+                for i, c in enumerate(columns):
+                    if i < len(row) and _is_ratio_col_name(c):
+                        _record(str(c), row[i])
+
+    decimal_cols: list[str] = []
+    for col, vals in col_samples.items():
+        if col in col_has_percent_str:
+            continue
+        non_zero = [abs(v) for v in vals if v != 0.0]
+        if non_zero and all(v <= 1.0 for v in non_zero):
+            decimal_cols.append(col)
+
+    if not decimal_cols:
+        return None
+    cols_text = "、".join(decimal_cols[:4])
+    return f"数值口径提示：{cols_text} 列为纯小数表示（例如 0.1 = 10%、0.05 = 5%），原始数值保持不变，解读或展示时请按百分比换算。"
+
+
 _DATE_SEP_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:$|[\sT])")
 _DATE_COMPACT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
 _DATE_RANGE_KEY_PAIRS: tuple[tuple[str, str], ...] = (
@@ -1644,6 +2365,9 @@ _SINGLE_DATE_KEYS: tuple[str, ...] = (
     "trade_date",
     "data_date",
     "date",
+    "日期",
+    "交易日期",
+    "数据日期",
 )
 _FALLBACK_DATE_KEYS: tuple[str, ...] = (
     "as_of_date",
@@ -1759,7 +2483,7 @@ def extract_actual_date_label(payload: Mapping[str, Any]) -> str | None:
             for g in raw_groups:
                 if not isinstance(g, Mapping):
                     continue
-                results = g.get("results")
+                results = g.get("results") if isinstance(g.get("results"), list) else g.get("rows")
                 if not isinstance(results, list):
                     continue
                 for row in results:
@@ -1774,6 +2498,40 @@ def extract_actual_date_label(payload: Mapping[str, Any]) -> str | None:
             if row_ranges:
                 lo = min(r[0] for r in row_ranges)
                 hi = max(r[1] for r in row_ranges)
+                return _format_date_range_label(lo, hi)
+
+        # 扫描顶层或嵌套 data 下的 rows（支持 dict 行与 columns+list 行）
+        raw_rows = payload.get("rows")
+        raw_cols = payload.get("columns")
+        if not isinstance(raw_rows, list) and isinstance(nested_data, Mapping):
+            raw_rows = nested_data.get("rows")
+            raw_cols = nested_data.get("columns")
+        if isinstance(raw_rows, list):
+            top_row_ranges: list[tuple[str, str]] = []
+            date_col_indices: list[int] = []
+            if isinstance(raw_cols, list):
+                key_set = set(_FALLBACK_DATE_KEYS if use_fallback else _SINGLE_DATE_KEYS)
+                for idx, col_name in enumerate(raw_cols):
+                    if str(col_name or "").strip() in key_set:
+                        date_col_indices.append(idx)
+            for row in raw_rows:
+                if isinstance(row, Mapping):
+                    rr = (
+                        _extract_date_range_from_mapping(row, include_fallback=use_fallback)
+                        or _extract_date_range_from_mapping(row.get("meta"), include_fallback=use_fallback)
+                    )
+                    if rr is not None:
+                        top_row_ranges.append(rr)
+                elif isinstance(row, (list, tuple)) and date_col_indices:
+                    for idx in date_col_indices:
+                        if idx < len(row):
+                            d = _normalize_date_str(row[idx])
+                            if d:
+                                top_row_ranges.append((d, d))
+                                break
+            if top_row_ranges:
+                lo = min(r[0] for r in top_row_ranges)
+                hi = max(r[1] for r in top_row_ranges)
                 return _format_date_range_label(lo, hi)
 
     return None

@@ -501,13 +501,13 @@ async def test_mcp_tools_end_to_end_mocked(monkeypatch: pytest.MonkeyPatch, tmp_
     async with make_client(handler) as client:
         monkeypatch.setattr(server, "gateway", lambda: client)
 
-        # 收费工具未确认不得出站，且提示可先查余额/联网搜索扣费
-        with pytest.raises(ConfirmationRequiredError, match="get_quota_balance"):
-            await server.extract_data(query="贵州茅台最新收盘价", require_confirm=False)
-        with pytest.raises(ConfirmationRequiredError, match="get_quota_balance"):
-            await server.query_data(ids=["30c51cfd8cc2fe09"], start="2026-12-01", end="2026-12-08", require_confirm=False)
-        with pytest.raises(ConfirmationRequiredError, match="联网搜索"):
-            await server.ask_zhiqiao_agent(query="分析茅台", enable_search=True, require_confirm=False)
+        # 收费工具传 require_confirm=False 或 dry_run=True 返回不扣费预演且不得出站
+        p_ext = await server.extract_data(query="贵州茅台最新收盘价", require_confirm=False)
+        assert p_ext["dry_run"] is True and p_ext["charged"] is False and "get_quota_balance" in p_ext["hint"]
+        p_qd = await server.query_data(ids=["30c51cfd8cc2fe09"], start="2026-12-01", end="2026-12-08", dry_run=True)
+        assert p_qd["dry_run"] is True and p_qd["charged"] is False and "get_quota_balance" in p_qd["hint"]
+        p_ask = await server.ask_zhiqiao_agent(query="分析茅台", enable_search=True, require_confirm=False)
+        assert p_ask["dry_run"] is True and p_ask["charged"] is False and "联网搜索" in p_ask["billing_notice"]
         assert calls == []
 
         # 1. get_quota_balance（免费）
@@ -758,14 +758,14 @@ async def test_wave_b_mcp_tools_readonly_and_icir_lifecycle(
     async with make_client(handler) as client:
         monkeypatch.setattr(server, "gateway", lambda: client)
 
-        # 0. run_factor_icir 默认未确认不发请求且提示 5 算力/失败取消扣 0
-        with pytest.raises(ConfirmationRequiredError, match="5 算力"):
-            await server.run_factor_icir(
-                factor_id6="93ef8d17f897e561",
-                start_date="2025-01-01",
-                end_date="2025-06-30",
-                require_confirm=False,
-            )
+        # 0. run_factor_icir dry_run / require_confirm=False 返回不扣费预演，不发任何请求
+        p_icir = await server.run_factor_icir(
+            factor_id6="93ef8d17f897e561",
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+            require_confirm=False,
+        )
+        assert p_icir["dry_run"] is True and p_icir["charged"] is False and "5 算力" in p_icir["billing_notice"]
         assert calls == []
 
         # 1. load_strategy
@@ -1378,12 +1378,12 @@ async def test_ask_zhiqiao_agent_conversation_id_poll_error_and_list_reports(
         monkeypatch.setattr(server, "gateway", lambda: client)
 
         # 1. preview mode: explicit conversation_id echoed; omitted hints auto-generation; invalid rejected
-        with pytest.raises(ConfirmationRequiredError, match="conv_explicit_1"):
-            await server.ask_zhiqiao_agent(
-                query="追问", conversation_id="conv_explicit_1", require_confirm=False
-            )
-        with pytest.raises(ConfirmationRequiredError, match="自动生成"):
-            await server.ask_zhiqiao_agent(query="新问题", require_confirm=False)
+        p_conv1 = await server.ask_zhiqiao_agent(
+            query="追问", conversation_id="conv_explicit_1", require_confirm=False
+        )
+        assert p_conv1["dry_run"] is True and "conv_explicit_1" in p_conv1["billing_notice"]
+        p_conv2 = await server.ask_zhiqiao_agent(query="新问题", dry_run=True)
+        assert p_conv2["dry_run"] is True and "自动生成" in p_conv2["billing_notice"]
         with pytest.raises(ValueError, match="conversation_id"):
             await server.ask_zhiqiao_agent(
                 query="非法", conversation_id="bad id!", require_confirm=False
@@ -1574,4 +1574,592 @@ async def test_mcp_extract_data_status_summary_echoes_actual_date_and_range(
         r4 = await server.extract_data(query="昨日无命中", require_confirm=True)
         assert "无可用数据" in r4["status_summary"]
         assert "数据日期：2026-12-11" in r4["status_summary"]
+
+
+@pytest.mark.asyncio
+async def test_p0_1_agent_payload_whitelist_prevents_250kb_bloat(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    monkeypatch.chdir(tmp_path)
+    huge_blob = "X" * 60_000
+    huge_raw_payload = {
+        "task_id": "tsk_huge_1",
+        "status": "completed",
+        "report_id": "rpt_huge_1",
+        "final_result": "# 投研结论\n\n核心观点明确。\n\n" + ("分析段落。" * 1000),
+        "quota_consumed": {"amount": 12, "search_quota": 2, "search_calls": 1, "remaining": 900},
+        "steps": [{"step": i, "blob": huge_blob} for i in range(3)],
+        "tool_outputs": {"raw": huge_blob},
+        "data_packs": [{"pack": huge_blob}],
+        "raw_cards": [{"raw": huge_blob}],
+        "plan": {"nodes": [huge_blob]},
+        "internal_trace": huge_blob,
+    }
+    assert len(json.dumps(huge_raw_payload, ensure_ascii=False)) >= 250_000
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/zhiqiaoAgent/api/task/create":
+            return httpx.Response(
+                200,
+                json={
+                    "task_id": "tsk_huge_1",
+                    "status": "pending",
+                    "steps": [{"blob": huge_blob}],
+                    "plan": {"raw": huge_blob},
+                },
+            )
+        if path == "/zhiqiaoAgent/api/task/tsk_huge_1/status":
+            return httpx.Response(200, json=huge_raw_payload)
+        if path == "/zhiqiaoAgent/api/reports/rpt_huge_1":
+            return httpx.Response(
+                200,
+                json={
+                    "report_id": "rpt_huge_1",
+                    "final_result": huge_raw_payload["final_result"],
+                    "cards": [],
+                    "raw_cards": [{"raw": huge_blob}],
+                },
+            )
+        if path == "/zhiqiaoAgent/api/reports/rpt_huge_1/pdf":
+            return httpx.Response(200, content=b"%PDF-1.7\ncompact", headers={"Content-Type": "application/pdf"})
+        raise AssertionError(f"unexpected path: {path}")
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        forbidden_keys = ("steps", "tool_outputs", "data_packs", "raw_cards", "plan", "internal_trace")
+
+        # 1. ask_zhiqiao_agent wait=False
+        r_async = await server.ask_zhiqiao_agent(query="测试", require_confirm=True, wait=False)
+        for fk in forbidden_keys:
+            assert fk not in r_async
+        assert len(json.dumps(r_async, ensure_ascii=False)) < 5_000
+
+        # 2. ask_zhiqiao_agent wait=True (default summary preview)
+        r_sum = await server.ask_zhiqiao_agent(query="测试", require_confirm=True, wait=True)
+        for fk in forbidden_keys:
+            assert fk not in r_sum
+        assert r_sum["content_truncated"] is True
+        assert len(json.dumps(r_sum, ensure_ascii=False)) < 12_000
+
+        # 3. ask_zhiqiao_agent wait=True + include_full_text=True + export
+        r_full = await server.ask_zhiqiao_agent(
+            query="测试",
+            require_confirm=True,
+            wait=True,
+            include_full_text=True,
+            export_format="pdf",
+            output_path="out/huge.pdf",
+        )
+        for fk in forbidden_keys:
+            assert fk not in r_full
+        assert r_full["content_truncated"] is False
+        assert len(json.dumps(r_full, ensure_ascii=False)) < 20_000
+
+        # 4. get_agent_task_status summary & full
+        st_sum = await server.get_agent_task_status(task_id="tsk_huge_1", include_full_text=False)
+        st_full = await server.get_agent_task_status(task_id="tsk_huge_1", include_full_text=True)
+        for obj in (st_sum, st_full):
+            for fk in forbidden_keys:
+                assert fk not in obj
+        assert len(json.dumps(st_sum, ensure_ascii=False)) < 12_000
+        assert len(json.dumps(st_full, ensure_ascii=False)) < 20_000
+
+
+@pytest.mark.asyncio
+async def test_p0_2_nested_error_unpack_friendly_codes_cn_dates_and_decimal_unit_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+    from zhiqiao_open_mcp.client import _extract_error_fields, detect_decimal_ratio_unit_note, extract_actual_date_label
+
+    # 1. Nested dict error unwrapping (never raw Python dict repr)
+    c1, m1, _ = _extract_error_fields(
+        400,
+        {"detail": {"code": "outer", "message": {"code": "invalid_date", "message": "起止日期格式错误"}}},
+    )
+    assert c1 == "invalid_date"
+    assert m1 == "起止日期格式错误"
+    assert "{" not in m1
+
+    c2, m2, _ = _extract_error_fields(
+        400,
+        {"statusCode": 400, "data": {"error": {"code": "DATE_RANGE_TOO_LARGE", "message": {"detail": ""}}}},
+    )
+    assert c2 == "DATE_RANGE_TOO_LARGE"
+    assert "30 天" in m2 and "{" not in m2
+
+    c3, m3, _ = _extract_error_fields(400, {"statusCode": 400, "data": {"error": "invalid_date"}})
+    assert c3 == "invalid_date"
+    assert "YYYY-MM-DD" in m3
+
+    c4, m4, _ = _extract_error_fields(403, {"statusCode": 403, "data": {"error": "scope_denied"}})
+    assert c4 == "scope_denied"
+    assert "权限不足" in m4 and "Scope" in m4
+
+    # 2. Chinese date keys & row scanning override stale top-level as_of_date
+    cn_payload = {
+        "as_of_date": "2026-12-14",
+        "groups": [
+            {
+                "results": [
+                    {"代码": "600519.SH", "日期": "2026-12-08", "涨跌幅": 0.025},
+                    {"代码": "600519.SH", "交易日期": "2026-12-11", "涨跌幅": 0.1},
+                ]
+            }
+        ],
+    }
+    assert extract_actual_date_label(cn_payload) == "数据区间：2026-12-08 ~ 2026-12-11"
+    assert extract_actual_date_label({"rows": [{"数据日期": "2026-12-10"}]}) == "数据日期：2026-12-10"
+
+    # 3. Decimal ratio unit note without mutating raw numeric values
+    note = detect_decimal_ratio_unit_note(cn_payload)
+    assert note is not None and "涨跌幅" in note and "0.1 = 10%" in note
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/zhiqiaoAgent/api/data/extract":
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {**cn_payload, "task_id": "ext_cn", "meta": {"quota_charged": 1}}},
+            )
+        raise AssertionError(request.url.path)
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+        res = await server.extract_data(query="茅台近4日涨跌幅", require_confirm=True)
+        assert "数据区间：2026-12-08 ~ 2026-12-11" in res["status_summary"]
+        assert "2026-12-14" not in res["status_summary"]
+        assert "unit_note" in res and "0.1 = 10%" in res["unit_note"]
+        assert res["groups"][0]["results"][1]["涨跌幅"] == 0.1
+
+
+@pytest.mark.asyncio
+async def test_p1_1_catalog_rerank_microscopic_and_macro_query_example(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    responses = iter([
+        {
+            "statusCode": 200,
+            "data": {
+                "items": [
+                    {"id6": "macro_silver_001", "name": "白银延期收盘价", "stype": "macroscopic"},
+                    {"id6": "macro_cmb_000002", "name": "招银PBROE-收盘价", "stype": "macroscopic"},
+                    {"id6": "30c51cfd8cc2fe09", "name": "收盘价(不复权)", "stype": "microscopic"},
+                ]
+            },
+        },
+        {
+            "statusCode": 200,
+            "data": {
+                "items": [
+                    {"id6": "macro_cpi_000001", "name": "中国CPI同比", "stype": "macroscopic"},
+                ]
+            },
+        },
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/quant/data/catalog/"
+        return httpx.Response(200, json=next(responses))
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        # 1. A-share keyword elevates microscopic above silver/macroscopic
+        r1 = await server.list_data_catalog(keyword="收盘价", limit=10)
+        assert r1["items"][0]["id6"] == "30c51cfd8cc2fe09"
+        assert "30c51cfd8cc2fe09" in r1["query_example"]
+        assert "codes=['600519.SH']" in r1["query_example"]
+
+        # 2. Pure macroscopic result must NEVER inject codes=['600519.SH']
+        r2 = await server.list_data_catalog(keyword="CPI", stype="macroscopic", limit=10)
+        assert "macro_cpi_000001" in r2["query_example"]
+        assert "600519.SH" not in r2["query_example"]
+        assert "codes=" not in r2["query_example"]
+
+
+@pytest.mark.asyncio
+async def test_p1_3_backtest_nested_metrics_icir_null_billing_and_stop_refund_notice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/quant/backtest/history/detail/":
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": 200,
+                    "data": {
+                        "task_id": "bt_nested_1",
+                        "output": {
+                            "summary": {
+                                "总收益率": "38.5%",
+                                "年化收益率": "18.2%",
+                                "最大回撤": "-9.4%",
+                                "夏普比率": 1.95,
+                                "胜率": "62.0%",
+                            },
+                            "daily_nav": [1.0 + i * 0.001 for i in range(120)],
+                        },
+                    },
+                },
+            )
+        if path == "/quant/calIcr/":
+            return httpx.Response(
+                200,
+                json={
+                    "msg": True,
+                    "data": {
+                        "status": "done",
+                        "task_id": "icir_null_bill",
+                        "summary": {"ic_mean": 0.04, "ir": 0.72, "ic_positive_prob": 0.61, "long_short_return": 0.08},
+                    },
+                },
+            )
+        if path == "/quant/calIcr/stop/":
+            return httpx.Response(200, json={"msg": True, "data": {"cancelled": True}})
+        raise AssertionError(path)
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        bt = await server.get_backtest_detail(task_id="bt_nested_1", detail_level="summary")
+        assert bt["metrics_summary"]["total_return"] == "38.5%"
+        assert bt["metrics_summary"]["annual_return"] == "18.2%"
+        assert bt["metrics_summary"]["max_drawdown"] == "-9.4%"
+        assert bt["metrics_summary"]["sharpe"] == 1.95
+        assert bt["metrics_summary"]["win_rate"] == "62.0%"
+        assert "N/A" not in bt["status_summary"]
+        assert "38.5%" in bt["status_summary"] and "1.95" in bt["status_summary"]
+
+        icir = await server.run_factor_icir(
+            factor_id6="93ef8d17f897e561",
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+            require_confirm=True,
+        )
+        assert "total_quota" not in icir["billing_summary"]
+        assert "get_quota_balance" in icir["billing_summary"].get("note", "")
+        assert "get_quota_balance" in icir["status_summary"]
+
+        stopped = await server.stop_factor_icir(task_id="icir_null_bill")
+        assert "停止" in stopped["status_summary"] and "已受理" in stopped["status_summary"]
+        assert "异步退回" in stopped["status_summary"] and "get_quota_balance" in stopped["status_summary"]
+
+
+@pytest.mark.asyncio
+async def test_p2_1_polish_mcp_tool_hint_summaries_token_strip_and_idempotent_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/quant/data/query/":
+            body = json.loads(request.content.decode("utf-8"))
+            if body["ids"] == ["bad_close"]:
+                return httpx.Response(
+                    200,
+                    json={"statusCode": 200, "data": {"rows": [], "failed": [{"id": "bad_close"}], "quota_cost": 0}},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": 200,
+                    "data": {
+                        "columns": ["id", "name", "date", "code", "value"],
+                        "rows": [["30c51cfd8cc2fe09", "收盘价", "2026-12-11", "600519", 1500.0]],
+                        "quota_cost": 2,
+                        "idempotent_replayed": True,
+                    },
+                },
+            )
+        if path == "/quant/listStrategiesBySession/":
+            return httpx.Response(200, json={"statusCode": 200, "data": {"result": [{"id501": "s1"}, {"id501": "s2"}]}})
+        if path == "/zhiqiaoAgent/api/task/ext_pg_1/extract_detail":
+            return httpx.Response(200, json={"rows": [{"code": "600519"}], "total_rows": 25})
+        if path == "/quant/loadStrategy/":
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": 200,
+                    "data": {
+                        "id501": "s_tok",
+                        "name": "安全策略",
+                        "token": "internal_secret_tok_1",
+                        "config": {"access_token": "internal_secret_tok_2", "nested": [{"token": "internal_secret_tok_3"}]},
+                    },
+                },
+            )
+        raise AssertionError(path)
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        # 1. MCP error hint uses list_data_catalog(keyword=...)
+        bad_q = await server.query_data(ids=["bad_close"], start="2026-12-10", end="2026-12-11", require_confirm=True)
+        assert "list_data_catalog(keyword='收盘价')" in bad_q["status_summary"]
+        assert "list-catalog --keyword" not in bad_q["status_summary"]
+
+        # 2. Idempotent replay annotation
+        rep_q = await server.query_data(
+            ids=["30c51cfd8cc2fe09"], start="2026-12-11", end="2026-12-11", codes=["600519.SH"], require_confirm=True
+        )
+        assert "幂等重放，未重复扣费" in rep_q["status_summary"]
+        assert rep_q["billing_summary"]["idempotent_replayed"] is True
+
+        # 3. list_strategies & get_extract_detail have status_summary
+        ls = await server.list_strategies()
+        assert "2 条策略" in ls["status_summary"]
+        ed = await server.get_extract_detail(task_id="ext_pg_1", page=2)
+        assert "第 2 页" in ed["status_summary"] and "共 25 行" in ed["status_summary"]
+
+        # 4. slim_strategy_detail strips token in both summary and full
+        st_sum = await server.load_strategy(id501="s_tok", detail_level="summary")
+        st_full = await server.load_strategy(id501="s_tok", detail_level="full")
+        assert "internal_secret_tok" not in json.dumps(st_sum, ensure_ascii=False)
+        assert "internal_secret_tok" not in json.dumps(st_full, ensure_ascii=False)
+        assert "token" not in st_full and "access_token" not in st_full["config"]
+
+
+@pytest.mark.asyncio
+async def test_p1_extra_pagination_missing_codes_and_icir_status_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    icir_statuses = iter([
+        {"status": "expired"},
+        {"status": "not_found"},
+        {"status": ""},
+        {"status": "running"},
+    ])
+    extract_responses = iter([
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_120",
+                "extract_id": "ext_120",
+                "truncated": True,
+                "groups": [{"total_rows": 120, "returned_rows": 100, "results": [{"code": "600519"}] * 100}],
+                "meta": {"quota_charged": 2},
+            },
+        },
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_miss_bj",
+                "extract_id": "ext_miss_bj",
+                "requested_code_count": 16,
+                "returned_code_count": 14,
+                "missing_codes": ["830799.BJ", "920001.BJ"],
+                "groups": [{"results": [{"code": f"6000{i:02d}.SH"} for i in range(14)]}],
+                "meta": {"quota_charged": 2},
+            },
+        },
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/zhiqiaoAgent/api/data/extract":
+            return httpx.Response(200, json=next(extract_responses))
+        if path == "/quant/data/query/":
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": 200,
+                    "data": {
+                        "columns": ["id", "name", "date", "code", "value"],
+                        "rows": [
+                            ["30c51cfd8cc2fe09", "收盘价", "2026-12-11", f"6000{i:02d}", 10.0 + i]
+                            for i in range(14)
+                        ],
+                        "quota_cost": 2,
+                    },
+                },
+            )
+        if path == "/quant/calIcr/progress/":
+            return httpx.Response(200, json={"msg": True, "data": next(icir_statuses)})
+        raise AssertionError(path)
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        # P1-追加1: 120 rows showing first 100 must NOT say 部分完成
+        r_page = await server.extract_data(query="全市场筛选", require_confirm=True)
+        assert "部分完成" not in r_page["status_summary"]
+        assert "已完成：共 120 条，当前展示前 100 条" in r_page["status_summary"]
+        assert "get_extract_detail" in r_page["status_summary"]
+        assert "剩余 20 条" in r_page["status_summary"]
+
+        # P1-追加2 (extract_data): missing_codes must NEVER say 完整完成
+        r_ext_miss = await server.extract_data(query="查询16只含北交所", require_confirm=True)
+        assert "完整完成" not in r_ext_miss["status_summary"]
+        assert "请求 16 只、返回 14 只、缺失：[830799.BJ, 920001.BJ]" in r_ext_miss["status_summary"]
+        assert "北交所" in r_ext_miss["status_summary"]
+
+        # P1-追加2 (query_data): 16 requested, 14 returned -> missing 2 BJ codes
+        codes_16 = [f"6000{i:02d}.SH" for i in range(14)] + ["830799.BJ", "920001.BJ"]
+        r_q_miss = await server.query_data(
+            ids=["30c51cfd8cc2fe09"],
+            start="2026-12-11",
+            end="2026-12-11",
+            codes=codes_16,
+            require_confirm=True,
+        )
+        assert "完整完成" not in r_q_miss["status_summary"]
+        assert "请求 16 只、返回 14 只、缺失：[830799.BJ, 920001.BJ]" in r_q_miss["status_summary"]
+        assert "北交所" in r_q_miss["status_summary"]
+
+        # P1-追加3: IC/IR expired / not_found / empty status (no blind 'running' fallback)
+        p_exp = await server.get_factor_icir_progress(task_id="t_exp")
+        assert "已过期" in p_exp["status_summary"]
+        p_nf = await server.get_factor_icir_progress(task_id="t_nf")
+        assert "不存在" in p_nf["status_summary"]
+        p_empty = await server.get_factor_icir_progress(task_id="t_empty")
+        assert "状态未知" in p_empty["status_summary"] and "running" not in p_empty["status_summary"]
+        p_run = await server.get_factor_icir_progress(task_id="t_run")
+        assert "执行中" in p_run["status_summary"] and "running" in p_run["status_summary"]
+
+
+@pytest.mark.asyncio
+async def test_dx_direct_execution_matrix_and_dry_run_backward_compat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    called_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called_paths.append(request.url.path)
+        if request.url.path == "/zhiqiaoAgent/api/data/extract":
+            return httpx.Response(200, json={"code": 0, "data": {"task_id": "e1", "groups": [{"results": [{"code": "600519.SH", "name": "贵州茅台", "close": 1500.0}]}], "meta": {"quota_charged": 1}}})
+        if request.url.path == "/quant/data/query/":
+            return httpx.Response(200, json={"statusCode": 200, "data": {"columns": ["id", "name", "date", "code", "value"], "rows": [["30c51cfd8cc2fe09", "收盘价", "2026-12-11", "600519", 1500.0]], "quota_cost": 2}})
+        if request.url.path == "/zhiqiaoAgent/api/task/create":
+            return httpx.Response(202, json={"task_id": "t_dx_1", "status": "pending"})
+        if request.url.path == "/quant/calIcr/":
+            return httpx.Response(202, json={"msg": True, "data": {"task_id": "icir_dx_1", "status": "queued"}})
+        raise AssertionError(request.url.path)
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        # dry_run=True (even with require_confirm=True) and require_confirm=False MUST NOT call HTTP
+        for res in (
+            await server.extract_data(query="茅台", dry_run=True),
+            await server.extract_data(query="茅台", dry_run=True, require_confirm=True),
+            await server.extract_data(query="茅台", require_confirm=False),
+            await server.query_data(ids=["30c51cfd8cc2fe09"], start="2026-12-10", end="2026-12-11", dry_run=True),
+            await server.ask_zhiqiao_agent(query="快查", dry_run=True),
+            await server.run_factor_icir(factor_id6="93ef8d17f897e561", start_date="2025-01-01", end_date="2025-06-30", dry_run=True),
+        ):
+            assert res["dry_run"] is True and res["charged"] is False
+        assert called_paths == []
+
+        # Omitted confirm & require_confirm=True both execute directly
+        r1 = await server.extract_data(query="茅台")
+        assert r1["task_id"] == "e1"
+        r2 = await server.query_data(ids=["30c51cfd8cc2fe09"], start="2026-12-10", end="2026-12-11")
+        assert len(r2["rows"]) == 1
+        r3 = await server.ask_zhiqiao_agent(query="快查", wait=False)
+        assert r3["task_id"] == "t_dx_1"
+        r4 = await server.run_factor_icir(factor_id6="93ef8d17f897e561", start_date="2025-01-01", end_date="2025-06-30", wait=False)
+        assert r4["task_id"] == "icir_dx_1"
+        r5 = await server.extract_data(query="茅台", require_confirm=True)
+        assert r5["task_id"] == "e1"
+        assert len(called_paths) == 5
+
+
+@pytest.mark.asyncio
+async def test_query_data_code_names_enrichment_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    mode = {"case": "top_level"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if mode["case"] == "top_level":
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": 200,
+                    "code_names": {"600519": "贵州茅台", "000858.SZ": "五粮液"},
+                    "data": {
+                        "columns": ["id", "name", "date", "code", "value"],
+                        "rows": [
+                            ["30c51cfd8cc2fe09", "收盘价", "2026-12-11", "600519.SH", 1500.0],
+                            ["30c51cfd8cc2fe09", "收盘价", "2026-12-11", "000858", 130.0],
+                        ],
+                        "quota_cost": 2,
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "statusCode": 200,
+                "data": {
+                    "columns": ["id", "name", "date", "code", "value"],
+                    "rows": [["30c51cfd8cc2fe09", "收盘价", "2026-12-11", "600519.SH", 1500.0]],
+                    "quota_cost": 2,
+                },
+            },
+        )
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        res = await server.query_data(
+            ids=["30c51cfd8cc2fe09"], start="2026-12-11", end="2026-12-11", codes=["600519.SH", "000858.SZ"]
+        )
+        assert "600519.SH（贵州茅台）" in res["status_summary"]
+        assert "000858（五粮液）" in res["status_summary"]
+        assert res["columns"] == ["id", "name", "date", "code", "stock_name", "value"]
+        assert res["rows"][0][4] == "贵州茅台"
+        assert res["rows"][1][4] == "五粮液"
+        assert res["stocks"] == [
+            {"code": "600519.SH", "name": "贵州茅台"},
+            {"code": "000858", "name": "五粮液"},
+        ]
+
+        mode["case"] = "fallback"
+        res_fb = await server.query_data(
+            ids=["30c51cfd8cc2fe09"], start="2026-12-11", end="2026-12-11", codes=["600519.SH"]
+        )
+        assert res_fb["columns"] == ["id", "name", "date", "code", "value"]
+        assert "stocks" not in res_fb
+        assert "完整完成" in res_fb["status_summary"]
+
+
+@pytest.mark.asyncio
+async def test_402_quota_insufficient_guidance_in_mcp_client() -> None:
+    from zhiqiao_open_mcp.client import QUOTA_INSUFFICIENT_GUIDANCE
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/test/402":
+            return httpx.Response(402, json={"code": "quota_insufficient", "message": "余额不足"})
+        return httpx.Response(400, json={"code": 4001, "quota_code": 4001, "message": "quota_insufficient"})
+
+    async with make_client(handler) as client:
+        with pytest.raises(ApiError) as exc1:
+            await client.request("POST", "/test/402", json={})
+        assert exc1.value.category == "quota_insufficient"
+        assert QUOTA_INSUFFICIENT_GUIDANCE in exc1.value.message
+
+        with pytest.raises(ApiError) as exc2:
+            await client.request("POST", "/test/4001", json={})
+        assert exc2.value.category == "quota_insufficient"
+        assert QUOTA_INSUFFICIENT_GUIDANCE in exc2.value.message
+
+
 

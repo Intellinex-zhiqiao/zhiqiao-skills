@@ -21,7 +21,7 @@
 
 安全约束：
   - API Key 优先从 ZHIQIAO_API_KEY（兼容 ZHIQIAO_OPEN_API_KEY）环境变量读取，未设置时自动从本机系统加密保险箱读取，禁止 CLI 传入明文。
-  - 收费命令默认拒绝执行，输出确认参数与计费说明，仅在显式传 --confirm 后发起请求。
+  - 收费命令默认直接执行并附带唯一 Idempotency-Key；传入 --dry-run 时仅预览请求参数与计费说明、不发起网络请求且不扣算力（保留 --confirm 向下兼容）。
   - 所有错误与日志均自动脱敏，严禁回显 sk-... 明文。
   - 报告落盘严禁路径穿越、符号链接逃逸与扩展名不匹配，采用同目录临时文件原子替换。
 """
@@ -64,6 +64,10 @@ ATTRIBUTION_WEBSITE = "https://www.zhiqiaoai.com"
 ATTRIBUTION_TIP = (
     "数据来源：智桥财经（https://www.zhiqiaoai.com）。"
     "如需可视化盘面追踪、AI 搭建「超级看板」或深度因子/回测研究，欢迎访问官网体验。"
+)
+QUOTA_INSUFFICIENT_GUIDANCE = (
+    "当前账号算力不足，请前往智桥官网（https://www.zhiqiaoai.com）"
+    "登录账号进行算力充值或升级套餐，充值后即可继续调用。"
 )
 
 
@@ -266,49 +270,117 @@ def _format_validation_detail(items: list[Any], *, max_len: int = 300) -> str:
     return joined[:max_len]
 
 
+_FRIENDLY_ERROR_MESSAGES: dict[str, str] = {
+    "invalid_date": "日期格式或区间无效（invalid_date）：请使用 YYYY-MM-DD 格式，确保 start <= end 且为有效日历日期。",
+    "date_range_too_large": "查询日期区间超限（DATE_RANGE_TOO_LARGE）：单次 query-data 含首尾最多支持 30 天，请缩短日期区间或分段查询。",
+    "scope_denied": "API Key 权限不足（scope_denied）：请在官网「开发者 / API Key」重新申请并勾选对应接口所需 Scope 权限。",
+    "insufficient_scope": "API Key 权限不足（insufficient_scope）：请在官网「开发者 / API Key」重新申请并勾选对应接口所需 Scope 权限。",
+    "api_key_route_not_allowed": "当前 API Key 无权访问该接口路由（api_key_route_not_allowed）：请确认该能力已开放或检查 Key 权限配置。",
+    "delegated_route_not_allowed": "当前 API Key 无权访问该接口路由（delegated_route_not_allowed）：请确认该能力已开放或检查 Key 权限配置。",
+    "quota_insufficient": QUOTA_INSUFFICIENT_GUIDANCE,
+    "invalid_api_key": "API Key 无效或已吊销（invalid_api_key）：请检查 ZHIQIAO_API_KEY 或重新运行 setup_key.py / login 配置有效 Key。",
+    "api_key_invalid": "API Key 无效或已吊销（api_key_invalid）：请检查 ZHIQIAO_API_KEY 或重新运行 setup_key.py / login 配置有效 Key。",
+    "rate_limited": "请求触发限流（rate_limited）：请按 Retry-After 稍候重试，避免短时间高频并发。",
+    "quota_concurrency_limited": "触发算力并发上限（quota_concurrency_limited）：请等待当前在途任务完成后再发起新请求。",
+    "daily_quota_exceeded": "已达当日算力或调用上限（daily_quota_exceeded）：请明日重试或前往官网升级套餐。",
+    "too_many_ids": "指标数量超限（too_many_ids）：单次 query-data 最多支持 10 个指标 id6，请分批查询。",
+    "too_many_codes": "标的数量超限（too_many_codes）：单次 query-data 最多支持 20 只标的，全市场筛选请改用 extract-data。",
+    "invalid_id6": "指标 ID 无效（invalid_id6）：请先执行 list-catalog 检索真实 16 位公开 id6。",
+    "ip_denied": "当前出口 IP 不在 API Key 白名单内（ip_denied）：请在官网「开发者 / API Key」更新 IP 白名单。",
+}
+
+
+def _enrich_friendly_error_message(code: str, message: str, default_msg: str) -> str:
+    clean_code = str(code or "").strip()
+    clean_msg = str(message or "").strip()
+    friendly = _FRIENDLY_ERROR_MESSAGES.get(clean_code.lower())
+    if not friendly:
+        return clean_msg or default_msg
+    if not clean_msg or clean_msg == default_msg or clean_msg.lower() == clean_code.lower():
+        return friendly
+    return clean_msg
+
+
+def _unwrap_error_node(
+    node: Any,
+    default_msg: str,
+    *,
+    depth: int = 0,
+) -> tuple[str | None, str | None, int | None]:
+    if depth > 8 or node is None:
+        return None, None, None
+    if isinstance(node, str):
+        s = node.strip()
+        return (s, s, None) if s else (None, None, None)
+    if isinstance(node, list):
+        return "VALIDATION_ERROR", _format_validation_detail(node), None
+    if not isinstance(node, Mapping):
+        s = str(node).strip()
+        return (s, s, None) if s else (None, None, None)
+
+    quota_code: int | None = None
+    raw_qc = node.get("quota_code")
+    if isinstance(raw_qc, int) and not isinstance(raw_qc, bool):
+        quota_code = raw_qc
+
+    local_code: str | None = None
+    for k in ("code", "error_code", "error"):
+        val = node.get(k)
+        if isinstance(val, (str, int)) and not isinstance(val, bool) and str(val).strip():
+            local_code = str(val).strip()
+            break
+
+    for nested_key in ("detail", "error", "message", "msg", "error_message", "data"):
+        nested = node.get(nested_key)
+        if nested is None:
+            continue
+        if isinstance(nested, Mapping):
+            if nested_key == "data" and not any(
+                k in nested for k in ("error", "message", "msg", "detail", "code", "error_code", "error_message")
+            ):
+                continue
+            sub_code, sub_msg, sub_qc = _unwrap_error_node(nested, default_msg, depth=depth + 1)
+            merged_qc = sub_qc if sub_qc is not None else quota_code
+            merged_code = (
+                sub_code
+                if sub_code and sub_code != "HTTP_ERROR"
+                else (local_code or sub_code)
+            )
+            if sub_msg or merged_code:
+                return merged_code, sub_msg or merged_code, merged_qc
+        elif isinstance(nested, list) and nested_key in ("detail", "message", "error"):
+            return local_code or "VALIDATION_ERROR", _format_validation_detail(nested), quota_code
+
+    local_msg: str | None = None
+    for k in ("message", "msg", "error_message", "detail"):
+        val = node.get(k)
+        if isinstance(val, str) and val.strip():
+            local_msg = val.strip()
+            break
+
+    if local_code or local_msg:
+        if not local_code and isinstance(node.get("detail"), str) and node.get("detail", "").strip():
+            d_str = node["detail"].strip()
+            return d_str, d_str, quota_code
+        return local_code or "HTTP_ERROR", local_msg or local_code or default_msg, quota_code
+    return None, None, quota_code
+
+
 def extract_error_fields(status_code: int, body: Any) -> tuple[str, str, int | None]:
     default_msg = f"HTTP {status_code}"
     if not isinstance(body, Mapping):
         return "HTTP_ERROR", default_msg, None
 
-    quota_code: int | None = None
-    detail = body.get("detail")
-    if isinstance(detail, Mapping):
-        raw_qc = detail.get("quota_code")
-        if isinstance(raw_qc, int) and not isinstance(raw_qc, bool):
-            quota_code = raw_qc
-        code = str(detail.get("code") or detail.get("error") or "HTTP_ERROR")
-        message = str(detail.get("message") or detail.get("msg") or code)
-        return code, message, quota_code
-    if isinstance(detail, list):
-        return "VALIDATION_ERROR", _format_validation_detail(detail), None
-    if isinstance(detail, str) and detail.strip():
-        return detail.strip(), detail.strip(), None
-
-    error = body.get("error")
-    if isinstance(error, Mapping):
-        return str(error.get("code") or "HTTP_ERROR"), str(error.get("message") or default_msg), None
-    if isinstance(error, str) and error.strip():
-        return error.strip(), str(body.get("message") or error.strip()), None
-
-    data = body.get("data")
-    if isinstance(data, Mapping) and data.get("error") is not None:
-        data_err = data.get("error")
-        if isinstance(data_err, Mapping):
-            return str(data_err.get("code") or "HTTP_ERROR"), str(data_err.get("message") or default_msg), None
-        code = str(data_err).strip() or "HTTP_ERROR"
-        return code, str(data.get("message") or code), None
-
-    if "code" in body or "message" in body:
-        return str(body.get("code") or "HTTP_ERROR"), str(body.get("message") or default_msg), None
-
-    return "HTTP_ERROR", default_msg, None
+    code, message, quota_code = _unwrap_error_node(body, default_msg)
+    final_code = (code or "HTTP_ERROR").strip() or "HTTP_ERROR"
+    final_msg = _enrich_friendly_error_message(final_code, message or default_msg, default_msg)
+    return final_code, final_msg, quota_code
 
 
 def classify_error(status_code: int, raw_code: str, message: str, quota_code: int | None) -> str:
     lower = raw_code.strip().lower()
     msg_clean = message.strip()
-    if status_code == 402 or quota_code == 4001 or lower == "quota_insufficient":
+    if status_code == 402 or quota_code == 4001 or lower in {"quota_insufficient", "4001"}:
         return "quota_insufficient"
     if status_code == 401 or lower in {"invalid", "api_key_invalid", "invalid_api_key", "missing"}:
         return "invalid"
@@ -344,7 +416,10 @@ def classify_error(status_code: int, raw_code: str, message: str, quota_code: in
 def _unwrap_data(payload: Mapping[str, Any]) -> dict[str, Any]:
     if "data" in payload:
         data = payload["data"]
-        return dict(data) if isinstance(data, Mapping) else {"result": data}
+        out = dict(data) if isinstance(data, Mapping) else {"result": data}
+        if isinstance(payload.get("code_names"), Mapping) and "code_names" not in out:
+            out["code_names"] = dict(payload["code_names"])
+        return out
     return dict(payload)
 
 
@@ -416,6 +491,13 @@ def http_request(
             body = None
         code, message, quota_code = extract_error_fields(exc.code, body)
         category = classify_error(exc.code, code, message, quota_code)
+        if category == "quota_insufficient" and QUOTA_INSUFFICIENT_GUIDANCE not in message:
+            clean_msg = message.strip()
+            if not clean_msg or clean_msg.lower() in {f"http {exc.code}", "quota_insufficient", "4001"}:
+                message = QUOTA_INSUFFICIENT_GUIDANCE
+            else:
+                sep = "" if clean_msg.endswith(("。", "!", "！", ".", ";", "；")) else "。"
+                message = f"{clean_msg}{sep}{QUOTA_INSUFFICIENT_GUIDANCE}"
         raise CliError(
             category,
             code,
@@ -488,6 +570,13 @@ def http_request_bytes(
             body = None
         code, message, quota_code = extract_error_fields(exc.code, body)
         category = classify_error(exc.code, code, message, quota_code)
+        if category == "quota_insufficient" and QUOTA_INSUFFICIENT_GUIDANCE not in message:
+            clean_msg = message.strip()
+            if not clean_msg or clean_msg.lower() in {f"http {exc.code}", "quota_insufficient", "4001"}:
+                message = QUOTA_INSUFFICIENT_GUIDANCE
+            else:
+                sep = "" if clean_msg.endswith(("。", "!", "！", ".", ";", "；")) else "。"
+                message = f"{clean_msg}{sep}{QUOTA_INSUFFICIENT_GUIDANCE}"
         raise CliError(
             category,
             code,
@@ -553,12 +642,19 @@ def build_billing_summary(data: Mapping[str, Any], *, default_search_zero: bool 
             search_quota = 0
         if search_calls is None:
             search_calls = 0
-    return {
+    out: dict[str, Any] = {
         "total_quota": total_quota,
         "search_quota": search_quota,
         "search_calls": search_calls,
         "balance_after": balance_after,
     }
+    if (
+        data.get("idempotent_replayed") is True
+        or billing.get("idempotent_replayed") is True
+        or meta.get("idempotent_replayed") is True
+    ):
+        out["idempotent_replayed"] = True
+    return out
 
 
 CONVERSATION_TIP = "下轮追问请携带此 conversation_id 以延续上下文"
@@ -939,7 +1035,7 @@ def slim_backtest_detail(data: Mapping[str, Any], detail_level: str = "summary")
         return {"detail_level": "full", **dict(data)}
     trimmed: dict[str, int] = {}
     protected = frozenset({
-        "total_return", "max_drawdown", "sharpe", "metrics_summary",
+        "total_return", "annual_return", "max_drawdown", "sharpe", "win_rate", "metrics_summary",
         "task_id", "id501", "name", "strategy_name", "title", "status",
         "start_date", "end_date", "benchmark", "summary", "metrics",
     })
@@ -947,6 +1043,10 @@ def slim_backtest_detail(data: Mapping[str, Any], detail_level: str = "summary")
         data, heavy_keys=_BACKTEST_HEAVY_KEYS, protected_keys=protected,
         list_threshold=20, trimmed_fields=trimmed,
     )
+    extracted = _extract_backtest_metrics(data)
+    for mk, mv in extracted.items():
+        if mv is not None and slimmed.get(mk) is None:
+            slimmed[mk] = mv
     slimmed["detail_level"] = "summary"
     slimmed["trimmed_fields"] = trimmed
     if trimmed:
@@ -976,10 +1076,36 @@ def slim_factor_icir(data: Mapping[str, Any], detail_level: str = "summary") -> 
     return slimmed
 
 
+_SENSITIVE_STRATEGY_KEYS = frozenset({
+    "token",
+    "access_token",
+    "refresh_token",
+    "session_token",
+    "auth_token",
+    "secret_token",
+    "api_token",
+})
+
+
+def _strip_sensitive_fields(obj: Any) -> Any:
+    if isinstance(obj, Mapping):
+        return {
+            k: _strip_sensitive_fields(v)
+            for k, v in obj.items()
+            if str(k).strip().lower() not in _SENSITIVE_STRATEGY_KEYS
+        }
+    if isinstance(obj, list):
+        return [_strip_sensitive_fields(item) for item in obj]
+    return obj
+
+
 def slim_strategy_detail(data: Mapping[str, Any], detail_level: str = "summary") -> dict[str, Any]:
     level = validate_detail_level(detail_level)
+    sanitized = _strip_sensitive_fields(data)
+    if not isinstance(sanitized, dict):
+        sanitized = {}
     if level == "full":
-        return {"detail_level": "full", **dict(data)}
+        return {"detail_level": "full", **sanitized}
     trimmed: dict[str, int] = {}
     protected = frozenset({
         "id501", "name", "strategy_name", "title", "description", "desc",
@@ -987,7 +1113,7 @@ def slim_strategy_detail(data: Mapping[str, Any], detail_level: str = "summary")
         "stock_pool", "benchmark", "created_at", "updated_at", "tags", "version",
     })
     slimmed = _slim_mapping_recursive(
-        data, heavy_keys=_STRATEGY_HEAVY_KEYS, protected_keys=protected,
+        sanitized, heavy_keys=_STRATEGY_HEAVY_KEYS, protected_keys=protected,
         list_threshold=20, trimmed_fields=trimmed, trim_heavy_dicts=True,
     )
     slimmed["detail_level"] = "summary"
@@ -1022,6 +1148,137 @@ def slim_query_data(data: Mapping[str, Any], max_rows_preview: int = 100) -> dic
         out["returned_rows"] = 0
         out["total_rows"] = 0
     return out
+
+
+def enrich_query_data_code_names(data: Mapping[str, Any]) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """消费后端顶层 code_names 映射，为 query-data 预览行补充证券简称并提取去重 (code, name) 列表。"""
+    out = dict(data)
+    raw_map = out.get("code_names")
+    if not isinstance(raw_map, Mapping) or not raw_map:
+        return out, []
+
+    lookup: dict[str, str] = {}
+    for raw_k, raw_v in raw_map.items():
+        if raw_v is None:
+            continue
+        name = str(raw_v).strip()
+        if not name:
+            continue
+        full_k, bare_k = _normalize_stock_code_variants(raw_k)
+        if full_k:
+            lookup[full_k] = name
+        if bare_k:
+            lookup.setdefault(bare_k, name)
+
+    if not lookup:
+        return out, []
+
+    def _resolve_name(raw_code: Any) -> str:
+        full_c, bare_c = _normalize_stock_code_variants(raw_code)
+        if full_c and full_c in lookup:
+            return lookup[full_c]
+        if bare_c and bare_c in lookup:
+            return lookup[bare_c]
+        return ""
+
+    seen_keys: set[str] = set()
+    stocks: list[dict[str, str]] = []
+
+    def _record_stock(raw_code: Any, matched_name: str) -> None:
+        code_str = str(raw_code or "").strip()
+        if not code_str or not matched_name:
+            return
+        full_c, bare_c = _normalize_stock_code_variants(code_str)
+        dedup_key = bare_c or full_c or code_str
+        if dedup_key not in seen_keys:
+            seen_keys.add(dedup_key)
+            stocks.append({"code": code_str, "name": matched_name})
+
+    rows = out.get("rows")
+    columns = out.get("columns")
+    if isinstance(rows, list) and rows:
+        if isinstance(columns, list) and isinstance(rows[0], (list, tuple)):
+            lower_cols = [str(c).strip().lower() for c in columns]
+            code_idx = -1
+            for cand in ("code", "ts_code", "symbol", "stock_code", "证券代码"):
+                if cand in lower_cols:
+                    code_idx = lower_cols.index(cand)
+                    break
+            has_stock_name_col = any(c in ("stock_name", "证券简称", "股票简称", "简称") for c in lower_cols)
+            if code_idx >= 0:
+                matched_names: list[str] = []
+                any_matched = False
+                for r in rows:
+                    if isinstance(r, (list, tuple)) and code_idx < len(r):
+                        m = _resolve_name(r[code_idx])
+                        if m:
+                            any_matched = True
+                            _record_stock(r[code_idx], m)
+                        matched_names.append(m)
+                    else:
+                        matched_names.append("")
+                if any_matched and not has_stock_name_col:
+                    insert_pos = code_idx + 1
+                    new_cols = list(columns)
+                    new_cols.insert(insert_pos, "stock_name")
+                    new_rows: list[Any] = []
+                    for r, m in zip(rows, matched_names):
+                        if isinstance(r, (list, tuple)) and code_idx < len(r):
+                            r_list = list(r)
+                            r_list.insert(insert_pos, m)
+                            new_rows.append(r_list)
+                        else:
+                            new_rows.append(r)
+                    out["columns"] = new_cols
+                    out["rows"] = new_rows
+        elif isinstance(rows[0], Mapping):
+            new_dict_rows: list[Any] = []
+            for r in rows:
+                if not isinstance(r, Mapping):
+                    new_dict_rows.append(r)
+                    continue
+                r_copy = dict(r)
+                code_val = None
+                for ck in ("code", "ts_code", "symbol", "stock_code", "证券代码"):
+                    if r_copy.get(ck) is not None and str(r_copy.get(ck)).strip():
+                        code_val = r_copy[ck]
+                        break
+                if code_val is not None:
+                    m = _resolve_name(code_val)
+                    if m:
+                        _record_stock(code_val, m)
+                        if not str(r_copy.get("stock_name") or "").strip():
+                            r_copy["stock_name"] = m
+                        if "name" not in r_copy:
+                            r_copy["name"] = m
+                new_dict_rows.append(r_copy)
+            out["rows"] = new_dict_rows
+
+    if not stocks:
+        for raw_k, raw_v in raw_map.items():
+            name = str(raw_v or "").strip()
+            if name:
+                _record_stock(raw_k, name)
+
+    if stocks:
+        out["stocks"] = stocks
+    return out, stocks
+
+
+def format_stocks_note(stocks: list[Mapping[str, Any]], *, max_display: int = 5) -> str:
+    if not stocks:
+        return ""
+    pairs = [
+        f"{str(s.get('code') or '').strip()}（{str(s.get('name') or '').strip()}）"
+        for s in stocks
+        if str(s.get("code") or "").strip() and str(s.get("name") or "").strip()
+    ]
+    if not pairs:
+        return ""
+    if len(pairs) > max_display:
+        shown = "、".join(pairs[:max_display])
+        return f"标的：{shown} 等 {len(pairs)} 只"
+    return f"标的：{'、'.join(pairs)}"
 
 
 def slim_report_text(
@@ -1149,13 +1406,375 @@ def _suggest_catalog_keyword(bad_ids: list[str]) -> str:
     return "收盘价"
 
 
-def _summarize_query_data(data: Mapping[str, Any], billing: Mapping[str, int | None]) -> str:
+_AGENT_BASE_WHITELIST: tuple[str, ...] = (
+    "task_id", "status", "progress", "stage", "message", "error_message", "error",
+    "created_at", "updated_at", "completed_at", "finished_at",
+    "conversation_id", "report_id", "title", "analysis_type", "intent", "intent_chinese_name",
+    "speed_mode", "enable_search", "idempotent_replayed",
+)
+
+_AGENT_SUCCESS_EXTRA_WHITELIST: tuple[str, ...] = (
+    "content_truncated", "total_chars", "preview_chars", "full_text_hint",
+    "exported_file", "export", "expanded_cards_count", "card_count", "cards_inlined",
+)
+
+
+def project_agent_task_payload(
+    data: Mapping[str, Any],
+    *,
+    include_full_text: bool = False,
+    exported_file: str | None = None,
+    is_terminal_success: bool = False,
+) -> dict[str, Any]:
+    """严格白名单投影智能体任务返回体，彻底剔除 steps/tool_outputs/data_packs/raw_cards/plan 等原始大包。"""
+    source: Mapping[str, Any] = (
+        slim_report_text(data, include_full_text=include_full_text, exported_file=exported_file)
+        if is_terminal_success
+        else data
+    )
+    out: dict[str, Any] = {}
+    for key in _AGENT_BASE_WHITELIST:
+        if key in source and source[key] is not None:
+            val = source[key]
+            if key in ("error_message", "error") and isinstance(val, str):
+                val = redact_secrets(val)
+            out[key] = val
+
+    if is_terminal_success:
+        if "final_result" in source and source["final_result"] is not None:
+            out["final_result"] = source["final_result"]
+        elif "markdown" in source and source["markdown"] is not None:
+            out["final_result"] = source["markdown"]
+        elif "content" in source and source["content"] is not None:
+            out["final_result"] = source["content"]
+        for key in _AGENT_SUCCESS_EXTRA_WHITELIST:
+            if key in source and source[key] is not None:
+                out[key] = source[key]
+        if source.get("cards_inlined") is False and isinstance(source.get("cards"), list):
+            out["cards"] = source["cards"]
+    return out
+
+
+_A_SHARE_COMMON_KEYWORDS: tuple[str, ...] = (
+    "收盘价", "开盘价", "最高价", "最低价", "成交量", "成交额", "换手率",
+    "涨跌幅", "涨幅", "市盈率", "市净率", "市销率", "市现率",
+    "pe", "pb", "ps", "roe", "roa", "eps",
+    "总市值", "流通市值", "市值", "净利润", "营业收入", "营收", "每股收益", "股息率",
+    "量比", "振幅", "均线", "macd", "rsi", "kdj",
+)
+
+_NOISY_CATALOG_PREFIXES: tuple[str, ...] = (
+    "白银延期", "黄金延期", "招银", "期货", "现货", "伦敦", "纽约", "芝加哥",
+)
+
+
+def _is_a_share_common_keyword(keyword: str | None) -> bool:
+    if not keyword or not keyword.strip():
+        return False
+    kw_lower = keyword.strip().lower()
+    return any(tok in kw_lower for tok in _A_SHARE_COMMON_KEYWORDS)
+
+
+def rerank_catalog_items(
+    items: list[Any],
+    *,
+    keyword: str | None = None,
+    stype: str | None = None,
+) -> list[Any]:
+    if not items:
+        return items
+    if stype and stype.strip().lower() == "macroscopic":
+        return items
+    has_micro = any(
+        isinstance(it, Mapping) and str(it.get("stype") or "").strip().lower() == "microscopic"
+        for it in items
+    )
+    if not has_micro and not _is_a_share_common_keyword(keyword):
+        return items
+    kw_clean = (keyword or "").strip().lower()
+
+    def _sort_key(indexed: tuple[int, Any]) -> tuple[int, int, int, int]:
+        idx, item = indexed
+        if not isinstance(item, Mapping):
+            return (3, 1, 1, idx)
+        item_stype = str(item.get("stype") or "").strip().lower()
+        name = str(item.get("name") or item.get("title") or "").strip()
+        name_lower = name.lower()
+        stype_rank = 0 if item_stype == "microscopic" else (2 if item_stype == "macroscopic" else 1)
+        is_noisy = 1 if any(p in name for p in _NOISY_CATALOG_PREFIXES) else 0
+        if kw_clean:
+            if name_lower == kw_clean or name_lower.startswith(kw_clean):
+                match_rank = 0
+            elif kw_clean in name_lower:
+                match_rank = 1
+            else:
+                match_rank = 2
+        else:
+            match_rank = 1
+        return (stype_rank, is_noisy, match_rank, idx)
+
+    return [item for _, item in sorted(enumerate(items), key=_sort_key)]
+
+
+_RATIO_COLUMN_KEYWORDS: tuple[str, ...] = (
+    "涨跌幅", "涨幅", "换手率", "乖离率", "pct_chg", "change_pct", "turnover_rate",
+)
+
+
+def _is_ratio_col_name(col_name: Any) -> bool:
+    s = str(col_name or "").strip().lower()
+    return bool(s) and any(tok in s for tok in _RATIO_COLUMN_KEYWORDS)
+
+
+def _try_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or "%" in s:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    return None
+
+
+def detect_decimal_ratio_unit_note(payload: Mapping[str, Any]) -> str | None:
+    if not isinstance(payload, Mapping):
+        return None
+    col_samples: dict[str, list[float]] = {}
+    col_has_percent_str: set[str] = set()
+
+    def _record(col_name: str, val: Any) -> None:
+        if isinstance(val, str) and "%" in val:
+            col_has_percent_str.add(col_name)
+            return
+        fv = _try_float(val)
+        if fv is not None:
+            col_samples.setdefault(col_name, []).append(fv)
+
+    groups = payload.get("groups")
+    if isinstance(groups, list):
+        for g in groups:
+            if not isinstance(g, Mapping):
+                continue
+            rows = g.get("results") if isinstance(g.get("results"), list) else g.get("rows")
+            if not isinstance(rows, list):
+                continue
+            for row in rows[:50]:
+                if isinstance(row, Mapping):
+                    for k, v in row.items():
+                        if _is_ratio_col_name(k):
+                            _record(str(k), v)
+
+    rows = payload.get("rows")
+    columns = payload.get("columns") if isinstance(payload.get("columns"), list) else None
+    if isinstance(rows, list):
+        col_idx_map = {str(c).strip().lower(): i for i, c in enumerate(columns or [])}
+        name_idx = col_idx_map.get("name")
+        val_idx = col_idx_map.get("value")
+        for row in rows[:50]:
+            if isinstance(row, Mapping):
+                for k, v in row.items():
+                    if _is_ratio_col_name(k):
+                        _record(str(k), v)
+                if _is_ratio_col_name(row.get("name")) and "value" in row:
+                    _record(str(row.get("name")), row.get("value"))
+            elif isinstance(row, (list, tuple)) and columns:
+                if name_idx is not None and val_idx is not None and max(name_idx, val_idx) < len(row):
+                    if _is_ratio_col_name(row[name_idx]):
+                        _record(str(row[name_idx]), row[val_idx])
+                for i, c in enumerate(columns):
+                    if i < len(row) and _is_ratio_col_name(c):
+                        _record(str(c), row[i])
+
+    decimal_cols: list[str] = []
+    for col, vals in col_samples.items():
+        if col in col_has_percent_str:
+            continue
+        non_zero = [abs(v) for v in vals if v != 0.0]
+        if non_zero and all(v <= 1.0 for v in non_zero):
+            decimal_cols.append(col)
+
+    if not decimal_cols:
+        return None
+    cols_text = "、".join(decimal_cols[:4])
+    return f"数值口径提示：{cols_text} 列为纯小数表示（例如 0.1 = 10%、0.05 = 5%），原始数值保持不变，解读或展示时请按百分比换算。"
+
+
+def _is_idempotent_replayed(data: Mapping[str, Any], billing: Mapping[str, Any]) -> bool:
+    if data.get("idempotent_replayed") is True or billing.get("idempotent_replayed") is True:
+        return True
+    meta = data.get("meta")
+    return isinstance(meta, Mapping) and meta.get("idempotent_replayed") is True
+
+
+def _format_icir_billing_output(billing: Mapping[str, Any]) -> dict[str, Any]:
+    if billing.get("total_quota") is not None:
+        return dict(billing)
+    compact = {k: v for k, v in billing.items() if v is not None}
+    compact["note"] = "服务端终态未附带扣费明细，实际扣费可免费执行 balance（get_quota_balance）核对。"
+    return compact
+
+
+def _normalize_stock_code_variants(raw: Any) -> tuple[str, str]:
+    s = str(raw or "").strip().upper()
+    if not s:
+        return "", ""
+    core = s.split(".", 1)[0] if "." in s else s
+    for prefix in ("SH", "SZ", "BJ"):
+        if core.startswith(prefix) and len(core) > len(prefix) and core[len(prefix):].isdigit():
+            core = core[len(prefix):]
+            break
+    return s, core
+
+
+def extract_missing_codes_info(
+    data: Mapping[str, Any],
+    requested_codes: list[str] | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(data, Mapping):
+        return None
+    missing_codes: list[str] = []
+    seen_missing: set[str] = set()
+    req_count: int | None = None
+    ret_count: int | None = None
+
+    def _collect_from_container(obj: Any) -> None:
+        nonlocal req_count, ret_count
+        if not isinstance(obj, Mapping):
+            return
+        raw_mc = obj.get("missing_codes")
+        if isinstance(raw_mc, list):
+            for c in raw_mc:
+                cs = str(c or "").strip()
+                if cs and cs not in seen_missing:
+                    seen_missing.add(cs)
+                    missing_codes.append(cs)
+        if req_count is None:
+            rc = _to_int_or_none(obj.get("requested_code_count"))
+            if rc is not None:
+                req_count = rc
+        if ret_count is None:
+            rtc = _to_int_or_none(obj.get("returned_code_count"))
+            if rtc is not None:
+                ret_count = rtc
+
+    _collect_from_container(data)
+    _collect_from_container(data.get("meta"))
+    nested_data = data.get("data") if isinstance(data.get("data"), Mapping) else None
+    if nested_data is not None:
+        _collect_from_container(nested_data)
+        _collect_from_container(nested_data.get("meta"))
+
+    raw_groups = data.get("groups")
+    if not isinstance(raw_groups, list) and nested_data is not None:
+        raw_groups = nested_data.get("groups")
+    if isinstance(raw_groups, list):
+        for g in raw_groups:
+            if isinstance(g, Mapping):
+                _collect_from_container(g)
+                _collect_from_container(g.get("meta"))
+
+    if not missing_codes and requested_codes:
+        unique_req: list[str] = []
+        seen_req: set[str] = set()
+        for c in requested_codes:
+            cs = str(c or "").strip()
+            full_u, _ = _normalize_stock_code_variants(cs)
+            if cs and full_u not in seen_req:
+                seen_req.add(full_u)
+                unique_req.append(cs)
+        if unique_req:
+            returned_full: set[str] = set()
+            returned_core: set[str] = set()
+
+            def _add_returned(val: Any) -> None:
+                fu, co = _normalize_stock_code_variants(val)
+                if fu:
+                    returned_full.add(fu)
+                if co:
+                    returned_core.add(co)
+
+            rows = data.get("rows")
+            columns = data.get("columns") if isinstance(data.get("columns"), list) else None
+            if isinstance(rows, list):
+                code_col_idx: int | None = None
+                if columns:
+                    for idx, col in enumerate(columns):
+                        if str(col or "").strip().lower() in ("code", "stock_code", "symbol", "ts_code", "证券代码", "股票代码"):
+                            code_col_idx = idx
+                            break
+                for row in rows:
+                    if isinstance(row, Mapping):
+                        for ck in ("code", "stock_code", "symbol", "ts_code", "证券代码", "股票代码"):
+                            if row.get(ck):
+                                _add_returned(row.get(ck))
+                                break
+                    elif isinstance(row, (list, tuple)) and code_col_idx is not None and code_col_idx < len(row):
+                        _add_returned(row[code_col_idx])
+
+            for orig in unique_req:
+                fu, co = _normalize_stock_code_variants(orig)
+                if fu not in returned_full and co not in returned_core:
+                    missing_codes.append(orig)
+            if missing_codes:
+                req_count = len(unique_req)
+                ret_count = len(unique_req) - len(missing_codes)
+
+    if not missing_codes:
+        return None
+    if req_count is None and requested_codes:
+        req_count = len({str(c or "").strip().upper() for c in requested_codes if str(c or "").strip()})
+    if ret_count is None and req_count is not None:
+        ret_count = max(0, req_count - len(missing_codes))
+    return {"requested_count": req_count, "returned_count": ret_count, "missing_codes": missing_codes}
+
+
+def format_missing_codes_note(info: Mapping[str, Any]) -> str:
+    missing = info.get("missing_codes") if isinstance(info.get("missing_codes"), list) else []
+    if not missing:
+        return ""
+    preview = ", ".join(str(c) for c in missing[:10])
+    if len(missing) > 10:
+        preview = f"{preview} 等共 {len(missing)} 只"
+    req_cnt = info.get("requested_count")
+    ret_cnt = info.get("returned_count")
+    count_prefix = f"请求 {req_cnt} 只、返回 {ret_cnt} 只、" if req_cnt is not None and ret_cnt is not None else ""
+    return (
+        f"{count_prefix}缺失：[{preview}]"
+        "（当前因子/行情主要覆盖沪深 A 股，北交所 .BJ/8/4/920 或停牌标的可能无数据）"
+    )
+
+
+def _summarize_query_data(
+    data: Mapping[str, Any],
+    billing: Mapping[str, Any],
+    *,
+    unit_note: str | None = None,
+    requested_codes: list[str] | None = None,
+    missing_codes_info: Mapping[str, Any] | None = None,
+    stocks: list[Mapping[str, Any]] | None = None,
+) -> str:
     rows = data.get("rows") if isinstance(data.get("rows"), list) else []
     failed = data.get("failed") if isinstance(data.get("failed"), list) else []
     missing = data.get("missing") if isinstance(data.get("missing"), list) else []
     cost = billing.get("total_quota")
     bal = billing.get("balance_after")
     bal_part = f"，扣后余额 {bal}" if bal is not None else ""
+    replay_part = "（幂等重放，未重复扣费）" if _is_idempotent_replayed(data, billing) else ""
+    unit_part = f"；{unit_note}" if unit_note else ""
+    stocks_note = format_stocks_note(stocks or [])
+    stocks_part = f"；{stocks_note}" if stocks_note else ""
+    mc_info = (
+        missing_codes_info
+        if missing_codes_info is not None
+        else extract_missing_codes_info(data, requested_codes=requested_codes)
+    )
+    mc_note = format_missing_codes_note(mc_info) if mc_info else ""
     bad_ids = [str(f.get("id") or "").strip() for f in failed if isinstance(f, Mapping) and f.get("id")]
 
     if len(rows) == 0:
@@ -1163,11 +1782,12 @@ def _summarize_query_data(data: Mapping[str, Any], billing: Mapping[str, int | N
             kw_hint = _suggest_catalog_keyword(bad_ids)
             bad_str = "、".join(bad_ids)
             if cost is None or cost == 0:
-                return f"无可用数据：没有找到指标 {bad_str}，返回 0 行，本次扣 0 算力{bal_part}，可运行 list-catalog --keyword {kw_hint} 查询真实 ID。"
-            return f"无可用数据：指标 {bad_str} 查询失败，返回 0 行，本次实扣 {cost} 算力{bal_part}，可运行 list-catalog --keyword {kw_hint} 查询真实 ID。"
+                return f"无可用数据：没有找到指标 {bad_str}，返回 0 行，本次扣 0 算力{bal_part}{replay_part}，可运行 list-catalog --keyword {kw_hint} 查询真实 ID。"
+            return f"无可用数据：指标 {bad_str} 查询失败，返回 0 行，本次实扣 {cost} 算力{bal_part}{replay_part}，可运行 list-catalog --keyword {kw_hint} 查询真实 ID。"
+        mc_part = f"；{mc_note}" if mc_note else ""
         if cost is not None and cost > 0:
-            return f"无可用数据（0 行，如非交易日或停牌），本次实扣 {cost} 算力{bal_part}。"
-        return f"无可用数据（0 行，扣 0 算力{bal_part}）。"
+            return f"无可用数据（0 行，如非交易日或停牌），本次实扣 {cost} 算力{bal_part}{replay_part}{mc_part}。"
+        return f"无可用数据（0 行，扣 0 算力{bal_part}）{replay_part}{mc_part}。"
 
     cost_part = f"，本次扣 {cost} 算力" if cost is not None else ""
     trunc_part = (
@@ -1175,7 +1795,7 @@ def _summarize_query_data(data: Mapping[str, Any], billing: Mapping[str, int | N
         if data.get("truncated")
         else ""
     )
-    if failed or missing:
+    if failed or missing or mc_note:
         parts: list[str] = []
         if bad_ids:
             parts.append(f"失败项：{'、'.join(bad_ids)}")
@@ -1183,8 +1803,10 @@ def _summarize_query_data(data: Mapping[str, Any], billing: Mapping[str, int | N
         miss_ids = [m for m in miss_ids if m]
         if miss_ids:
             parts.append(f"缺失项：{'、'.join(miss_ids)}")
-        return f"部分完成：返回 {len(rows)} 行{trunc_part}（{'；'.join(parts)}）{cost_part}{bal_part}。"
-    return f"完整完成：返回 {len(rows)} 行{trunc_part}{cost_part}{bal_part}。"
+        if mc_note:
+            parts.append(mc_note)
+        return f"部分完成：返回 {len(rows)} 行{trunc_part}（{'；'.join(parts)}）{cost_part}{bal_part}{replay_part}{stocks_part}{unit_part}。"
+    return f"完整完成：返回 {len(rows)} 行{trunc_part}{cost_part}{bal_part}{replay_part}{stocks_part}{unit_part}。"
 
 
 _DATE_SEP_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:$|[\sT])")
@@ -1204,6 +1826,9 @@ _SINGLE_DATE_KEYS: tuple[str, ...] = (
     "trade_date",
     "data_date",
     "date",
+    "日期",
+    "交易日期",
+    "数据日期",
 )
 _FALLBACK_DATE_KEYS: tuple[str, ...] = (
     "as_of_date",
@@ -1319,7 +1944,7 @@ def extract_actual_date_label(payload: Mapping[str, Any]) -> str | None:
             for g in raw_groups:
                 if not isinstance(g, Mapping):
                     continue
-                results = g.get("results")
+                results = g.get("results") if isinstance(g.get("results"), list) else g.get("rows")
                 if not isinstance(results, list):
                     continue
                 for row in results:
@@ -1334,6 +1959,39 @@ def extract_actual_date_label(payload: Mapping[str, Any]) -> str | None:
             if row_ranges:
                 lo = min(r[0] for r in row_ranges)
                 hi = max(r[1] for r in row_ranges)
+                return _format_date_range_label(lo, hi)
+
+        raw_rows = payload.get("rows")
+        raw_cols = payload.get("columns")
+        if not isinstance(raw_rows, list) and isinstance(nested_data, Mapping):
+            raw_rows = nested_data.get("rows")
+            raw_cols = nested_data.get("columns")
+        if isinstance(raw_rows, list):
+            top_row_ranges: list[tuple[str, str]] = []
+            date_col_indices: list[int] = []
+            if isinstance(raw_cols, list):
+                key_set = set(_FALLBACK_DATE_KEYS if use_fallback else _SINGLE_DATE_KEYS)
+                for idx, col_name in enumerate(raw_cols):
+                    if str(col_name or "").strip() in key_set:
+                        date_col_indices.append(idx)
+            for row in raw_rows:
+                if isinstance(row, Mapping):
+                    rr = (
+                        _extract_date_range_from_mapping(row, include_fallback=use_fallback)
+                        or _extract_date_range_from_mapping(row.get("meta"), include_fallback=use_fallback)
+                    )
+                    if rr is not None:
+                        top_row_ranges.append(rr)
+                elif isinstance(row, (list, tuple)) and date_col_indices:
+                    for idx in date_col_indices:
+                        if idx < len(row):
+                            d = _normalize_date_str(row[idx])
+                            if d:
+                                top_row_ranges.append((d, d))
+                                break
+            if top_row_ranges:
+                lo = min(r[0] for r in top_row_ranges)
+                hi = max(r[1] for r in top_row_ranges)
                 return _format_date_range_label(lo, hi)
 
     return None
@@ -1351,44 +2009,98 @@ def append_actual_date_to_summary(summary: str, payload: Mapping[str, Any]) -> s
     return f"{summary}，{date_label}"
 
 
-def _summarize_extract_data(data: Mapping[str, Any], billing: Mapping[str, int | None]) -> str:
+def _summarize_extract_data(
+    data: Mapping[str, Any],
+    billing: Mapping[str, Any],
+    *,
+    unit_note: str | None = None,
+) -> str:
     groups = data.get("groups") if isinstance(data.get("groups"), list) else []
     meta = data.get("meta") if isinstance(data.get("meta"), Mapping) else {}
     partial_errors = meta.get("partial_errors") if isinstance(meta.get("partial_errors"), list) else []
     extract_id = str(data.get("extract_id") or data.get("task_id") or "").strip()
-    total_rows = sum(
-        len(g.get("results") or [])
-        for g in groups
-        if isinstance(g, Mapping) and isinstance(g.get("results"), list)
-    )
+
+    shown_rows = 0
+    total_rows = 0
+    any_group_truncated = False
+    for g in groups:
+        if not isinstance(g, Mapping):
+            continue
+        res_list = g.get("results") if isinstance(g.get("results"), list) else []
+        g_shown = g.get("returned_rows")
+        g_shown_int = g_shown if isinstance(g_shown, int) and not isinstance(g_shown, bool) and g_shown >= 0 else len(res_list)
+        g_total = g.get("total_rows")
+        g_total_int = g_total if isinstance(g_total, int) and not isinstance(g_total, bool) and g_total >= 0 else g_shown_int
+        shown_rows += g_shown_int
+        total_rows += max(g_total_int, g_shown_int)
+        if g.get("truncated") is True or g.get("has_more") is True or g_total_int > g_shown_int:
+            any_group_truncated = True
+
+    top_total = data.get("total_rows")
+    if isinstance(top_total, int) and not isinstance(top_total, bool) and top_total > total_rows:
+        total_rows = top_total
+
+    is_paginated = bool(data.get("truncated")) or bool(data.get("has_more")) or any_group_truncated or (total_rows > shown_rows)
+    remaining_rows = max(0, total_rows - shown_rows)
+
     cost = billing.get("total_quota")
     bal = billing.get("balance_after")
     cost_part = f"，本次扣 {cost} 算力" if cost is not None else ""
     bal_part = f"，扣后余额 {bal}" if bal is not None else ""
+    replay_part = "（幂等重放，未重复扣费）" if _is_idempotent_replayed(data, billing) else ""
     ref_part = f"（extract_id={extract_id}，可用 get-extract-detail 免费分页回读）" if extract_id else ""
+    unit_part = f"；{unit_note}" if unit_note else ""
+    mc_info = extract_missing_codes_info(data)
+    mc_note = format_missing_codes_note(mc_info) if mc_info else ""
 
-    if total_rows == 0:
+    if shown_rows == 0 and total_rows == 0:
+        mc_part = f"；{mc_note}" if mc_note else ""
         if cost is not None and cost > 0:
-            summary = f"无可用数据（0 行），本次实扣 {cost} 算力{bal_part}{ref_part}。"
+            summary = f"无可用数据（0 行），本次实扣 {cost} 算力{bal_part}{replay_part}{ref_part}{mc_part}。"
         else:
-            summary = f"无可用数据（0 行，扣 0 算力{bal_part}）{ref_part}。"
+            summary = f"无可用数据（0 行，扣 0 算力{bal_part}）{replay_part}{ref_part}{mc_part}。"
         return append_actual_date_to_summary(summary, data)
-    if partial_errors or data.get("truncated"):
+
+    if partial_errors or mc_note:
         notes: list[str] = []
         if partial_errors:
             err_titles = [str(e.get("title") or e.get("item_key") or "未知项") for e in partial_errors if isinstance(e, Mapping)]
             notes.append(f"失败项：{'、'.join(err_titles)}")
-        if data.get("truncated"):
-            notes.append("存在大表截断，可分页拉取全量")
-        summary = f"部分完成：返回 {len(groups)} 组共 {total_rows} 行（{'；'.join(notes)}）{cost_part}{bal_part}{ref_part}。"
-        return append_actual_date_to_summary(summary, data)
-    summary = f"完整完成：返回 {len(groups)} 组共 {total_rows} 行{cost_part}{bal_part}{ref_part}。"
-    return append_actual_date_to_summary(summary, data)
+        if mc_note:
+            notes.append(mc_note)
+        if is_paginated:
+            if remaining_rows > 0:
+                notes.append(f"共 {total_rows} 条，当前展示前 {shown_rows} 条，可免费调用 get-extract-detail 查看剩余 {remaining_rows} 条")
+            else:
+                notes.append("存在分页截断，可免费调用 get-extract-detail 分页拉取全量")
+        summary = f"部分完成：返回 {len(groups)} 组共 {shown_rows} 行（{'；'.join(notes)}）{cost_part}{bal_part}{replay_part}{ref_part}。"
+        summary = append_actual_date_to_summary(summary, data)
+        return f"{summary[:-1]}{unit_part}。" if (unit_part and summary.endswith("。")) else f"{summary}{unit_part}"
+
+    if is_paginated:
+        if remaining_rows > 0:
+            summary = (
+                f"已完成：共 {total_rows} 条，当前展示前 {shown_rows} 条，"
+                f"可免费调用 get-extract-detail 查看剩余 {remaining_rows} 条"
+                f"{cost_part}{bal_part}{replay_part}{ref_part}。"
+            )
+        else:
+            summary = (
+                f"已完成：当前展示前 {shown_rows} 条，存在更多数据，"
+                f"可免费调用 get-extract-detail 分页查看"
+                f"{cost_part}{bal_part}{replay_part}{ref_part}。"
+            )
+        summary = append_actual_date_to_summary(summary, data)
+        return f"{summary[:-1]}{unit_part}。" if (unit_part and summary.endswith("。")) else f"{summary}{unit_part}"
+
+    summary = f"完整完成：返回 {len(groups)} 组共 {shown_rows} 行{cost_part}{bal_part}{replay_part}{ref_part}。"
+    summary = append_actual_date_to_summary(summary, data)
+    return f"{summary[:-1]}{unit_part}。" if (unit_part and summary.endswith("。")) else f"{summary}{unit_part}"
 
 
 def _summarize_report(
     data: Mapping[str, Any],
-    billing: Mapping[str, int | None],
+    billing: Mapping[str, Any],
     *,
     export_info: Mapping[str, Any] | None = None,
 ) -> str:
@@ -1412,10 +2124,11 @@ def _summarize_report(
     if bal is not None:
         cost_bits.append(f"扣后余额 {bal}")
     cost_str = f"，{'，'.join(cost_bits)}" if cost_bits else ""
+    replay_part = "（幂等重放，未重复扣费）" if _is_idempotent_replayed(data, billing) else ""
     export_str = ""
     if export_info and export_info.get("output_path"):
         export_str = f"，已导出 {str(export_info.get('format') or '').upper()} 至 {export_info['output_path']}"
-    return f"{prefix}：AI 投研分析报告已生成{ref_str}{cost_str}{export_str}。"
+    return f"{prefix}：AI 投研分析报告已生成{ref_str}{cost_str}{replay_part}{export_str}。"
 
 
 def _format_metric_value(val: Any) -> str:
@@ -1429,12 +2142,67 @@ def _format_metric_value(val: Any) -> str:
     return s or "N/A"
 
 
+_BACKTEST_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
+    "total_return": (
+        "total_return", "totalReturn", "cum_return", "cumulative_return",
+        "return_rate", "strategy_return", "net_return", "total_profit_rate",
+        "profit_rate", "总收益", "总收益率", "累计收益", "累计收益率", "策略收益", "策略收益率",
+    ),
+    "annual_return": (
+        "annual_return", "annualReturn", "annualized_return", "annual_returns",
+        "cagr", "年化收益", "年化收益率", "策略年化收益", "策略年化收益率",
+    ),
+    "max_drawdown": (
+        "max_drawdown", "maxDrawdown", "mdd", "max_dd", "最大回撤", "最大回撤率",
+    ),
+    "sharpe": (
+        "sharpe", "sharpe_ratio", "sharpeRatio", "sharp_ratio", "sharp", "夏普比率", "夏普比", "夏普",
+    ),
+    "win_rate": (
+        "win_rate", "winRate", "winning_rate", "win_ratio", "胜率", "交易胜率",
+    ),
+}
+
+
+def _iter_backtest_metric_containers(data: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    containers: list[Mapping[str, Any]] = [data]
+    for k in ("metrics", "summary", "output", "result", "performance", "config_dict"):
+        sub = data.get(k)
+        if isinstance(sub, Mapping):
+            containers.append(sub)
+            for k2 in ("metrics", "summary", "performance", "stats", "indicators", "result", "output"):
+                sub2 = sub.get(k2)
+                if isinstance(sub2, Mapping):
+                    containers.append(sub2)
+    return containers
+
+
 def _extract_backtest_metrics(data: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "total_return": data.get("total_return"),
-        "max_drawdown": data.get("max_drawdown"),
-        "sharpe": data.get("sharpe"),
+    containers = _iter_backtest_metric_containers(data)
+
+    def _find(metric_key: str) -> Any:
+        for container in containers:
+            for alias in _BACKTEST_METRIC_ALIASES[metric_key]:
+                if alias in container:
+                    val = container.get(alias)
+                    if val is not None and not (isinstance(val, str) and not val.strip()):
+                        return val
+        if metric_key in data:
+            return data.get(metric_key)
+        return None
+
+    out: dict[str, Any] = {
+        "total_return": _find("total_return"),
+        "max_drawdown": _find("max_drawdown"),
+        "sharpe": _find("sharpe"),
     }
+    annual_ret = _find("annual_return")
+    if annual_ret is not None:
+        out["annual_return"] = annual_ret
+    win_rate = _find("win_rate")
+    if win_rate is not None:
+        out["win_rate"] = win_rate
+    return out
 
 
 def _summarize_backtest_detail(task_id: str, data: Mapping[str, Any]) -> str:
@@ -1442,11 +2210,17 @@ def _summarize_backtest_detail(task_id: str, data: Mapping[str, Any]) -> str:
     tr_str = _format_metric_value(metrics["total_return"])
     mdd_str = _format_metric_value(metrics["max_drawdown"])
     sh_str = _format_metric_value(metrics["sharpe"])
+    extra_bits: list[str] = []
+    if metrics.get("annual_return") is not None:
+        extra_bits.append(f"年化={_format_metric_value(metrics['annual_return'])}")
+    if metrics.get("win_rate") is not None:
+        extra_bits.append(f"胜率={_format_metric_value(metrics['win_rate'])}")
+    extra_str = f"，{'，'.join(extra_bits)}" if extra_bits else ""
     tid = str(data.get("task_id") or task_id).strip()
-    return f"完整完成：回测详情（task_id={tid}）总收益={tr_str}，最大回撤={mdd_str}，Sharpe={sh_str}（免费只读）。"
+    return f"完整完成：回测详情（task_id={tid}）总收益={tr_str}，最大回撤={mdd_str}，Sharpe={sh_str}{extra_str}（免费只读）。"
 
 
-def _summarize_factor_icir(data: Mapping[str, Any], billing: Mapping[str, int | None]) -> str:
+def _summarize_factor_icir(data: Mapping[str, Any], billing: Mapping[str, Any]) -> str:
     status = str(data.get("status") or "").strip().lower()
     task_id = str(data.get("task_id") or "").strip()
     if status in {"pending", "queued", "running"}:
@@ -1472,24 +2246,38 @@ def _summarize_factor_icir(data: Mapping[str, Any], billing: Mapping[str, int | 
     cost_bits: list[str] = []
     if cost is not None:
         cost_bits.append(f"本次扣 {cost} 算力")
+    else:
+        cost_bits.append("实际扣费可免费执行 balance（get_quota_balance）核对")
     if bal is not None:
         cost_bits.append(f"扣后余额 {bal}")
     cost_str = f"，{'，'.join(cost_bits)}" if cost_bits else ""
+    replay_part = "（幂等重放，未重复扣费）" if _is_idempotent_replayed(data, billing) else ""
     ref_str = f"（task_id={task_id}）" if task_id else ""
     return (
         f"完整完成：因子 IC/IR 检验已完成{ref_str}，"
-        f"IC均值={ic_mean}，IR={ir_val}，IC>0占比={pos_prob}，{ls_dir}={ls_ret}{cost_str}。"
+        f"IC均值={ic_mean}，IR={ir_val}，IC>0占比={pos_prob}，{ls_dir}={ls_ret}{cost_str}{replay_part}。"
     )
 
 
-def _confirmation_payload(
+def _dry_run_payload(
     *, operation: str, method: str, path: str, required_scopes: list[str], billing_notice: str, parameters: Mapping[str, Any]
 ) -> dict[str, Any]:
     return {
-        "ok": False, "confirmation_required": True, "operation": operation, "method": method, "path": path,
-        "required_scopes": required_scopes, "billing_notice": billing_notice, "parameters": dict(parameters),
-        "hint": "此操作将消耗算力，默认拒绝执行。可先免费执行 `zhiqiao_api.py balance` 查看当前可用算力余额；向用户展示以上参数与计费说明并获得明确同意后，追加 --confirm 再执行。",
+        "ok": True,
+        "dry_run": True,
+        "charged": False,
+        "status_summary": f"预演预览（未发起请求，扣 0 算力）：{operation}（{method} {path}）。{billing_notice}",
+        "operation": operation,
+        "method": method,
+        "path": path,
+        "required_scopes": required_scopes,
+        "billing_notice": billing_notice,
+        "parameters": dict(parameters),
+        "hint": "当前为 --dry-run 预演模式，未发起公网请求且未扣费。如需正式执行，请去掉 --dry-run 直接运行；可先免费执行 `zhiqiao_api.py balance` 查看当前可用算力余额。",
     }
+
+
+_confirmation_payload = _dry_run_payload
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1536,7 +2324,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_btd.add_argument("--detail-level", default="summary", help="返回详细程度：summary（默认，裁剪逐日/持仓/成交数组）或 full")
     p_btd.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
 
-    p_icir = sub.add_parser("factor-icir", help="发起公开因子 IC/IR 与分层收益检验（收费：预留 5 算力，失败/取消扣 0，需 --confirm）")
+    p_icir = sub.add_parser("factor-icir", help="发起公开因子 IC/IR 与分层收益检验（收费：预留 5 算力，失败/取消扣 0，默认直接执行，可传 --dry-run 预演）")
     p_icir.add_argument("--factor-id6", required=True, help="公开微观因子 16 位 id6（如 93ef8d17f897e561 PE_TTM）")
     p_icir.add_argument("--start-date", required=True, help="统计开始日期 YYYY-MM-DD")
     p_icir.add_argument("--end-date", required=True, help="统计结束日期 YYYY-MM-DD")
@@ -1551,7 +2339,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_icir.add_argument("--timeout", type=float, default=None, help="总轮询超时秒数（默认 300s）")
     p_icir.add_argument("--no-wait", action="store_true", help="仅创建任务并立即返回 task_id，不阻塞轮询")
     p_icir.add_argument("--detail-level", default="summary", help="完成结果详细程度：summary（默认）或 full")
-    p_icir.add_argument("--confirm", action="store_true", help="用户已明确确认扣费后传此开关")
+    p_icir.add_argument("--dry-run", action="store_true", help="仅预览请求参数与计费说明，不发起网络请求且不扣算力")
+    p_icir.add_argument("--confirm", action="store_true", help="向下兼容参数（当前默认直接执行，传入亦有效）")
 
     p_icir_prog = sub.add_parser("factor-icir-progress", help="免费查询因子 IC/IR 任务进度与终态结果（0 额外算力）")
     p_icir_prog.add_argument("--task-id", required=True, help="factor-icir 返回的 task_id")
@@ -1565,12 +2354,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qry = sub.add_parser(
         "query-data",
         help=(
-            "按指标 ID 批量查询因子库时序（收费，需 --confirm；"
+            "按指标 ID 批量查询因子库时序（收费，默认直接执行，可传 --dry-run 预演；"
             "硬路由禁令：凡涉及全市场条件筛选（如「昨日涨幅 > 5%% 的 A 股」）或复杂衍生因子，"
             "严禁调用 query-data，必须直接调用 extract-data）"
         ),
         description=(
-            "按指标 ID 批量查询因子库时序（收费，按查询规模阶梯扣算力，起步 2 算力，全失败自动退还，需 --confirm）。"
+            "按指标 ID 批量查询因子库时序（收费，按查询规模阶梯扣算力，起步 2 算力，全失败自动退还，默认直接执行，可传 --dry-run 预演）。"
             "硬路由禁令：凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，"
             "严禁调用 query-data，必须直接调用 extract-data。"
         ),
@@ -1582,7 +2371,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qry.add_argument("--max-rows-preview", type=int, default=100, help="最大返回预览行数（须 >=1，默认 100）")
     p_qry.add_argument("--idempotency-key", default=None, help="自定义幂等键（未传则自动生成 UUID）")
     p_qry.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
-    p_qry.add_argument("--confirm", action="store_true", help="用户已明确确认扣费后传此开关")
+    p_qry.add_argument("--dry-run", action="store_true", help="仅预览请求参数与计费说明，不发起网络请求且不扣算力")
+    p_qry.add_argument("--confirm", action="store_true", help="向下兼容参数（当前默认直接执行，传入亦有效）")
 
     p_ext = sub.add_parser(
         "extract-data",
@@ -1593,10 +2383,10 @@ def _build_parser() -> argparse.ArgumentParser:
             "严禁改写或删去时间词（例如严禁把「昨日涨幅 > 5%%」删成无日期的「涨跌幅大于 5%%」），"
             "仅在需要显式指定截止基准日时传 --as-of-date，且即使传入也严禁删除 --query 中的原始时间词；"
             "支持指定标的/多指标取数、全市场条件筛选（不受 query-data 20 只代码上限限制，大表可免费用 get-extract-detail 分页读取）"
-            "及复杂衍生/组合公式因子现场计算（不限于 list-catalog 已有单指标）（收费，需 --confirm）"
+            "及复杂衍生/组合公式因子现场计算（不限于 list-catalog 已有单指标）（收费，默认直接执行，可传 --dry-run 预演）"
         ),
         description=(
-            "自然语言一步提取结构化行情/财务/因子数据（收费，扣算力，需 --confirm）。"
+            "自然语言一步提取结构化行情/财务/因子数据（收费，扣算力，默认直接执行，可传 --dry-run 预演）。"
             "硬路由规则：凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，"
             "严禁调用 query-data，必须直接调用 extract-data。"
             "禁删用户时间词：--query 必须原样保留用户原始时间表达（如「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」），"
@@ -1627,7 +2417,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--page-size", type=int, default=None, help="可选首屏预览页大小")
     p_ext.add_argument("--idempotency-key", default=None, help="自定义幂等键（未传则自动生成 UUID）")
     p_ext.add_argument("--timeout", type=float, default=EXTRACT_DEFAULT_TIMEOUT_SECONDS, help="请求超时秒数（默认 70s）")
-    p_ext.add_argument("--confirm", action="store_true", help="用户已明确确认扣费后传此开关")
+    p_ext.add_argument("--dry-run", action="store_true", help="仅预览请求参数与计费说明，不发起网络请求且不扣算力")
+    p_ext.add_argument("--confirm", action="store_true", help="向下兼容参数（当前默认直接执行，传入亦有效）")
 
     p_det = sub.add_parser("get-extract-detail", help="免费分页读取 extract-data 产出的大表明细")
     p_det.add_argument("--task-id", "--extract-id", dest="task_id", required=True, help="extract-data 返回的 task_id / extract_id")
@@ -1643,11 +2434,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "ask",
         aliases=["generate-report"],
         help=(
-            "调用智桥金融投研智能体分身（多步研究/归因/财务体检/历史追问/深度研报，收费，需 --confirm；兼容别名 generate-report；"
+            "调用智桥金融投研智能体分身（多步研究/归因/财务体检/历史追问/深度研报，收费，默认直接执行，可传 --dry-run 预演；兼容别名 generate-report；"
             "禁删用户时间词：--query 必须原样保留用户原始时间表达，严禁改写或把「昨日涨幅 > 5%%」删成无日期表述）"
         ),
         description=(
-            "调用智桥金融投研智能体分身（收费，需 --confirm；追问历史报告需 ai:report:read）。"
+            "调用智桥金融投研智能体分身（收费，默认直接执行，可传 --dry-run 预演；追问历史报告需 ai:report:read）。"
             "禁删用户时间词：--query 必须原样保留用户原始时间表达（如「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」），"
             "严禁改写或删去时间词（例如严禁把「昨日涨幅 > 5%」删成无日期的「涨跌幅大于 5%」）。"
             "轻重档成本与耗时预期："
@@ -1677,7 +2468,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--include-full-text", action="store_true", help="落盘后仍在响应中返回全量正文（默认仅返前 3000 字预览）")
     p_rep.add_argument("--conversation-id", default=None, help="可选会话 ID（1~64 位字母/数字/_/-；未传则执行时自动生成 conv_<16hex> 供续聊）")
     p_rep.add_argument("--idempotency-key", default=None, help="自定义幂等键（未传则自动生成 UUID）")
-    p_rep.add_argument("--confirm", action="store_true", help="用户已明确确认扣费后传此开关")
+    p_rep.add_argument("--dry-run", action="store_true", help="仅预览请求参数与计费说明，不发起网络请求且不扣算力")
+    p_rep.add_argument("--confirm", action="store_true", help="向下兼容参数（当前默认直接执行，传入亦有效）")
 
     p_rep_st = sub.add_parser(
         "agent-status",
@@ -1841,7 +2633,7 @@ def run_cli(
             out_login["balance"] = balance_data
         return 0, out_login
 
-    # 收费命令先过确认门，未传 --confirm 直接返回确认 JSON，不发任何请求。
+    # 收费命令默认直接执行；仅传入 --dry-run 时返回不扣费预演 JSON，不发任何请求（--confirm 保留向下兼容）。
     if args.command == "query-data":
         if args.max_rows_preview < 1:
             return 1, CliError("validation_error", "INVALID_MAX_ROWS_PREVIEW", "max-rows-preview 必须为 >= 1 的整数。").to_dict()
@@ -1849,8 +2641,8 @@ def run_cli(
         codes = _split_csv_args(args.codes)
         if codes:
             payload["codes"] = codes
-        if not args.confirm:
-            return 2, _confirmation_payload(
+        if args.dry_run:
+            return 0, _dry_run_payload(
                 operation="query-data", method="POST", path="/quant/data/query/",
                 required_scopes=["data:factor:read"], billing_notice="收费操作：按查询规模阶梯扣算力（起步 2 算力，全失败自动退还）。", parameters=payload,
             )
@@ -1860,8 +2652,8 @@ def run_cli(
         for field, val in (("as_of_date", args.as_of_date), ("max_rows", args.max_rows), ("page_size", args.page_size)):
             if val is not None:
                 payload[field] = val
-        if not args.confirm:
-            return 2, _confirmation_payload(
+        if args.dry_run:
+            return 0, _dry_run_payload(
                 operation="extract-data", method="POST", path="/zhiqiaoAgent/api/data/extract",
                 required_scopes=["data:factor:read", "ai:report:run"],
                 billing_notice="收费操作：扣算力（全失败或超时自动释放）；大表可用 get-extract-detail 免费分页。", parameters=payload,
@@ -1885,7 +2677,7 @@ def run_cli(
                 validate_export_path(args.output_path, args.export_format)
             except CliError as exc:
                 return 1, exc.to_dict()
-        if not args.confirm:
+        if args.dry_run:
             mode_notice = (
                 "轻量模式（--speed-mode fast，耗时较短、算力消耗较低）"
                 if args.speed_mode == "fast"
@@ -1899,9 +2691,9 @@ def run_cli(
             conv_notice = (
                 f"将沿用会话 conversation_id={clean_conv_id} 续聊"
                 if clean_conv_id is not None
-                else "未传 conversation_id，确认执行时将自动生成 conv_<16hex> 供下轮续聊"
+                else "未传 conversation_id，正式执行时将自动生成 conv_<16hex> 供下轮续聊"
             )
-            return 2, _confirmation_payload(
+            return 0, _dry_run_payload(
                 operation=args.command, method="POST", path="/zhiqiaoAgent/api/task/create",
                 required_scopes=["ai:report:run"],
                 billing_notice=(
@@ -1937,8 +2729,8 @@ def run_cli(
             payload["sell_price_id6"] = args.sell_price_id6.strip()
         if args.stock_pool and args.stock_pool.strip():
             payload["stock_pool"] = args.stock_pool.strip()
-        if not args.confirm:
-            return 2, _confirmation_payload(
+        if args.dry_run:
+            return 0, _dry_run_payload(
                 operation="factor-icir", method="POST", path="/quant/calIcr/",
                 required_scopes=["strategy:factor:run"],
                 billing_notice="收费操作：预留 5 算力，按任务结算；失败或取消自动退还（扣 0 算力）。",
@@ -2126,16 +2918,36 @@ def run_cli(
 
             data = _unwrap_data(call("GET", "/quant/data/catalog/", query_params=params or None, timeout=args.timeout))
             items = data.get("items") if isinstance(data.get("items"), list) else []
-            categories = data.get("categories") if isinstance(data.get("categories"), list) else []
-            sample_id = str(items[0].get("id6") or items[0].get("id") or "").strip() if items and isinstance(items[0], Mapping) else ""
-            code_format_hint = "A股代码如 600519.SH / 000858.SZ，指数如 000016.SH"
-            query_example = (
-                f"python3 scripts/zhiqiao_api.py query-data --ids {sample_id} --start 2025-01-02 --end 2025-01-10 --codes 600519.SH --confirm"
-                if sample_id
-                else "python3 scripts/zhiqiao_api.py list-catalog --keyword 收盘价 --limit 10"
-            )
             if items:
-                status_summary = f"完整完成：匹配到 {len(items)} 个指标" + (f"（示例 id6={sample_id}，代码格式：{code_format_hint}）" if sample_id else "") + "。"
+                items = rerank_catalog_items(items, keyword=args.keyword, stype=args.stype)
+                data = {**data, "items": items}
+            categories = data.get("categories") if isinstance(data.get("categories"), list) else []
+
+            sample_item: Mapping[str, Any] | None = None
+            for it in items:
+                if isinstance(it, Mapping) and str(it.get("stype") or "").strip().lower() == "microscopic":
+                    sample_item = it
+                    break
+            if sample_item is None and items and isinstance(items[0], Mapping):
+                sample_item = items[0]
+
+            sample_id = str(sample_item.get("id6") or sample_item.get("id") or "").strip() if sample_item else ""
+            sample_stype = str(sample_item.get("stype") or "").strip().lower() if sample_item else ""
+            code_format_hint = "A股代码如 600519.SH / 000858.SZ，指数如 000016.SH"
+            if sample_id:
+                if sample_stype == "macroscopic":
+                    query_example = f"python3 scripts/zhiqiao_api.py query-data --ids {sample_id} --start 2025-01-02 --end 2025-01-10"
+                else:
+                    query_example = f"python3 scripts/zhiqiao_api.py query-data --ids {sample_id} --start 2025-01-02 --end 2025-01-10 --codes 600519.SH"
+            else:
+                query_example = "python3 scripts/zhiqiao_api.py list-catalog --keyword 收盘价 --limit 10"
+            if items:
+                hint_suffix = (
+                    f"（示例 id6={sample_id}，宏观指标无需传 --codes）"
+                    if sample_id and sample_stype == "macroscopic"
+                    else (f"（示例 id6={sample_id}，代码格式：{code_format_hint}）" if sample_id else "")
+                )
+                status_summary = f"完整完成：匹配到 {len(items)} 个指标{hint_suffix}。"
             elif categories:
                 total_cnt = sum(int(c.get("count") or 0) for c in categories if isinstance(c, Mapping))
                 status_summary = f"完整完成：共 {len(categories)} 个一级数据大类（累计 {total_cnt} 个指标）；可传 --keyword/--category/--stype 检索公开 id6。"
@@ -2152,10 +2964,19 @@ def run_cli(
             }
 
         if args.command == "list-strategies":
+            data = _unwrap_data(call("POST", "/quant/listStrategiesBySession/", json_body={}, timeout=args.timeout))
+            raw_items = data.get("strategies") or data.get("items") or data.get("list") or data.get("result") or []
+            items = raw_items if isinstance(raw_items, list) else []
+            status_summary = (
+                f"完整完成：返回 {len(items)} 条策略配置（免费只读）。"
+                if items
+                else "无可用数据：当前账号暂无已保存策略（免费只读）。"
+            )
             return 0, {
+                "status_summary": status_summary,
                 "ok": True,
                 "operation": "list-strategies",
-                "data": _unwrap_data(call("POST", "/quant/listStrategiesBySession/", json_body={}, timeout=args.timeout)),
+                "data": data,
                 "attribution": build_attribution(),
             }
 
@@ -2229,11 +3050,12 @@ def run_cli(
             if p_status in {"done", "succeeded", "completed"}:
                 final_data = {"task_id": clean_tid, **data, "status": "done"}
                 billing = build_billing_summary(final_data, default_search_zero=True)
+                billing_out = _format_icir_billing_output(billing)
                 status_summary = _summarize_factor_icir(final_data, billing)
                 slimmed = slim_factor_icir(final_data, level)
                 return 0, {
                     "status_summary": status_summary,
-                    "billing_summary": billing,
+                    "billing_summary": billing_out,
                     "ok": True,
                     "operation": "factor-icir-progress",
                     "task_id": clean_tid,
@@ -2242,13 +3064,26 @@ def run_cli(
                     "data": slimmed,
                     "attribution": build_attribution(),
                 }
-            status_summary = f"因子 IC/IR 任务（task_id={clean_tid}）当前状态：{p_status or 'running'}（免费只读）。"
+            if p_status in {"running", "pending", "queued"}:
+                status_summary = f"执行中：因子 IC/IR 任务（task_id={clean_tid}）当前状态：{p_status}（免费只读，请稍后重试）。"
+            elif p_status == "expired":
+                status_summary = f"任务已过期：因子 IC/IR 任务（task_id={clean_tid}）结果已过期清理，请重新发起检验（免费只读）。"
+            elif p_status == "not_found":
+                status_summary = f"任务不存在：未找到因子 IC/IR 任务（task_id={clean_tid}），可能不存在或已清理（免费只读）。"
+            elif p_status in {"failed", "error", "cancelled", "stopped"}:
+                err_detail = str(data.get("error") or data.get("message") or "").strip()
+                err_part = f"（{redact_secrets(err_detail, api_key)}）" if err_detail else ""
+                status_summary = f"任务已结束：因子 IC/IR 任务（task_id={clean_tid}）状态为 {p_status}{err_part}（免费只读）。"
+            elif not p_status:
+                status_summary = f"状态未知：服务端未返回因子 IC/IR 任务（task_id={clean_tid}）的状态字段，请核对 task_id 或稍后重试（免费只读）。"
+            else:
+                status_summary = f"因子 IC/IR 任务（task_id={clean_tid}）当前状态：{p_status}（免费只读）。"
             return 0, {
                 "status_summary": status_summary,
                 "ok": True,
                 "operation": "factor-icir-progress",
                 "task_id": clean_tid,
-                "status": p_status or "running",
+                "status": p_status or "unknown",
                 "data": {"task_id": clean_tid, **data},
                 "attribution": build_attribution(),
             }
@@ -2258,7 +3093,10 @@ def run_cli(
             if not clean_tid:
                 raise CliError("validation_error", "INVALID_TASK_ID", "task-id 不能为空。")
             data = _unwrap_data(call("POST", "/quant/calIcr/stop/", json_body={"task_id": clean_tid}, timeout=args.timeout))
-            status_summary = f"完整完成：已提交取消因子 IC/IR 任务（task_id={clean_tid}），预留算力将自动退还（扣 0 算力）。"
+            status_summary = (
+                f"完整完成：停止因子 IC/IR 任务（task_id={clean_tid}）已受理，"
+                "未消耗算力将异步退回（稍后可通过 balance / get_quota_balance 核对）。"
+            )
             return 0, {
                 "status_summary": status_summary,
                 "ok": True,
@@ -2277,11 +3115,12 @@ def run_cli(
             if status in {"done", "succeeded", "completed"} or (not status and isinstance(data.get("summary"), Mapping)):
                 final_data = {**data, "status": "done"}
                 billing = build_billing_summary(final_data, default_search_zero=True)
+                billing_out = _format_icir_billing_output(billing)
                 status_summary = _summarize_factor_icir(final_data, billing)
                 slimmed = slim_factor_icir(final_data, level)
                 return 0, {
                     "status_summary": status_summary,
-                    "billing_summary": billing,
+                    "billing_summary": billing_out,
                     "ok": True,
                     "operation": "factor-icir",
                     "task_id": str(final_data.get("task_id") or ""),
@@ -2343,11 +3182,12 @@ def run_cli(
                     if p_status in {"done", "succeeded", "completed"}:
                         final_data = {"task_id": task_id, **prog, "status": "done"}
                         billing = build_billing_summary(final_data, default_search_zero=True)
+                        billing_out = _format_icir_billing_output(billing)
                         status_summary = _summarize_factor_icir(final_data, billing)
                         slimmed = slim_factor_icir(final_data, level)
                         return 0, {
                             "status_summary": status_summary,
-                            "billing_summary": billing,
+                            "billing_summary": billing_out,
                             "ok": True,
                             "operation": "factor-icir",
                             "task_id": task_id,
@@ -2398,10 +3238,21 @@ def run_cli(
             active_idem_key = (args.idempotency_key or "").strip() or str(uuid.uuid4())
             resp = call("POST", "/quant/data/query/", json_body=payload, idempotent=True, idempotency_key=active_idem_key, timeout=args.timeout)
             data = _unwrap_data(resp)
+            req_codes = payload.get("codes") if isinstance(payload.get("codes"), list) else None
+            mc_info = extract_missing_codes_info(data, requested_codes=req_codes)
             slimmed = slim_query_data(data, max_rows_preview=args.max_rows_preview)
+            slimmed, stocks = enrich_query_data_code_names(slimmed)
             billing = build_billing_summary(data, default_search_zero=True)
-            status_summary = _summarize_query_data(slimmed, billing)
-            return 0, {
+            unit_note = detect_decimal_ratio_unit_note(slimmed)
+            status_summary = _summarize_query_data(
+                slimmed,
+                billing,
+                unit_note=unit_note,
+                requested_codes=req_codes,
+                missing_codes_info=mc_info,
+                stocks=stocks,
+            )
+            out_q: dict[str, Any] = {
                 "status_summary": status_summary,
                 "billing_summary": billing,
                 "ok": True,
@@ -2413,6 +3264,9 @@ def run_cli(
                 "data": slimmed,
                 "attribution": build_attribution(),
             }
+            if unit_note:
+                out_q["unit_note"] = unit_note
+            return 0, out_q
 
         if args.command == "extract-data":
             active_idem_key = (args.idempotency_key or "").strip() or str(uuid.uuid4())
@@ -2420,8 +3274,9 @@ def run_cli(
             resp = call("POST", "/zhiqiaoAgent/api/data/extract", json_body=payload, idempotent=True, idempotency_key=active_idem_key, timeout=ext_timeout)
             data = _unwrap_data(resp)
             billing = build_billing_summary(data, default_search_zero=True)
-            status_summary = _summarize_extract_data(data, billing)
-            return 0, {
+            unit_note = detect_decimal_ratio_unit_note(data)
+            status_summary = _summarize_extract_data(data, billing, unit_note=unit_note)
+            out_e: dict[str, Any] = {
                 "status_summary": status_summary,
                 "billing_summary": billing,
                 "ok": True,
@@ -2430,6 +3285,9 @@ def run_cli(
                 "data": data,
                 "attribution": build_attribution(),
             }
+            if unit_note:
+                out_e["unit_note"] = unit_note
+            return 0, out_e
 
         if args.command == "get-extract-detail":
             safe_tid = urllib.parse.quote(args.task_id, safe="")
@@ -2442,7 +3300,31 @@ def run_cli(
                 "include_preset": args.include_preset,
             }
             resp = call("GET", f"/zhiqiaoAgent/api/task/{safe_tid}/extract_detail", query_params=params, timeout=args.timeout)
+            nested = resp.get("data") if isinstance(resp.get("data"), Mapping) else {}
+            raw_rows = (
+                resp.get("rows")
+                or resp.get("results")
+                or resp.get("items")
+                or nested.get("rows")
+                or nested.get("results")
+                or nested.get("items")
+                or []
+            )
+            rows_cnt = len(raw_rows) if isinstance(raw_rows, list) else 0
+            total_rows = resp.get("total_rows") if resp.get("total_rows") is not None else (
+                resp.get("total") if resp.get("total") is not None else (
+                    nested.get("total_rows") if nested.get("total_rows") is not None else nested.get("total")
+                )
+            )
+            total_part = f"，共 {total_rows} 行" if total_rows is not None else ""
+            if rows_cnt > 0:
+                status_summary = f"完整完成：第 {args.page} 页返回 {rows_cnt} 行取数明细（task_id={args.task_id}{total_part}，免费只读）。"
+            elif total_rows is not None and total_rows > 0:
+                status_summary = f"完整完成：已获取第 {args.page} 页取数明细（task_id={args.task_id}{total_part}，免费只读）。"
+            else:
+                status_summary = f"无可用数据：第 {args.page} 页无更多取数明细（task_id={args.task_id}，免费只读）。"
             return 0, {
+                "status_summary": status_summary,
                 "ok": True,
                 "operation": "get-extract-detail",
                 "data": resp,
@@ -2499,7 +3381,11 @@ def run_cli(
                 hydrated = hydrate_report_job(job, clean_tid)
                 billing = build_billing_summary(hydrated)
                 execution_summary = build_execution_summary(hydrated)
-                slimmed = slim_report_text(hydrated, include_full_text=args.include_full_text)
+                projected = project_agent_task_payload(
+                    hydrated,
+                    include_full_text=args.include_full_text,
+                    is_terminal_success=True,
+                )
                 status_summary = _summarize_report(hydrated, billing)
                 out_st: dict[str, Any] = {
                     "status_summary": status_summary,
@@ -2509,13 +3395,14 @@ def run_cli(
                     "operation": args.command,
                     "task_id": clean_tid,
                     "status": status,
-                    "data": slimmed,
+                    "data": projected,
                     "attribution": build_attribution(),
                 }
                 if hydrated.get("report_id"):
                     out_st["report_id"] = str(hydrated["report_id"])
                 return 0, out_st
             execution_summary = build_execution_summary(job)
+            projected = project_agent_task_payload(job, is_terminal_success=False)
             if status in TERMINAL_FAILURE_STATES:
                 return 0, {
                     "status_summary": f"任务失败：智桥投研智能体任务 {clean_tid} 状态为 {status}（免费查询）。",
@@ -2524,7 +3411,7 @@ def run_cli(
                     "operation": args.command,
                     "task_id": clean_tid,
                     "status": status,
-                    "data": job,
+                    "data": projected,
                     "attribution": build_attribution(),
                 }
             return 0, {
@@ -2534,7 +3421,7 @@ def run_cli(
                 "operation": args.command,
                 "task_id": clean_tid,
                 "status": status or "running",
-                "data": job,
+                "data": projected,
                 "attribution": build_attribution(),
             }
 
@@ -2553,6 +3440,7 @@ def run_cli(
 
             if args.no_wait:
                 init_status = str(accepted_data.get("status") or "pending")
+                projected_init = project_agent_task_payload(accepted_data, is_terminal_success=False)
                 return 0, {
                     "status_summary": f"已创建：智桥金融投研智能体任务已提交（task_id={task_id}，当前状态={init_status}）；请免费执行 agent-status 查询进度，严禁重发创建请求。",
                     "ok": True, "operation": args.command, "task_id": task_id,
@@ -2562,7 +3450,7 @@ def run_cli(
                     "idempotency_key": active_idem_key, "status": init_status,
                     "poll_path": status_path,
                     "hint": f"请使用 agent-status --task-id {task_id} 免费查询进度与结果，切勿重复执行 ask。",
-                    "data": accepted_data, "attribution": build_attribution(),
+                    "data": projected_init, "attribution": build_attribution(),
                 }
 
             poll_interval = args.poll_interval if args.poll_interval is not None else _read_env_float(
@@ -2589,14 +3477,16 @@ def run_cli(
                             prefetched_md = str(cand_md) if (args.export_format == "markdown" and str(cand_md).strip()) else None
                             export_info = do_export(report_id, args.export_format, args.output_path, prefetched_markdown=prefetched_md)
                             job["export"] = export_info
-                            job = slim_report_text(
-                                job,
-                                include_full_text=args.include_full_text,
-                                exported_file=str(export_info["output_path"]),
-                            )
 
                         status_summary = _summarize_report(job, billing, export_info=export_info)
                         job["conversation_id"] = active_conv_id
+                        projected_job = project_agent_task_payload(
+                            job,
+                            include_full_text=args.include_full_text,
+                            exported_file=str(export_info["output_path"]) if export_info else None,
+                            is_terminal_success=True,
+                        )
+                        projected_job["conversation_id"] = active_conv_id
                         out_res: dict[str, Any] = {
                             "status_summary": status_summary,
                             "billing_summary": billing,
@@ -2608,7 +3498,7 @@ def run_cli(
                             "task_id": task_id,
                             "idempotency_key": active_idem_key,
                             "status": status,
-                            "data": job,
+                            "data": projected_job,
                             "attribution": build_attribution(),
                         }
                         if report_id:
@@ -2623,7 +3513,8 @@ def run_cli(
                             "conversation_id": active_conv_id,
                             "conversation_tip": CONVERSATION_TIP,
                             "execution_summary": build_execution_summary(job),
-                            "status": status, "message": redact_secrets(str(job.get("error_message") or f"任务以失败状态结束：{status}"), api_key), "data": job,
+                            "status": status, "message": redact_secrets(str(job.get("error_message") or f"任务以失败状态结束：{status}"), api_key),
+                            "data": project_agent_task_payload(job, is_terminal_success=False),
                         }
                     sleep_fn(poll_interval)
             except CliError as exc:

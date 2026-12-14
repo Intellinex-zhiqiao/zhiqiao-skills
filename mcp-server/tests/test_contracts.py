@@ -67,9 +67,6 @@ def test_openapi_exposes_public_runtime_and_console_paths() -> None:
         "/zhiqiaoAgent/api/reports/{report_id}",
         "/zhiqiaoAgent/api/reports/{report_id}/pdf",
         "/zhiqiaoAgent/api/reports/{report_id}/docx",
-        "/quant/selection/create/",
-        "/quant/selection/status/",
-        "/quant/backtest/start/",
         "/quant/backtest/history/list/",
         "/quant/backtest/history/detail/",
         "/quant/calIcr/",
@@ -80,6 +77,12 @@ def test_openapi_exposes_public_runtime_and_console_paths() -> None:
         "/financeProgram/apiKeyDelete/",
     ):
         assert expected in paths, expected
+    for removed_planned in (
+        "/quant/selection/create/",
+        "/quant/selection/status/",
+        "/quant/backtest/start/",
+    ):
+        assert removed_planned not in paths, removed_planned
 
 
 def test_openapi_declares_api_key_header_bearer_and_jwt_schemes() -> None:
@@ -149,6 +152,12 @@ def test_mcp_tools_only_bind_available_operations() -> None:
 def test_wave_b_available_vs_planned_boundary() -> None:
     document = _load_openapi()
     paths = document["paths"]
+    assert len(paths) == 21
+    assert "x-planned-capabilities" not in document
+    for p, methods in paths.items():
+        for m, op in methods.items():
+            if isinstance(op, dict):
+                assert op.get("x-availability") != "planned", f"{p} {m} must not be planned"
     for p in (
         "/quant/loadStrategy/",
         "/quant/backtest/history/list/",
@@ -159,18 +168,18 @@ def test_wave_b_available_vs_planned_boundary() -> None:
     ):
         assert paths[p]["post"]["x-availability"] == "available", p
 
-    assert paths["/quant/backtest/start/"]["post"]["x-availability"] == "planned"
-    assert paths["/quant/selection/create/"]["post"]["x-availability"] == "planned"
-    assert paths["/quant/selection/status/"]["get"]["x-availability"] == "planned"
-
-    planned_scopes = {item["scope"] for item in document.get("x-planned-capabilities", [])}
-    assert {
+    roadmap = (REPO_ROOT / "docs/roadmap.md").read_text(encoding="utf-8")
+    for moved in (
+        "/quant/backtest/start/",
+        "/quant/selection/create/",
+        "/quant/selection/status/",
         "strategy:factor:read",
         "ml:model:read",
         "ml:task:run",
         "user:watchlist:read",
         "user:watchlist:write",
-    }.issubset(planned_scopes)
+    ):
+        assert moved in roadmap, moved
 
 
 def test_mcp_tool_inputs_match_openapi_request_schemas() -> None:
@@ -190,6 +199,7 @@ def test_mcp_tool_inputs_match_openapi_request_schemas() -> None:
         fn = getattr(server_mod, tool_name)
         params = set(inspect.signature(fn).parameters) - {
             "require_confirm",
+            "dry_run",
             "idempotency_key",
             "export_format",
             "output_path",
@@ -441,5 +451,57 @@ def test_forbid_deleting_user_time_phrases_in_mcp_skill_and_readme() -> None:
         assert "as_of_date" in content, rel_path
         for phrase in ("昨日", "今日", "上周五", "2026-12-11", "近5个交易日"):
             assert phrase in content, (rel_path, phrase)
+
+
+def test_agents_md_llms_txt_and_402_guidance_contracts() -> None:
+    guidance = (
+        "当前账号算力不足，请前往智桥官网（https://www.zhiqiaoai.com）"
+        "登录账号进行算力充值或升级套餐，充值后即可继续调用。"
+    )
+    for filename in ("AGENTS.md", "llms.txt"):
+        text = (REPO_ROOT / filename).read_text(encoding="utf-8")
+        lines = text.splitlines()
+        assert len(lines) <= 80, f"{filename} has {len(lines)} lines (>80)"
+        assert "https://api.zhiqiaocaijing.com/zhiqiaoAgent/api/data/extract" in text
+        assert "https://api.zhiqiaocaijing.com/zhiqiaoAgent/api/task/create" in text
+        assert "/zhiqiaoAgent/api/task/{task_id}/status" in text
+        assert "X-Api-Key" in text
+        assert "code" in text and "name" in text
+        assert guidance in text
+
+    skill_md = (REPO_ROOT / "skills/zhiqiao-skills/SKILL.md").read_text(encoding="utf-8")
+    assert guidance in skill_md
+    server_mod = _load_mcp_server()
+    assert guidance in (server_mod.mcp.instructions or "")
+
+
+def test_try_first_fallback_only_on_error_and_six_examples_in_all_entry_docs() -> None:
+    server_mod = _load_mcp_server()
+    targets: dict[str, str] = {
+        "AGENTS.md": (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8"),
+        "llms.txt": (REPO_ROOT / "llms.txt").read_text(encoding="utf-8"),
+        "skills/zhiqiao-skills/SKILL.md": (REPO_ROOT / "skills/zhiqiao-skills/SKILL.md").read_text(encoding="utf-8"),
+        "README.md": (REPO_ROOT / "README.md").read_text(encoding="utf-8"),
+        "FastMCP instructions": server_mod.mcp.instructions or "",
+    }
+    six_examples = (
+        "昨日涨幅超过5%的股票",
+        "最近5分钟涨幅超过1%的股票",
+        "最近一个交易日成交额前10的股票",
+        "PE低于20且ROE大于15%的A股",
+        "茅台近20日均线偏离度",
+        "快速体检贵州茅台近期估值与财报",
+    )
+    for name, text in targets.items():
+        assert "Try-First, Fallback-Only-On-Error" in text or "TRY-FIRST, FALLBACK-ONLY-ON-ERROR" in text, name
+        assert "先用智桥实调，仅真实报错才切源" in text, name
+        assert "list_data_catalog" in text, name
+        assert "extract_data" in text and "ask_zhiqiao_agent" in text, name
+        for ex in six_examples:
+            assert ex in text, (name, ex)
+    assert len(targets["AGENTS.md"].splitlines()) <= 80
+    assert len(targets["llms.txt"].splitlines()) <= 80
+
+
 
 

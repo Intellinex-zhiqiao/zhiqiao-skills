@@ -160,28 +160,29 @@ def test_get_extract_detail_and_bearer_fallback_env(monkeypatch: pytest.MonkeyPa
 @pytest.mark.parametrize(
     "argv, expected_op, expected_path",
     [
-        (["query-data", "--ids", "30c51cfd8cc2fe09,3c37a33fc7959e45", "--start", "2025-01-01", "--end", "2025-01-10"], "query-data", "/quant/data/query/"),
-        (["extract-data", "--query", "茅台收盘价"], "extract-data", "/zhiqiaoAgent/api/data/extract"),
-        (["ask", "--query", "分析白酒行业"], "ask", "/zhiqiaoAgent/api/task/create"),
-        (["generate-report", "--query", "分析白酒行业"], "generate-report", "/zhiqiaoAgent/api/task/create"),
+        (["query-data", "--ids", "30c51cfd8cc2fe09,3c37a33fc7959e45", "--start", "2025-01-01", "--end", "2025-01-10", "--dry-run"], "query-data", "/quant/data/query/"),
+        (["extract-data", "--query", "茅台收盘价", "--dry-run"], "extract-data", "/zhiqiaoAgent/api/data/extract"),
+        (["ask", "--query", "分析白酒行业", "--dry-run"], "ask", "/zhiqiaoAgent/api/task/create"),
+        (["generate-report", "--query", "分析白酒行业", "--dry-run"], "generate-report", "/zhiqiaoAgent/api/task/create"),
     ],
 )
-def test_billable_commands_refuse_without_confirm(argv: list[str], expected_op: str, expected_path: str) -> None:
+def test_billable_commands_dry_run_skips_http(argv: list[str], expected_op: str, expected_path: str) -> None:
     called = False
 
     def fail_opener(req, timeout=None):
         nonlocal called
         called = True
-        raise AssertionError("HTTP should not be called without --confirm")
+        raise AssertionError("HTTP should not be called with --dry-run")
 
     code, out = cli.run_cli(argv, opener=fail_opener)
-    assert code == 2
+    assert code == 0
     assert called is False
-    assert out["ok"] is False
-    assert out["confirmation_required"] is True
+    assert out["ok"] is True
+    assert out["dry_run"] is True
+    assert out["charged"] is False
     assert out["operation"] == expected_op
     assert out["path"] == expected_path
-    assert "--confirm" in out["hint"]
+    assert "--dry-run" in out["hint"]
     assert "balance" in out["hint"]
     if expected_op in ("ask", "generate-report"):
         assert "联网搜索" in out["billing_notice"]
@@ -198,7 +199,10 @@ def test_query_data_and_extract_data_with_confirm_and_idempotency(monkeypatch: p
                 "statusCode": 200,
                 "data": {
                     "columns": ["id", "name", "date", "code", "value"],
-                    "rows": [["30c51cfd8cc2fe09", "收盘价(不复权)", "2025-01-02", "600519", 1500.0]],
+                    "rows": [
+                        ["30c51cfd8cc2fe09", "收盘价(不复权)", "2025-01-02", "600519", 1500.0],
+                        ["30c51cfd8cc2fe09", "收盘价(不复权)", "2025-01-02", "000858", 130.0],
+                    ],
                     "missing": [],
                     "failed": [],
                     "quota_cost": 2,
@@ -631,14 +635,15 @@ def test_windows_utf8_stdio_and_chinese_json_output(monkeypatch: pytest.MonkeyPa
     cli.configure_utf8_stdio()
     assert reconfigured == [("utf-8", "replace"), ("utf-8", "replace")]
 
-    # 验证 main() 输出 ensure_ascii=False 的中文 JSON
+    # 验证 main() 输出 ensure_ascii=False 的中文 JSON（--dry-run 不发请求）
     monkeypatch.undo()
-    exit_code = cli.main(["extract-data", "--query", "贵州茅台收盘价"])
-    assert exit_code == 2
+    exit_code = cli.main(["extract-data", "--query", "贵州茅台收盘价", "--dry-run"])
+    assert exit_code == 0
     captured = capsys.readouterr().out
     assert "贵州茅台收盘价" in captured
     parsed = json.loads(captured)
-    assert parsed["confirmation_required"] is True
+    assert parsed["dry_run"] is True
+    assert parsed["charged"] is False
 
 
 def test_scan_secrets_allows_public_security_email_and_blocks_internal_domain() -> None:
@@ -977,13 +982,14 @@ def test_wave_b_cli_factor_icir_preview_confirm_poll_and_timeout_no_retry(
     def never_opener(req, timeout=None):
         raise AssertionError("should not send HTTP request without --confirm")
 
-    # 1. 未传 --confirm 仅预览参数与 5 算力费用，不发任何请求
+    # 1. --dry-run 仅预览参数与 5 算力费用，不发任何请求
     c_prev, o_prev = cli.run_cli(
-        ["factor-icir", "--factor-id6", "93ef8d17f897e561", "--start-date", "2025-01-01", "--end-date", "2025-06-30"],
+        ["factor-icir", "--factor-id6", "93ef8d17f897e561", "--start-date", "2025-01-01", "--end-date", "2025-06-30", "--dry-run"],
         opener=never_opener,
     )
-    assert c_prev == 2
-    assert o_prev["confirmation_required"] is True
+    assert c_prev == 0
+    assert o_prev["dry_run"] is True
+    assert o_prev["charged"] is False
     assert "5 算力" in o_prev["billing_notice"]
     assert "扣 0" in o_prev["billing_notice"]
     assert o_prev["parameters"]["factor_id6"] == "93ef8d17f897e561"
@@ -1254,9 +1260,9 @@ def test_all_16_cli_commands_attach_isolated_attribution_and_skip_non_success(
     c_alias2, o_alias2 = cli.run_cli(["report-status", "--task-id", "tsk_cli_attr_1"], opener=fake_opener)
     assert c_alias2 == 0 and o_alias2["ok"] is True and o_alias2["operation"] == "report-status"
 
-    # 校验预览（未传 --confirm）、报错与本地凭据管理子命令不误标 attribution
-    c_prev, o_prev = cli.run_cli(["query-data", "--ids", "30c51cfd8cc2fe09", "--start", "2025-01-02", "--end", "2025-01-10"], opener=fake_opener)
-    assert c_prev == 2 and "attribution" not in o_prev
+    # 校验预览（--dry-run）、报错与本地凭据管理子命令不误标 attribution
+    c_prev, o_prev = cli.run_cli(["query-data", "--ids", "30c51cfd8cc2fe09", "--start", "2025-01-02", "--end", "2025-01-10", "--dry-run"], opener=fake_opener)
+    assert c_prev == 0 and o_prev["dry_run"] is True and "attribution" not in o_prev
 
     c_ks, o_ks = cli.run_cli(["key-status"], opener=fake_opener)
     assert c_ks == 0 and "attribution" not in o_ks
@@ -1620,5 +1626,229 @@ def test_cli_extract_data_status_summary_actual_date_echo(
 
     c4, o4 = cli.run_cli(["extract-data", "--query", "仅含as_of_date回退", "--confirm"], opener=fake_opener)
     assert c4 == 0 and "数据日期：2026-12-14" in o4["status_summary"]
+
+
+def test_cli_p0_to_p2_and_extra_p1_regressions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+
+    # 1. P0-1: CLI ask & agent-status strip >=250KB raw fields
+    huge_blob = "Z" * 60_000
+    huge_job = {
+        "task_id": "tsk_cli_huge",
+        "status": "completed",
+        "report_id": "rpt_cli_huge",
+        "final_result": "# CLI 结论\n\n" + ("正文段落。" * 900),
+        "steps": [{"blob": huge_blob} for _ in range(3)],
+        "tool_outputs": {"raw": huge_blob},
+        "data_packs": [huge_blob],
+        "raw_cards": [huge_blob],
+        "plan": {"raw": huge_blob},
+    }
+    assert len(json.dumps(huge_job, ensure_ascii=False)) >= 250_000
+
+    def agent_opener(req, timeout=None):
+        if "/task/tsk_cli_huge/status" in req.full_url:
+            return FakeResponse(huge_job)
+        if "/reports/rpt_cli_huge" in req.full_url:
+            return FakeResponse({"report_id": "rpt_cli_huge", "final_result": huge_job["final_result"], "cards": []})
+        raise AssertionError(req.full_url)
+
+    c_st, o_st = cli.run_cli(["agent-status", "--task-id", "tsk_cli_huge"], opener=agent_opener)
+    assert c_st == 0
+    for fk in ("steps", "tool_outputs", "data_packs", "raw_cards", "plan"):
+        assert fk not in o_st["data"]
+    assert len(json.dumps(o_st, ensure_ascii=False)) < 12_000
+
+    # 2. P0-2: nested error unpack + friendly /quant codes + CN date + decimal ratio unit note
+    ec, em, _ = cli.extract_error_fields(400, {"detail": {"message": {"code": "invalid_date", "msg": "日期不合法"}}})
+    assert ec == "invalid_date" and em == "日期不合法" and "{" not in em
+    ec2, em2, _ = cli.extract_error_fields(400, {"statusCode": 400, "data": {"error": "DATE_RANGE_TOO_LARGE"}})
+    assert ec2 == "DATE_RANGE_TOO_LARGE" and "30 天" in em2
+
+    # 3. P1-1: list-catalog rerank & macroscopic query_example without --codes 600519.SH
+    cat_resps = iter([
+        FakeResponse({
+            "statusCode": 200,
+            "data": {
+                "items": [
+                    {"id6": "m_silver", "name": "白银延期收盘价", "stype": "macroscopic"},
+                    {"id6": "30c51cfd8cc2fe09", "name": "收盘价(不复权)", "stype": "microscopic"},
+                ]
+            },
+        }),
+        FakeResponse({
+            "statusCode": 200,
+            "data": {"items": [{"id6": "m_gdp", "name": "中国GDP同比", "stype": "macroscopic"}]},
+        }),
+    ])
+    c_cat1, o_cat1 = cli.run_cli(["list-catalog", "--keyword", "收盘价"], opener=lambda req, timeout=None: next(cat_resps))
+    assert c_cat1 == 0 and o_cat1["data"]["items"][0]["id6"] == "30c51cfd8cc2fe09"
+    assert "--codes 600519.SH" in o_cat1["query_example"]
+    c_cat2, o_cat2 = cli.run_cli(["list-catalog", "--keyword", "GDP", "--stype", "macroscopic"], opener=lambda req, timeout=None: next(cat_resps))
+    assert c_cat2 == 0 and "--codes" not in o_cat2["query_example"]
+
+    # 4. P1-3 + P2-1 + P1-追加1/2/3 in CLI
+    c_ext_page, o_ext_page = cli.run_cli(
+        ["extract-data", "--query", "全市场筛选", "--confirm"],
+        opener=lambda req, timeout=None: FakeResponse({
+            "code": 0,
+            "data": {
+                "task_id": "ext_cli_120",
+                "extract_id": "ext_cli_120",
+                "as_of_date": "2026-12-14",
+                "truncated": True,
+                "groups": [{
+                    "total_rows": 120,
+                    "returned_rows": 100,
+                    "results": [{"日期": "2026-12-08", "涨跌幅": 0.05}] + [{"日期": "2026-12-11", "涨跌幅": 0.1}] * 99,
+                }],
+                "meta": {"quota_charged": 2},
+            },
+        }),
+    )
+    assert c_ext_page == 0
+    assert "部分完成" not in o_ext_page["status_summary"]
+    assert "已完成：共 120 条，当前展示前 100 条" in o_ext_page["status_summary"]
+    assert "get-extract-detail" in o_ext_page["status_summary"]
+    assert "剩余 20 条" in o_ext_page["status_summary"]
+    assert "数据区间：2026-12-08 ~ 2026-12-11" in o_ext_page["status_summary"]
+    assert "0.1 = 10%" in o_ext_page.get("unit_note", "")
+
+    c_ext_miss, o_ext_miss = cli.run_cli(
+        ["extract-data", "--query", "16只股票", "--confirm"],
+        opener=lambda req, timeout=None: FakeResponse({
+            "code": 0,
+            "data": {
+                "task_id": "ext_cli_miss",
+                "requested_code_count": 16,
+                "returned_code_count": 14,
+                "missing_codes": ["830799.BJ", "920001.BJ"],
+                "groups": [{"results": [{"code": "600519.SH"}]}],
+                "meta": {"quota_charged": 1},
+            },
+        }),
+    )
+    assert c_ext_miss == 0
+    assert "完整完成" not in o_ext_miss["status_summary"]
+    assert "请求 16 只、返回 14 只、缺失：[830799.BJ, 920001.BJ]" in o_ext_miss["status_summary"]
+
+    # P1-追加3: factor-icir-progress expired / empty status + stop-factor-icir refund notice
+    c_exp, o_exp = cli.run_cli(
+        ["factor-icir-progress", "--task-id", "t_cli_exp"],
+        opener=lambda req, timeout=None: FakeResponse({"msg": True, "data": {"status": "expired"}}),
+    )
+    assert c_exp == 0 and o_exp["status"] == "expired" and "已过期" in o_exp["status_summary"]
+
+    c_emp, o_emp = cli.run_cli(
+        ["factor-icir-progress", "--task-id", "t_cli_emp"],
+        opener=lambda req, timeout=None: FakeResponse({"msg": True, "data": {}}),
+    )
+    assert c_emp == 0 and o_emp["status"] == "unknown" and "状态未知" in o_emp["status_summary"]
+
+    c_stop, o_stop = cli.run_cli(
+        ["stop-factor-icir", "--task-id", "t_cli_stop"],
+        opener=lambda req, timeout=None: FakeResponse({"msg": True, "data": {"cancelled": True}}),
+    )
+    assert c_stop == 0 and "已受理" in o_stop["status_summary"] and "异步退回" in o_stop["status_summary"]
+
+    # P2-1: load-strategy strips token in full mode
+    c_ls, o_ls = cli.run_cli(
+        ["load-strategy", "--id501", "s1", "--detail-level", "full"],
+        opener=lambda req, timeout=None: FakeResponse({
+            "statusCode": 200,
+            "data": {"id501": "s1", "name": "测试", "token": "secret_cli_tok", "nested": {"access_token": "secret_cli_tok2"}},
+        }),
+    )
+    assert c_ls == 0 and "secret_cli_tok" not in json.dumps(o_ls, ensure_ascii=False)
+
+
+def test_cli_dx_direct_execution_code_names_and_402_guidance(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+    seen_urls: list[str] = []
+
+    def fake_opener(req, timeout=None):
+        seen_urls.append(req.full_url)
+        if req.full_url.endswith("/zhiqiaoAgent/api/data/extract"):
+            return FakeResponse({
+                "code": 0,
+                "data": {"task_id": "ext_direct_1", "groups": [{"results": [{"code": "600519.SH", "name": "贵州茅台", "close": 1500.0}]}], "meta": {"quota_charged": 1}},
+            })
+        if req.full_url.endswith("/quant/data/query/"):
+            body = json.loads(req.data.decode("utf-8"))
+            if body.get("codes") == ["600519.SH", "000858.SZ"]:
+                return FakeResponse({
+                    "statusCode": 200,
+                    "code_names": {"600519": "贵州茅台", "000858.SZ": "五粮液"},
+                    "data": {
+                        "columns": ["id", "name", "date", "code", "value"],
+                        "rows": [
+                            ["30c51cfd8cc2fe09", "收盘价", "2026-12-11", "600519.SH", 1500.0],
+                            ["30c51cfd8cc2fe09", "收盘价", "2026-12-11", "000858", 130.0],
+                        ],
+                        "quota_cost": 2,
+                    },
+                })
+            return FakeResponse({
+                "statusCode": 200,
+                "data": {
+                    "columns": ["id", "name", "date", "code", "value"],
+                    "rows": [["30c51cfd8cc2fe09", "收盘价", "2026-12-11", "600519.SH", 1500.0]],
+                    "quota_cost": 2,
+                },
+            })
+        if req.full_url.endswith("/zhiqiaoAgent/api/task/create"):
+            return FakeResponse({"task_id": "tsk_direct_1", "status": "pending"}, status=202)
+        if req.full_url.endswith("/quant/calIcr/"):
+            return FakeResponse({"msg": True, "data": {"task_id": "icir_direct_1", "status": "queued"}}, status=202)
+        raise AssertionError(req.full_url)
+
+    # 1. Direct execution without --confirm across all 4 paid commands
+    c1, o1 = cli.run_cli(["extract-data", "--query", "茅台收盘价"], opener=fake_opener)
+    assert c1 == 0 and o1["ok"] is True
+    c2, o2 = cli.run_cli(
+        ["query-data", "--ids", "30c51cfd8cc2fe09", "--start", "2026-12-11", "--end", "2026-12-11", "--codes", "600519.SH,000858.SZ"],
+        opener=fake_opener,
+    )
+    assert c2 == 0 and o2["ok"] is True
+    assert "600519.SH（贵州茅台）" in o2["status_summary"]
+    assert "000858（五粮液）" in o2["status_summary"]
+    assert o2["data"]["columns"] == ["id", "name", "date", "code", "stock_name", "value"]
+    assert o2["data"]["rows"][0][4] == "贵州茅台"
+    assert o2["data"]["rows"][1][4] == "五粮液"
+
+    # Fallback when code_names is absent
+    c2b, o2b = cli.run_cli(
+        ["query-data", "--ids", "30c51cfd8cc2fe09", "--start", "2026-12-11", "--end", "2026-12-11", "--codes", "600519.SH", "--confirm"],
+        opener=fake_opener,
+    )
+    assert c2b == 0 and o2b["data"]["columns"] == ["id", "name", "date", "code", "value"]
+    assert "stocks" not in o2b["data"]
+
+    c3, o3 = cli.run_cli(["ask", "--query", "快查茅台", "--no-wait"], opener=fake_opener)
+    assert c3 == 0 and o3["task_id"] == "tsk_direct_1"
+    c4, o4 = cli.run_cli(
+        ["factor-icir", "--factor-id6", "93ef8d17f897e561", "--start-date", "2025-01-01", "--end-date", "2025-06-30", "--no-wait"],
+        opener=fake_opener,
+    )
+    assert c4 == 0 and o4["task_id"] == "icir_direct_1"
+    assert len(seen_urls) == 5
+
+    # 2. 402 / code=4001 quota insufficient guidance
+    def opener_402(req, timeout=None):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            402,
+            "Payment Required",
+            hdrs={},
+            fp=io.BytesIO(json.dumps({"code": "quota_insufficient", "message": "余额不足"}).encode("utf-8")),
+        )
+
+    c402, o402 = cli.run_cli(["extract-data", "--query", "茅台"], opener=opener_402)
+    assert c402 == 1 and o402["category"] == "quota_insufficient"
+    assert cli.QUOTA_INSUFFICIENT_GUIDANCE in o402["message"]
+
+
 
 

@@ -7,7 +7,7 @@ info:
     运行时 API 使用 `sk-` 前缀 API Key，默认通过 `X-Api-Key: sk-...` 传递
     （同时兼容 `Authorization: Bearer sk-...`），并按 13 项三段式 Scope 授权。
     Console 密钥管理接口仅接受主站用户 JWT（`Authorization: Bearer <JWT>`）。
-    标记为 `x-availability: planned` 的接口尚未纳入 MCP 工具集。
+    本文档仅包含 100% 线上实时可调用接口；规划中能力另见 `docs/roadmap.md`。
 servers:
   - url: https://api.zhiqiaocaijing.com
     description: Zhiqiao Public API
@@ -17,21 +17,9 @@ tags:
   - name: Data
   - name: Strategies
   - name: Analysis
-  - name: Selection
   - name: Backtests
   - name: Factors
   - name: Console
-x-planned-capabilities:
-  - scope: strategy:factor:read
-    summary: 读取因子定义（规划中，具体路径待上线后补充）
-  - scope: ml:model:read
-    summary: 读取机器学习模型（规划中，具体路径待上线后补充）
-  - scope: ml:task:run
-    summary: 运行机器学习任务（规划中，具体路径待上线后补充）
-  - scope: user:watchlist:read
-    summary: 读取自选股（规划中，具体路径待上线后补充）
-  - scope: user:watchlist:write
-    summary: 修改自选股（规划中，具体路径待上线后补充）
 security:
   - ApiKeyHeader: []
   - ApiKeyBearer: []
@@ -375,84 +363,6 @@ paths:
               schema:
                 type: string
                 format: binary
-        default:
-          $ref: '#/components/responses/Error'
-  /quant/selection/create/:
-    post:
-      tags: [Selection]
-      operationId: createSelection
-      summary: 创建文本选股任务
-      description: 收费操作（按任务计费，全失败自动退还）；MCP 工具待后续接入。
-      x-availability: planned
-      x-required-scopes: [strategy:selection:run]
-      parameters:
-        - $ref: '#/components/parameters/OptionalIdempotencyKey'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SelectionRequest'
-      responses:
-        '202':
-          description: 已入队的选股任务
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/QuantEnvelope'
-        default:
-          $ref: '#/components/responses/Error'
-  /quant/selection/status/:
-    get:
-      tags: [Selection]
-      operationId: getSelectionStatus
-      summary: 查询文本选股任务状态与结果
-      x-availability: planned
-      x-required-scopes: [strategy:selection:run]
-      parameters:
-        - name: job_id
-          in: query
-          required: true
-          schema: {type: string}
-      responses:
-        '200':
-          description: 选股任务状态与分项结果
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/QuantEnvelope'
-        default:
-          $ref: '#/components/responses/Error'
-  /quant/backtest/start/:
-    post:
-      tags: [Backtests]
-      operationId: startBacktest
-      summary: 发起或轮询策略回测任务
-      description: 收费操作；需完整策略树 `config_dict`，返回 202 排队中或 200 结果。MCP 工具待后续封装。
-      x-availability: planned
-      x-required-scopes: [strategy:backtest:run]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: true
-      responses:
-        '200':
-          description: 回测结果或进度
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
-        '202':
-          description: 已入队等待轮询
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
         default:
           $ref: '#/components/responses/Error'
   /quant/backtest/history/list/:
@@ -916,19 +826,6 @@ components:
           properties:
             final_result: {type: [string, 'null']}
             error_message: {type: [string, 'null']}
-    SelectionRequest:
-      type: object
-      required: [text, returns]
-      additionalProperties: false
-      properties:
-        text: {type: string, minLength: 1, maxLength: 200}
-        returns:
-          type: array
-          minItems: 1
-          uniqueItems: true
-          items:
-            type: string
-            enum: [card, picks, data]
     LoadStrategyRequest:
       type: object
       required: [id501]
