@@ -1702,6 +1702,7 @@ def test_cli_p0_to_p2_and_extra_p1_regressions(
                 "groups": [{
                     "total_rows": 120,
                     "returned_rows": 100,
+                    "column_units": {"涨跌幅": "decimal"},
                     "results": [{"日期": "2026-12-08", "涨跌幅": 0.05}] + [{"日期": "2026-12-11", "涨跌幅": 0.1}] * 99,
                 }],
                 "meta": {"quota_charged": 2},
@@ -1905,6 +1906,321 @@ def test_demo_sandbox_zero_credential_five_commands_and_fail_closed(monkeypatch:
         assert out.get("ok") is False
         assert "demo" not in out
         assert "沙盒演示数据" not in json.dumps(out, ensure_ascii=False)
+
+
+def test_cli_unit_note_no_numeric_guessing_and_explicit_unit_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+
+    # a) Death contract: 0.9868 (+0.9868%, Baosteel 600019.SH) WITHOUT explicit unit metadata -> MUST return None
+    baosteel_no_unit = {
+        "task_id": "ext_cli_baosteel",
+        "extract_id": "ext_cli_baosteel",
+        "actual_date": "2026-12-11",
+        "groups": [
+            {
+                "results": [
+                    {"code": "600019.SH", "name": "宝钢股份", "日期": "2026-12-11", "涨跌幅": 0.9868},
+                ]
+            }
+        ],
+        "meta": {"quota_charged": 1},
+    }
+    assert cli.detect_decimal_ratio_unit_note(baosteel_no_unit) is None
+    assert cli.detect_decimal_ratio_unit_note({
+        "columns": ["code", "name", "pct_chg"],
+        "rows": [["600019.SH", "宝钢股份", 0.9868]],
+    }) is None
+
+    # b) Explicit percent metadata across common nesting levels
+    for payload_pct in (
+        {**baosteel_no_unit, "unit": "%"},
+        {**baosteel_no_unit, "meta": {"unit": "percent"}},
+        {"column_units": {"涨跌幅": "pct"}, "groups": baosteel_no_unit["groups"]},
+        {"data": {"unit_map": {"涨跌幅": "百分数"}}, "groups": baosteel_no_unit["groups"]},
+        {"columns": [{"name": "涨跌幅", "unit": "%"}], "rows": [{"涨跌幅": 0.9868}]},
+        {"rows": [{"name": "涨跌幅", "value": 0.9868, "unit": "%"}]},
+    ):
+        note_pct = cli.detect_decimal_ratio_unit_note(payload_pct)
+        assert note_pct is not None, payload_pct
+        assert "数值口径提示" in note_pct
+        assert "百分数" in note_pct
+        assert "0.9868 即 +0.9868%" in note_pct
+        assert "勿再乘 100" in note_pct
+        assert "纯小数" not in note_pct
+
+    # b2) Wide-table row with stock name + ratio col + row-level unit must NOT treat stock name as column name
+    wide_dict_note = cli.detect_decimal_ratio_unit_note({
+        "groups": [{"results": [{"code": "600019.SH", "name": "宝钢股份", "涨跌幅": 0.9868, "unit": "%"}]}]
+    })
+    assert wide_dict_note is not None and "涨跌幅" in wide_dict_note and "宝钢股份 列" not in wide_dict_note
+    wide_list_note = cli.detect_decimal_ratio_unit_note({
+        "columns": ["code", "name", "涨跌幅", "unit"],
+        "rows": [["600019.SH", "宝钢股份", 0.9868, "%"]],
+    })
+    assert wide_list_note is not None and "涨跌幅" in wide_list_note and "宝钢股份 列" not in wide_list_note
+
+    # c) Explicit decimal / ratio metadata
+    for payload_dec in (
+        {**baosteel_no_unit, "unit": "decimal"},
+        {"meta": {"unit": "ratio"}, "groups": baosteel_no_unit["groups"]},
+        {"unit_map": {"涨跌幅": "DECIMAL"}, "groups": baosteel_no_unit["groups"]},
+        {"rows": [{"name": "涨跌幅", "value": 0.1, "unit": "decimal"}]},
+    ):
+        note_dec = cli.detect_decimal_ratio_unit_note(payload_dec)
+        assert note_dec is not None, payload_dec
+        assert "数值口径提示" in note_dec
+        assert "纯小数" in note_dec
+        assert "0.1 = 10%" in note_dec
+
+    # End-to-end CLI extract-data & query-data verification
+    responses = iter([
+        FakeResponse({"code": 0, "data": baosteel_no_unit}),
+        FakeResponse({"code": 0, "data": {**baosteel_no_unit, "column_units": {"涨跌幅": "%"}}}),
+        FakeResponse({
+            "statusCode": 200,
+            "data": {
+                "columns": ["code", "name", "date", "value"],
+                "rows": [{"code": "600019.SH", "name": "涨跌幅", "date": "2026-12-11", "value": 0.9868}],
+                "quota_charged": 1,
+            },
+        }),
+        FakeResponse({
+            "statusCode": 200,
+            "data": {
+                "columns": ["code", "name", "date", "value", "unit"],
+                "rows": [["600019.SH", "涨跌幅", "2026-12-11", 0.9868, "percent"]],
+                "quota_charged": 1,
+            },
+        }),
+    ])
+
+    def fake_opener(req, timeout=None):
+        return next(responses)
+
+    c1, o1 = cli.run_cli(["extract-data", "--query", "宝钢股份 2026-12-11 涨跌幅"], opener=fake_opener)
+    assert c1 == 0
+    assert "unit_note" not in o1
+    for forbidden in ("纯小数", "0.1 = 10%", "乘 100"):
+        assert forbidden not in o1["status_summary"]
+    assert o1["data"]["groups"][0]["results"][0]["涨跌幅"] == 0.9868
+
+    c2, o2 = cli.run_cli(["extract-data", "--query", "宝钢股份 2026-12-11 涨跌幅"], opener=fake_opener)
+    assert c2 == 0
+    assert "unit_note" in o2
+    assert "0.9868 即 +0.9868%" in o2["unit_note"]
+    assert "勿再乘 100" in o2["unit_note"]
+    assert "纯小数" not in o2["status_summary"]
+
+    c3, o3 = cli.run_cli(
+        ["query-data", "--ids", "pct_chg_id", "--start", "2026-12-11", "--end", "2026-12-11", "--codes", "600019.SH"],
+        opener=fake_opener,
+    )
+    assert c3 == 0
+    assert "unit_note" not in o3
+    for forbidden in ("纯小数", "0.1 = 10%", "乘 100"):
+        assert forbidden not in o3["status_summary"]
+
+    c4, o4 = cli.run_cli(
+        ["query-data", "--ids", "pct_chg_id", "--start", "2026-12-11", "--end", "2026-12-11", "--codes", "600019.SH"],
+        opener=fake_opener,
+    )
+    assert c4 == 0
+    assert "unit_note" in o4
+    assert "0.9868 即 +0.9868%" in o4["unit_note"]
+    assert "勿再乘 100" in o4["status_summary"]
+
+
+def test_cli_daily_close_1500_status_summary_and_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+
+    # Direct helper checks
+    assert cli.extract_actual_date_label({"actual_date": "2026-12-11", "period_type": "SINGLE_PERIOD"}) == "数据日期：2026-12-11（15:00 收盘）"
+    assert cli.extract_actual_date_label({"data": {"trade_date": "2026-12-11", "meta": {"as_of_close": True}}}) == "数据日期：2026-12-11（15:00 收盘）"
+    assert cli.extract_actual_date_label({"groups": [{"trade_date": "2026-12-11", "period_type": "SINGLE_PERIOD"}]}) == "数据日期：2026-12-11（15:00 收盘）"
+    assert cli.extract_actual_date_label({"actual_date": "2026-12-11", "data_time_label": "15:00 收盘"}) == "数据日期：2026-12-11（15:00 收盘）"
+    assert cli.extract_actual_date_label({"actual_date": "2026-12-11", "data_time_label": "（15:00 收盘）"}) == "数据日期：2026-12-11（15:00 收盘）"
+    assert cli.extract_actual_date_label({"actual_date": "2026-12-11", "meta": {"data_time_label": "14:30 盘中"}}) == "数据日期：2026-12-11（14:30 盘中）"
+    assert cli.extract_actual_date_label({"actual_date": "2026-12-11", "as_of_close": False}) == "数据日期：2026-12-11"
+    assert (
+        cli.extract_actual_date_label({"actual_date": "2026-12-14", "period_type": "SINGLE_PERIOD", "as_of_close": False})
+        == "数据日期：2026-12-14"
+    )
+    assert (
+        cli.extract_actual_date_label({"actual_date": "2026-12-14", "period_type": "SINGLE_PERIOD", "meta": {"as_of_close": "false"}})
+        == "数据日期：2026-12-14"
+    )
+    assert cli.extract_actual_date_label({"start_time": "2026-12-08", "end_time": "2026-12-11", "period_type": "SINGLE_PERIOD"}) == "数据区间：2026-12-08 ~ 2026-12-11"
+
+    # Dedup checks
+    already_cn = "完整完成：返回 1 组共 1 行，数据日期：2026-12-11（15:00 收盘）。"
+    assert cli.append_actual_date_to_summary(already_cn, {"actual_date": "2026-12-11", "period_type": "SINGLE_PERIOD"}) == already_cn
+    already_ascii = "完整完成：返回 1 组共 1 行，数据日期：2026-12-11(15:00 收盘)。"
+    assert cli.append_actual_date_to_summary(already_ascii, {"actual_date": "2026-12-11", "as_of_close": True}) == already_ascii
+    bare_existing = "完整完成：返回 1 组共 1 行，数据日期：2026-12-11。"
+    upgraded = cli.append_actual_date_to_summary(bare_existing, {"actual_date": "2026-12-11", "period_type": "SINGLE_PERIOD"})
+    assert upgraded == "完整完成：返回 1 组共 1 行，数据日期：2026-12-11（15:00 收盘）。"
+    assert cli.append_actual_date_to_summary(upgraded, {"actual_date": "2026-12-11", "period_type": "SINGLE_PERIOD"}) == upgraded
+
+    responses = iter([
+        FakeResponse({
+            "code": 0,
+            "data": {
+                "task_id": "ext_cli_close",
+                "extract_id": "ext_cli_close",
+                "actual_date": "2026-12-11",
+                "period_type": "SINGLE_PERIOD",
+                "groups": [{"results": [{"code": "600019.SH", "name": "宝钢股份", "涨跌幅": 0.9868}]}],
+                "meta": {"quota_charged": 1},
+            },
+        }),
+        FakeResponse({
+            "statusCode": 200,
+            "data": {
+                "as_of_close": True,
+                "columns": ["code", "date", "value"],
+                "rows": [{"code": "600019.SH", "date": "2026-12-11", "value": 7.12}],
+                "quota_charged": 1,
+            },
+        }),
+        FakeResponse({
+            "code": 0,
+            "data": {
+                "actual_date": "2026-12-11",
+                "data_time_label": "15:00 收盘",
+                "rows": [{"code": "600019.SH", "value": 7.12}],
+                "total_rows": 1,
+            },
+        }),
+    ])
+
+    def fake_opener(req, timeout=None):
+        return next(responses)
+
+    c1, o1 = cli.run_cli(["extract-data", "--query", "宝钢股份 2026-12-11 收盘涨跌幅"], opener=fake_opener)
+    assert c1 == 0
+    assert "数据日期：2026-12-11（15:00 收盘）" in o1["status_summary"]
+    assert o1["status_summary"].count("15:00 收盘") == 1
+
+    c2, o2 = cli.run_cli(
+        ["query-data", "--ids", "30c51cfd8cc2fe09", "--start", "2026-12-11", "--end", "2026-12-11", "--codes", "600019.SH"],
+        opener=fake_opener,
+    )
+    assert c2 == 0
+    assert "数据日期：2026-12-11（15:00 收盘）" in o2["status_summary"]
+
+    c3, o3 = cli.run_cli(["get-extract-detail", "--task-id", "ext_cli_close"], opener=fake_opener)
+    assert c3 == 0
+    assert "数据日期：2026-12-11（15:00 收盘）" in o3["status_summary"]
+
+
+def test_cli_unit_note_summary_no_double_period(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+
+    pct_note = cli.detect_decimal_ratio_unit_note({"columns": [{"name": "涨跌幅", "unit": "%"}]})
+    assert pct_note is not None and pct_note.endswith("。") and "。。" not in pct_note
+
+    dec_note = cli.detect_decimal_ratio_unit_note({"columns": [{"name": "涨跌幅", "unit": "decimal"}]})
+    assert dec_note is not None and dec_note.endswith("。") and "。。" not in dec_note
+
+    note_variants = [pct_note, dec_note, "自定义口径提示。", "自定义口径提示。。 ", "无句号口径提示", "。", "   ", None]
+    qd_payloads = [
+        {"rows": [{"code": "600019.SH", "date": "2026-12-11", "涨跌幅": 0.9868}], "period_type": "SINGLE_PERIOD"},
+        {
+            "rows": [{"code": "600019.SH", "date": "2026-12-11", "涨跌幅": 0.9868}],
+            "missing_codes": ["920964.BJ"],
+            "period_type": "SINGLE_PERIOD",
+        },
+    ]
+    for payload in qd_payloads:
+        for note in note_variants:
+            s = cli._summarize_query_data(payload, {"total_quota": 1}, unit_note=note)
+            assert s.endswith("。"), s
+            assert "。。" not in s, s
+            if note in ("。", "   ", None):
+                assert "；。" not in s, s
+
+    ext_payloads = [
+        {
+            "extract_id": "ext_1",
+            "actual_date": "2026-12-11",
+            "period_type": "SINGLE_PERIOD",
+            "groups": [{"results": [{"code": "600019.SH", "涨跌幅": 0.9868}]}],
+        },
+        {
+            "extract_id": "ext_2",
+            "actual_date": "2026-12-11",
+            "groups": [{"results": [{"code": "600019.SH", "涨跌幅": 0.9868}], "total_rows": 10, "returned_rows": 1, "truncated": True}],
+        },
+        {
+            "extract_id": "ext_3",
+            "actual_date": "2026-12-11",
+            "groups": [{"results": [{"code": "600019.SH", "涨跌幅": 0.9868}], "has_more": True}],
+        },
+        {
+            "extract_id": "ext_4",
+            "actual_date": "2026-12-11",
+            "meta": {"partial_errors": [{"title": "指标A"}]},
+            "groups": [{"results": [{"code": "600019.SH", "涨跌幅": 0.9868}]}],
+        },
+    ]
+    for payload in ext_payloads:
+        for note in note_variants:
+            s = cli._summarize_extract_data(payload, {"total_quota": 1}, unit_note=note)
+            assert s.endswith("。"), s
+            assert "。。" not in s, s
+            if note in ("。", "   ", None):
+                assert "；。" not in s, s
+
+    responses = iter([
+        FakeResponse({
+            "code": 0,
+            "data": {
+                "task_id": "ext_cli_u1",
+                "extract_id": "ext_cli_u1",
+                "actual_date": "2026-12-11",
+                "period_type": "SINGLE_PERIOD",
+                "column_units": {"涨跌幅": "%"},
+                "groups": [{"results": [{"code": "600019.SH", "name": "宝钢股份", "涨跌幅": 0.9868}]}],
+                "meta": {"quota_charged": 1},
+            },
+        }),
+        FakeResponse({
+            "statusCode": 200,
+            "data": {
+                "as_of_close": True,
+                "columns": [{"name": "涨跌幅", "unit": "decimal"}],
+                "rows": [{"code": "600019.SH", "date": "2026-12-11", "涨跌幅": 0.05}],
+                "quota_charged": 1,
+            },
+        }),
+    ])
+
+    def fake_opener(req, timeout=None):
+        return next(responses)
+
+    c1, o1 = cli.run_cli(["extract-data", "--query", "宝钢股份 2026-12-11 涨跌幅"], opener=fake_opener)
+    assert c1 == 0
+    assert o1["unit_note"].endswith("。") and "。。" not in o1["unit_note"]
+    assert o1["status_summary"].endswith("。")
+    assert "。。" not in o1["status_summary"]
+    assert "数值口径提示：" in o1["status_summary"]
+
+    c2, o2 = cli.run_cli(
+        ["query-data", "--ids", "pct_chg_id", "--start", "2026-12-11", "--end", "2026-12-11", "--codes", "600019.SH"],
+        opener=fake_opener,
+    )
+    assert c2 == 0
+    assert o2["unit_note"].endswith("。") and "。。" not in o2["unit_note"]
+    assert o2["status_summary"].endswith("。")
+    assert "。。" not in o2["status_summary"]
+    assert "数值口径提示：" in o2["status_summary"]
+
 
 
 

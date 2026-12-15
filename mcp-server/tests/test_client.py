@@ -1716,15 +1716,20 @@ async def test_p0_2_nested_error_unpack_friendly_codes_cn_dates_and_decimal_unit
     assert extract_actual_date_label(cn_payload) == "数据区间：2026-12-08 ~ 2026-12-11"
     assert extract_actual_date_label({"rows": [{"数据日期": "2026-12-10"}]}) == "数据日期：2026-12-10"
 
-    # 3. Decimal ratio unit note without mutating raw numeric values
-    note = detect_decimal_ratio_unit_note(cn_payload)
+    # 3. Explicit unit metadata only (never guess from numeric magnitude)
+    assert detect_decimal_ratio_unit_note(cn_payload) is None
+    cn_payload_decimal = {
+        **cn_payload,
+        "column_units": {"涨跌幅": "decimal"},
+    }
+    note = detect_decimal_ratio_unit_note(cn_payload_decimal)
     assert note is not None and "涨跌幅" in note and "0.1 = 10%" in note
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/zhiqiaoAgent/api/data/extract":
             return httpx.Response(
                 200,
-                json={"code": 0, "data": {**cn_payload, "task_id": "ext_cn", "meta": {"quota_charged": 1}}},
+                json={"code": 0, "data": {**cn_payload_decimal, "task_id": "ext_cn", "meta": {"quota_charged": 1}}},
             )
         raise AssertionError(request.url.path)
 
@@ -2160,6 +2165,333 @@ async def test_402_quota_insufficient_guidance_in_mcp_client() -> None:
             await client.request("POST", "/test/4001", json={})
         assert exc2.value.category == "quota_insufficient"
         assert QUOTA_INSUFFICIENT_GUIDANCE in exc2.value.message
+
+
+@pytest.mark.asyncio
+async def test_unit_note_no_numeric_guessing_and_explicit_unit_metadata_mcp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+    from zhiqiao_open_mcp.client import detect_decimal_ratio_unit_note
+
+    # a) Death contract: 0.9868 (+0.9868%, Baosteel 600019.SH) WITHOUT explicit unit metadata -> MUST return None
+    baosteel_no_unit = {
+        "task_id": "ext_baosteel_01",
+        "extract_id": "ext_baosteel_01",
+        "actual_date": "2026-12-11",
+        "groups": [
+            {
+                "results": [
+                    {"code": "600019.SH", "name": "宝钢股份", "日期": "2026-12-11", "涨跌幅": 0.9868},
+                ]
+            }
+        ],
+        "meta": {"quota_charged": 1},
+    }
+    assert detect_decimal_ratio_unit_note(baosteel_no_unit) is None
+    assert detect_decimal_ratio_unit_note({
+        "columns": ["code", "name", "pct_chg"],
+        "rows": [["600019.SH", "宝钢股份", 0.9868]],
+    }) is None
+
+    # b) Explicit percent metadata across top-level / meta / column_units / unit_map / columns / row
+    for payload_pct in (
+        {**baosteel_no_unit, "unit": "%"},
+        {**baosteel_no_unit, "meta": {"unit": "percent"}},
+        {"column_units": {"涨跌幅": "PCT"}, "groups": baosteel_no_unit["groups"]},
+        {"data": {"unit_map": {"涨跌幅": "百分数"}}, "groups": baosteel_no_unit["groups"]},
+        {"columns": [{"name": "涨跌幅", "unit": "%"}], "rows": [{"涨跌幅": 0.9868}]},
+        {"rows": [{"name": "涨跌幅", "value": 0.9868, "unit": "percent"}]},
+    ):
+        note_pct = detect_decimal_ratio_unit_note(payload_pct)
+        assert note_pct is not None, payload_pct
+        assert "数值口径提示" in note_pct
+        assert "百分数" in note_pct
+        assert "0.9868 即 +0.9868%" in note_pct
+        assert "勿再乘 100" in note_pct
+        assert "纯小数" not in note_pct
+
+    # b2) Wide-table row with stock name + ratio col + row-level unit must NOT treat stock name as column name
+    wide_dict_note = detect_decimal_ratio_unit_note({
+        "groups": [{"results": [{"code": "600019.SH", "name": "宝钢股份", "涨跌幅": 0.9868, "unit": "%"}]}]
+    })
+    assert wide_dict_note is not None and "涨跌幅" in wide_dict_note and "宝钢股份 列" not in wide_dict_note
+    wide_list_note = detect_decimal_ratio_unit_note({
+        "columns": ["code", "name", "涨跌幅", "unit"],
+        "rows": [["600019.SH", "宝钢股份", 0.9868, "%"]],
+    })
+    assert wide_list_note is not None and "涨跌幅" in wide_list_note and "宝钢股份 列" not in wide_list_note
+
+    # c) Explicit decimal / ratio metadata (case-insensitive)
+    for payload_dec in (
+        {**baosteel_no_unit, "unit": "decimal"},
+        {"meta": {"unit": "RATIO"}, "groups": baosteel_no_unit["groups"]},
+        {"unit_map": {"涨跌幅": "Decimal"}, "groups": baosteel_no_unit["groups"]},
+        {"rows": [{"name": "涨跌幅", "value": 0.1, "unit": "decimal"}]},
+    ):
+        note_dec = detect_decimal_ratio_unit_note(payload_dec)
+        assert note_dec is not None, payload_dec
+        assert "数值口径提示" in note_dec
+        assert "纯小数" in note_dec
+        assert "0.1 = 10%" in note_dec
+
+    # End-to-end MCP extract_data & query_data verification
+    responses = iter([
+        {"code": 0, "data": baosteel_no_unit},
+        {"code": 0, "data": {**baosteel_no_unit, "column_units": {"涨跌幅": "%"}}},
+        {
+            "statusCode": 200,
+            "data": {
+                "columns": ["code", "name", "date", "value"],
+                "rows": [{"code": "600019.SH", "name": "涨跌幅", "date": "2026-12-11", "value": 0.9868}],
+                "quota_charged": 1,
+            },
+        },
+        {
+            "statusCode": 200,
+            "data": {
+                "columns": ["code", "name", "date", "value", "unit"],
+                "rows": [["600019.SH", "涨跌幅", "2026-12-11", 0.9868, "%"]],
+                "quota_charged": 1,
+            },
+        },
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(responses))
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        r_ext_none = await server.extract_data(query="宝钢股份 2026-12-11 涨跌幅")
+        assert "unit_note" not in r_ext_none
+        for forbidden in ("纯小数", "0.1 = 10%", "乘 100"):
+            assert forbidden not in r_ext_none["status_summary"]
+        assert r_ext_none["groups"][0]["results"][0]["涨跌幅"] == 0.9868
+
+        r_ext_pct = await server.extract_data(query="宝钢股份 2026-12-11 涨跌幅")
+        assert "unit_note" in r_ext_pct
+        assert "0.9868 即 +0.9868%" in r_ext_pct["unit_note"]
+        assert "勿再乘 100" in r_ext_pct["unit_note"]
+        assert "纯小数" not in r_ext_pct["status_summary"]
+
+        r_qd_none = await server.query_data(
+            ids=["pct_chg_id"], start="2026-12-11", end="2026-12-11", codes=["600019.SH"]
+        )
+        assert "unit_note" not in r_qd_none
+        for forbidden in ("纯小数", "0.1 = 10%", "乘 100"):
+            assert forbidden not in r_qd_none["status_summary"]
+
+        r_qd_pct = await server.query_data(
+            ids=["pct_chg_id"], start="2026-12-11", end="2026-12-11", codes=["600019.SH"]
+        )
+        assert "unit_note" in r_qd_pct
+        assert "0.9868 即 +0.9868%" in r_qd_pct["unit_note"]
+        assert "勿再乘 100" in r_qd_pct["status_summary"]
+
+
+@pytest.mark.asyncio
+async def test_daily_close_1500_status_summary_and_dedup_mcp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+    from zhiqiao_open_mcp.client import append_actual_date_to_summary, extract_actual_date_label
+
+    # Direct helper checks across top-level / data / meta / groups
+    assert extract_actual_date_label({"actual_date": "2026-12-11", "period_type": "SINGLE_PERIOD"}) == "数据日期：2026-12-11（15:00 收盘）"
+    assert extract_actual_date_label({"data": {"trade_date": "2026-12-11", "meta": {"as_of_close": True}}}) == "数据日期：2026-12-11（15:00 收盘）"
+    assert extract_actual_date_label({"groups": [{"trade_date": "2026-12-11", "period_type": "single_period"}]}) == "数据日期：2026-12-11（15:00 收盘）"
+    assert extract_actual_date_label({"actual_date": "2026-12-11", "data_time_label": "15:00 收盘"}) == "数据日期：2026-12-11（15:00 收盘）"
+    assert extract_actual_date_label({"actual_date": "2026-12-11", "data_time_label": "（15:00 收盘）"}) == "数据日期：2026-12-11（15:00 收盘）"
+    assert extract_actual_date_label({"actual_date": "2026-12-11", "meta": {"data_time_label": "14:30 盘中"}}) == "数据日期：2026-12-11（14:30 盘中）"
+    # as_of_close=False (even alongside SINGLE_PERIOD) or multi-day range should NOT inject (15:00 收盘)
+    assert extract_actual_date_label({"actual_date": "2026-12-11", "as_of_close": False}) == "数据日期：2026-12-11"
+    assert (
+        extract_actual_date_label({"actual_date": "2026-12-14", "period_type": "SINGLE_PERIOD", "as_of_close": False})
+        == "数据日期：2026-12-14"
+    )
+    assert (
+        extract_actual_date_label({"actual_date": "2026-12-14", "period_type": "SINGLE_PERIOD", "meta": {"as_of_close": "false"}})
+        == "数据日期：2026-12-14"
+    )
+    assert extract_actual_date_label({"start_time": "2026-12-08", "end_time": "2026-12-11", "period_type": "SINGLE_PERIOD"}) == "数据区间：2026-12-08 ~ 2026-12-11"
+
+    # Dedup: already parenthesized qualifier MUST NOT be duplicated
+    already_cn = "完整完成：返回 1 组共 1 行，数据日期：2026-12-11（15:00 收盘）。"
+    assert append_actual_date_to_summary(already_cn, {"actual_date": "2026-12-11", "period_type": "SINGLE_PERIOD"}) == already_cn
+    already_ascii = "完整完成：返回 1 组共 1 行，数据日期：2026-12-11(15:00 收盘)。"
+    assert append_actual_date_to_summary(already_ascii, {"actual_date": "2026-12-11", "as_of_close": True}) == already_ascii
+    already_custom = "完整完成：返回 1 组共 1 行，数据日期：2026-12-11（14:30 盘中）。"
+    assert append_actual_date_to_summary(already_custom, {"actual_date": "2026-12-11", "period_type": "SINGLE_PERIOD"}) == already_custom
+    # Bare existing date upgrades once
+    bare_existing = "完整完成：返回 1 组共 1 行，数据日期：2026-12-11。"
+    upgraded = append_actual_date_to_summary(bare_existing, {"actual_date": "2026-12-11", "period_type": "SINGLE_PERIOD"})
+    assert upgraded == "完整完成：返回 1 组共 1 行，数据日期：2026-12-11（15:00 收盘）。"
+    assert append_actual_date_to_summary(upgraded, {"actual_date": "2026-12-11", "period_type": "SINGLE_PERIOD"}) == upgraded
+
+    # End-to-end MCP extract_data / query_data / get_extract_detail
+    responses = iter([
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_close_1",
+                "extract_id": "ext_close_1",
+                "actual_date": "2026-12-11",
+                "period_type": "SINGLE_PERIOD",
+                "groups": [{"results": [{"code": "600019.SH", "name": "宝钢股份", "涨跌幅": 0.9868}]}],
+                "meta": {"quota_charged": 1},
+            },
+        },
+        {
+            "statusCode": 200,
+            "data": {
+                "as_of_close": True,
+                "columns": ["code", "date", "value"],
+                "rows": [{"code": "600019.SH", "date": "2026-12-11", "value": 7.12}],
+                "quota_charged": 1,
+            },
+        },
+        {
+            "code": 0,
+            "data": {
+                "actual_date": "2026-12-11",
+                "data_time_label": "15:00 收盘",
+                "rows": [{"code": "600019.SH", "value": 7.12}],
+                "total_rows": 1,
+            },
+        },
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(responses))
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        r_ext = await server.extract_data(query="宝钢股份 2026-12-11 收盘涨跌幅")
+        assert "数据日期：2026-12-11（15:00 收盘）" in r_ext["status_summary"]
+        assert r_ext["status_summary"].count("15:00 收盘") == 1
+
+        r_qd = await server.query_data(
+            ids=["30c51cfd8cc2fe09"], start="2026-12-11", end="2026-12-11", codes=["600019.SH"]
+        )
+        assert "数据日期：2026-12-11（15:00 收盘）" in r_qd["status_summary"]
+
+        r_det = await server.get_extract_detail(task_id="ext_close_1")
+        assert "数据日期：2026-12-11（15:00 收盘）" in r_det["status_summary"]
+
+
+@pytest.mark.asyncio
+async def test_unit_note_summary_no_double_period_mcp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+    from zhiqiao_open_mcp.client import detect_decimal_ratio_unit_note
+
+    pct_note = detect_decimal_ratio_unit_note({"columns": [{"name": "涨跌幅", "unit": "%"}]})
+    assert pct_note is not None and pct_note.endswith("。") and "。。" not in pct_note
+
+    dec_note = detect_decimal_ratio_unit_note({"columns": [{"name": "涨跌幅", "unit": "decimal"}]})
+    assert dec_note is not None and dec_note.endswith("。") and "。。" not in dec_note
+
+    # Direct unit tests across all _summarize_query_data & _summarize_extract_data branches
+    note_variants = [pct_note, dec_note, "自定义口径提示。", "自定义口径提示。。 ", "无句号口径提示", "。", "   ", None]
+    qd_payloads = [
+        {"rows": [{"code": "600019.SH", "date": "2026-12-11", "涨跌幅": 0.9868}], "period_type": "SINGLE_PERIOD"},
+        {
+            "rows": [{"code": "600019.SH", "date": "2026-12-11", "涨跌幅": 0.9868}],
+            "missing_codes": ["920964.BJ"],
+            "period_type": "SINGLE_PERIOD",
+        },
+    ]
+    for payload in qd_payloads:
+        for note in note_variants:
+            s = server._summarize_query_data(payload, {"total_quota": 1}, unit_note=note)
+            assert s.endswith("。"), s
+            assert "。。" not in s, s
+            if note in (pct_note, dec_note, "自定义口径提示。", "自定义口径提示。。 ", "无句号口径提示"):
+                assert "；" in s, s
+            elif note in ("。", "   ", None):
+                assert "；。" not in s, s
+
+    ext_payloads = [
+        {
+            "extract_id": "ext_1",
+            "actual_date": "2026-12-11",
+            "period_type": "SINGLE_PERIOD",
+            "groups": [{"results": [{"code": "600019.SH", "涨跌幅": 0.9868}]}],
+        },
+        {
+            "extract_id": "ext_2",
+            "actual_date": "2026-12-11",
+            "groups": [{"results": [{"code": "600019.SH", "涨跌幅": 0.9868}], "total_rows": 10, "returned_rows": 1, "truncated": True}],
+        },
+        {
+            "extract_id": "ext_3",
+            "actual_date": "2026-12-11",
+            "groups": [{"results": [{"code": "600019.SH", "涨跌幅": 0.9868}], "has_more": True}],
+        },
+        {
+            "extract_id": "ext_4",
+            "actual_date": "2026-12-11",
+            "meta": {"partial_errors": [{"title": "指标A"}]},
+            "groups": [{"results": [{"code": "600019.SH", "涨跌幅": 0.9868}]}],
+        },
+    ]
+    for payload in ext_payloads:
+        for note in note_variants:
+            s = server._summarize_extract_data(payload, {"total_quota": 1}, unit_note=note)
+            assert s.endswith("。"), s
+            assert "。。" not in s, s
+            if note in ("。", "   ", None):
+                assert "；。" not in s, s
+
+    # End-to-end MCP extract_data & query_data with explicit unit metadata
+    responses = iter([
+        {
+            "code": 0,
+            "data": {
+                "task_id": "ext_u1",
+                "extract_id": "ext_u1",
+                "actual_date": "2026-12-11",
+                "period_type": "SINGLE_PERIOD",
+                "column_units": {"涨跌幅": "%"},
+                "groups": [{"results": [{"code": "600019.SH", "name": "宝钢股份", "涨跌幅": 0.9868}]}],
+                "meta": {"quota_charged": 1},
+            },
+        },
+        {
+            "statusCode": 200,
+            "data": {
+                "as_of_close": True,
+                "columns": [{"name": "涨跌幅", "unit": "decimal"}],
+                "rows": [{"code": "600019.SH", "date": "2026-12-11", "涨跌幅": 0.05}],
+                "quota_charged": 1,
+            },
+        },
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(responses))
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        r_ext = await server.extract_data(query="宝钢股份 2026-12-11 涨跌幅")
+        assert r_ext["unit_note"].endswith("。") and "。。" not in r_ext["unit_note"]
+        assert r_ext["status_summary"].endswith("。")
+        assert "。。" not in r_ext["status_summary"]
+        assert "数值口径提示：" in r_ext["status_summary"]
+
+        r_qd = await server.query_data(
+            ids=["pct_chg_id"], start="2026-12-11", end="2026-12-11", codes=["600019.SH"]
+        )
+        assert r_qd["unit_note"].endswith("。") and "。。" not in r_qd["unit_note"]
+        assert r_qd["status_summary"].endswith("。")
+        assert "。。" not in r_qd["status_summary"]
+        assert "数值口径提示：" in r_qd["status_summary"]
+
+
 
 
 

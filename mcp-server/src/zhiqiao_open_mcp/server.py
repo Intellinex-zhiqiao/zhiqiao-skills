@@ -338,7 +338,8 @@ def _summarize_query_data(
     bal = billing.get("balance_after")
     bal_part = f"，扣后余额 {bal}" if bal is not None else ""
     replay_part = "（幂等重放，未重复扣费）" if _is_idempotent_replayed(data, billing) else ""
-    unit_part = f"；{unit_note}" if unit_note else ""
+    clean_unit_note = str(unit_note or "").strip().rstrip("。 \t\r\n")
+    unit_part = f"；{clean_unit_note}" if clean_unit_note else ""
     stocks_note = format_stocks_note(stocks or [])
     stocks_part = f"；{stocks_note}" if stocks_note else ""
     mc_info = (
@@ -384,9 +385,13 @@ def _summarize_query_data(
         if mc_note:
             parts.append(mc_note)
         detail_str = "；".join(parts)
-        return f"部分完成：返回 {len(rows)} 行{trunc_part}（{detail_str}）{cost_part}{bal_part}{replay_part}{stocks_part}{unit_part}。"
+        summary = f"部分完成：返回 {len(rows)} 行{trunc_part}（{detail_str}）{cost_part}{bal_part}{replay_part}{stocks_part}。"
+        summary = append_actual_date_to_summary(summary, data)
+        return f"{summary[:-1]}{unit_part}。" if (unit_part and summary.endswith("。")) else f"{summary}{unit_part}"
 
-    return f"完整完成：返回 {len(rows)} 行{trunc_part}{cost_part}{bal_part}{replay_part}{stocks_part}{unit_part}。"
+    summary = f"完整完成：返回 {len(rows)} 行{trunc_part}{cost_part}{bal_part}{replay_part}{stocks_part}。"
+    summary = append_actual_date_to_summary(summary, data)
+    return f"{summary[:-1]}{unit_part}。" if (unit_part and summary.endswith("。")) else f"{summary}{unit_part}"
 
 
 def _summarize_extract_data(
@@ -429,7 +434,8 @@ def _summarize_extract_data(
     bal_part = f"，扣后余额 {bal}" if bal is not None else ""
     replay_part = "（幂等重放，未重复扣费）" if _is_idempotent_replayed(data, billing) else ""
     ref_part = f"（extract_id={extract_id}，可用 get_extract_detail 免费分页回读）" if extract_id else ""
-    unit_part = f"；{unit_note}" if unit_note else ""
+    clean_unit_note = str(unit_note or "").strip().rstrip("。 \t\r\n")
+    unit_part = f"；{clean_unit_note}" if clean_unit_note else ""
     mc_info = extract_missing_codes_info(data)
     mc_note = format_missing_codes_note(mc_info) if mc_info else ""
 
@@ -1110,6 +1116,7 @@ async def get_extract_detail(
         status_summary = f"完整完成：已获取第 {page} 页取数明细（task_id={resolved_id}{total_part}，免费只读）。"
     else:
         status_summary = f"无可用数据：第 {page} 页无更多取数明细（task_id={resolved_id}，免费只读）。"
+    status_summary = append_actual_date_to_summary(status_summary, resp)
     return {"status_summary": status_summary, **resp, "attribution": build_attribution()}
 
 

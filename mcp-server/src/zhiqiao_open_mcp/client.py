@@ -2115,19 +2115,17 @@ def _is_ratio_col_name(col_name: Any) -> bool:
     return any(tok in s for tok in _RATIO_COLUMN_KEYWORDS)
 
 
-def _try_float(val: Any) -> float | None:
-    if isinstance(val, bool) or val is None:
+def _classify_explicit_unit(raw: Any) -> str | None:
+    """仅识别后端显式下发的权威单位元数据；缺失或未知单位一律返回 None，绝不按数值大小猜测。"""
+    if not isinstance(raw, str):
         return None
-    if isinstance(val, (int, float)):
-        return float(val)
-    if isinstance(val, str):
-        s = val.strip()
-        if not s or "%" in s:
-            return None
-        try:
-            return float(s)
-        except ValueError:
-            return None
+    s = raw.strip().lower()
+    if not s:
+        return None
+    if s in ("%", "percent", "percentage", "pct", "百分数", "百分比", "百分点"):
+        return "percent"
+    if s in ("decimal", "ratio", "fraction", "纯小数", "小数", "比例"):
+        return "decimal"
     return None
 
 
@@ -2282,70 +2280,210 @@ def format_missing_codes_note(info: Mapping[str, Any]) -> str:
 
 
 def detect_decimal_ratio_unit_note(payload: Mapping[str, Any]) -> str | None:
-    """检测返回表中的涨幅/涨跌幅/换手率/乖离率列是否为纯小数口径（如 0.1 = 10%），返回清晰说明。"""
+    """仅当后端响应显式下发权威单位元数据（如 unit='%'/'percent' 或 'decimal'/'ratio'）时返回数值口径提示。
+
+    严禁按数值大小（如 abs <= 1.0）启发式盲猜量纲；无显式单位元数据时一律返回 None。
+    """
     if not isinstance(payload, Mapping):
         return None
 
-    col_samples: dict[str, list[float]] = {}
-    col_has_percent_str: set[str] = set()
+    percent_cols: list[str] = []
+    decimal_cols: list[str] = []
+    has_percent = False
+    has_decimal = False
 
-    def _record(col_name: str, val: Any) -> None:
-        if isinstance(val, str) and "%" in val:
-            col_has_percent_str.add(col_name)
+    def _add_unit(kind: str | None, col_name: str | None = None) -> None:
+        nonlocal has_percent, has_decimal
+        if kind == "percent":
+            has_percent = True
+            if col_name and col_name not in percent_cols:
+                percent_cols.append(col_name)
+        elif kind == "decimal":
+            has_decimal = True
+            if col_name and col_name not in decimal_cols:
+                decimal_cols.append(col_name)
+
+    def _ratio_cols_in_rows(rows_obj: Any, cols_obj: Any = None) -> list[str]:
+        found: list[str] = []
+        if isinstance(cols_obj, list):
+            for c in cols_obj:
+                if isinstance(c, Mapping):
+                    cn = str(c.get("name") or c.get("field") or c.get("key") or c.get("title") or "").strip()
+                else:
+                    cn = str(c or "").strip()
+                if cn and _is_ratio_col_name(cn) and cn not in found:
+                    found.append(cn)
+        if isinstance(rows_obj, list):
+            for row in rows_obj[:50]:
+                if isinstance(row, Mapping):
+                    for k in row.keys():
+                        ks = str(k or "").strip()
+                        if ks and _is_ratio_col_name(ks) and ks not in found:
+                            found.append(ks)
+                    rn = str(row.get("name") or "").strip()
+                    if rn and _is_ratio_col_name(rn) and rn not in found:
+                        found.append(rn)
+        return found
+
+    def _inspect_container(obj: Any, *, fallback_ratio_cols: list[str] | None = None) -> None:
+        if not isinstance(obj, Mapping):
             return
-        fv = _try_float(val)
-        if fv is not None:
-            col_samples.setdefault(col_name, []).append(fv)
+        for map_key in ("column_units", "unit_map", "units"):
+            um = obj.get(map_key)
+            if isinstance(um, Mapping):
+                for col_k, raw_u in um.items():
+                    kind = _classify_explicit_unit(raw_u)
+                    if kind:
+                        _add_unit(kind, str(col_k or "").strip() or None)
+        for list_key in ("columns", "column_meta", "schema", "fields"):
+            col_list = obj.get(list_key)
+            if isinstance(col_list, list):
+                for item in col_list:
+                    if not isinstance(item, Mapping):
+                        continue
+                    kind = _classify_explicit_unit(
+                        item.get("unit") or item.get("value_unit") or item.get("unit_type")
+                    )
+                    if kind:
+                        cn = str(
+                            item.get("name")
+                            or item.get("field")
+                            or item.get("key")
+                            or item.get("title")
+                            or ""
+                        ).strip()
+                        _add_unit(kind, cn or None)
+        for direct_key in ("unit", "value_unit", "ratio_unit", "unit_type"):
+            kind = _classify_explicit_unit(obj.get(direct_key))
+            if kind:
+                if fallback_ratio_cols:
+                    for rc in fallback_ratio_cols:
+                        _add_unit(kind, rc)
+                else:
+                    _add_unit(kind, None)
 
-    # 1) extract_data: groups[].results[] / groups[].rows[]
-    groups = payload.get("groups")
-    if isinstance(groups, list):
-        for g in groups:
+    def _inspect_rows(rows_obj: Any, cols_obj: Any = None) -> None:
+        if not isinstance(rows_obj, list):
+            return
+        col_names: list[str] = []
+        if isinstance(cols_obj, list):
+            for c in cols_obj:
+                if isinstance(c, Mapping):
+                    col_names.append(str(c.get("name") or c.get("field") or c.get("key") or c.get("title") or "").strip())
+                else:
+                    col_names.append(str(c or "").strip())
+        col_idx_map = {c.lower(): i for i, c in enumerate(col_names) if c}
+        name_idx = col_idx_map.get("name")
+        unit_idx = (
+            col_idx_map.get("unit")
+            if "unit" in col_idx_map
+            else (
+                col_idx_map.get("value_unit")
+                if "value_unit" in col_idx_map
+                else col_idx_map.get("unit_type")
+            )
+        )
+        for row in rows_obj[:50]:
+            if isinstance(row, Mapping):
+                kind = _classify_explicit_unit(
+                    row.get("unit") or row.get("value_unit") or row.get("unit_type")
+                )
+                if kind:
+                    row_ratio_cols = [str(k).strip() for k in row.keys() if _is_ratio_col_name(k)]
+                    if row_ratio_cols:
+                        for rc in row_ratio_cols:
+                            _add_unit(kind, rc)
+                    else:
+                        rn = str(row.get("name") or "").strip()
+                        if rn and ("value" in row or _is_ratio_col_name(rn)):
+                            _add_unit(kind, rn)
+                        else:
+                            _add_unit(kind, None)
+            elif isinstance(row, (list, tuple)) and unit_idx is not None and unit_idx < len(row):
+                kind = _classify_explicit_unit(row[unit_idx])
+                if kind:
+                    col_ratios = [c for c in col_names if _is_ratio_col_name(c)]
+                    if col_ratios:
+                        for rc in col_ratios:
+                            _add_unit(kind, rc)
+                    else:
+                        rn = (
+                            str(row[name_idx] or "").strip()
+                            if name_idx is not None and name_idx < len(row)
+                            else ""
+                        )
+                        if rn and ("value" in col_idx_map or _is_ratio_col_name(rn)):
+                            _add_unit(kind, rn)
+                        else:
+                            _add_unit(kind, None)
+
+    nested_data = payload.get("data") if isinstance(payload.get("data"), Mapping) else None
+    raw_groups = payload.get("groups")
+    if not isinstance(raw_groups, list) and isinstance(nested_data, Mapping):
+        raw_groups = nested_data.get("groups")
+
+    top_rows = payload.get("rows")
+    top_cols = payload.get("columns")
+    if not isinstance(top_rows, list) and isinstance(nested_data, Mapping):
+        top_rows = nested_data.get("rows")
+        top_cols = nested_data.get("columns")
+
+    all_ratio_cols = _ratio_cols_in_rows(top_rows, top_cols)
+    if isinstance(raw_groups, list):
+        for g in raw_groups:
             if not isinstance(g, Mapping):
                 continue
-            rows = g.get("results") if isinstance(g.get("results"), list) else g.get("rows")
-            if not isinstance(rows, list):
+            g_rows = g.get("results") if isinstance(g.get("results"), list) else g.get("rows")
+            for rc in _ratio_cols_in_rows(g_rows, g.get("columns")):
+                if rc not in all_ratio_cols:
+                    all_ratio_cols.append(rc)
+
+    for container in (
+        payload,
+        nested_data,
+        payload.get("meta"),
+        nested_data.get("meta") if isinstance(nested_data, Mapping) else None,
+    ):
+        _inspect_container(container, fallback_ratio_cols=all_ratio_cols)
+
+    if isinstance(raw_groups, list):
+        for g in raw_groups:
+            if not isinstance(g, Mapping):
                 continue
-            for row in rows[:50]:
-                if isinstance(row, Mapping):
-                    for k, v in row.items():
-                        if _is_ratio_col_name(k):
-                            _record(str(k), v)
+            g_rows = g.get("results") if isinstance(g.get("results"), list) else g.get("rows")
+            g_cols = g.get("columns")
+            g_ratio_cols = _ratio_cols_in_rows(g_rows, g_cols) or all_ratio_cols
+            _inspect_container(g, fallback_ratio_cols=g_ratio_cols)
+            _inspect_container(g.get("meta"), fallback_ratio_cols=g_ratio_cols)
+            _inspect_rows(g_rows, g_cols)
 
-    # 2) query_data: rows (list of dict or columns + list of list)
-    rows = payload.get("rows")
-    columns = payload.get("columns") if isinstance(payload.get("columns"), list) else None
-    if isinstance(rows, list):
-        col_idx_map = {str(c).strip().lower(): i for i, c in enumerate(columns or [])}
-        name_idx = col_idx_map.get("name")
-        val_idx = col_idx_map.get("value")
-        for row in rows[:50]:
-            if isinstance(row, Mapping):
-                for k, v in row.items():
-                    if _is_ratio_col_name(k):
-                        _record(str(k), v)
-                if _is_ratio_col_name(row.get("name")) and "value" in row:
-                    _record(str(row.get("name")), row.get("value"))
-            elif isinstance(row, (list, tuple)) and columns:
-                if name_idx is not None and val_idx is not None and max(name_idx, val_idx) < len(row):
-                    if _is_ratio_col_name(row[name_idx]):
-                        _record(str(row[name_idx]), row[val_idx])
-                for i, c in enumerate(columns):
-                    if i < len(row) and _is_ratio_col_name(c):
-                        _record(str(c), row[i])
+    _inspect_rows(top_rows, top_cols)
 
-    decimal_cols: list[str] = []
-    for col, vals in col_samples.items():
-        if col in col_has_percent_str:
-            continue
-        non_zero = [abs(v) for v in vals if v != 0.0]
-        if non_zero and all(v <= 1.0 for v in non_zero):
-            decimal_cols.append(col)
-
-    if not decimal_cols:
+    if not has_percent and not has_decimal:
         return None
-    cols_text = "、".join(decimal_cols[:4])
-    return f"数值口径提示：{cols_text} 列为纯小数表示（例如 0.1 = 10%、0.05 = 5%），原始数值保持不变，解读或展示时请按百分比换算。"
+
+    clauses: list[str] = []
+    if has_percent:
+        if percent_cols:
+            cols_text = "、".join(percent_cols[:4])
+            clauses.append(
+                f"{cols_text} 列为百分数表示（如 0.9868 即 +0.9868%，勿再乘 100），原始数值保持不变"
+            )
+        else:
+            clauses.append(
+                "返回数值已为百分数表示（如 0.9868 即 +0.9868%，勿再乘 100），原始数值保持不变"
+            )
+    if has_decimal:
+        if decimal_cols:
+            cols_text = "、".join(decimal_cols[:4])
+            clauses.append(
+                f"{cols_text} 列为纯小数表示（例如 0.1 = 10%、0.05 = 5%），原始数值保持不变，解读或展示时请按百分比换算"
+            )
+        else:
+            clauses.append(
+                "返回数值为纯小数表示（例如 0.1 = 10%、0.05 = 5%），原始数值保持不变，解读或展示时请按百分比换算"
+            )
+    return f"数值口径提示：{'；'.join(clauses)}。"
 
 
 _DATE_SEP_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:$|[\sT])")
@@ -2429,8 +2567,96 @@ def _extract_date_range_from_mapping(
     return None
 
 
-def _format_date_range_label(lo: str, hi: str) -> str:
-    return f"数据日期：{lo}" if lo == hi else f"数据区间：{lo} ~ {hi}"
+_SUMMARY_SINGLE_DATE_BARE_RE = re.compile(r"(数据日期：\d{4}-\d{2}-\d{2})(?![（(])")
+
+
+def _normalize_data_time_label(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    while (s.startswith("（") and s.endswith("）")) or (s.startswith("(") and s.endswith(")")):
+        s = s[1:-1].strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low in ("15:00", "15:00收盘", "15:00 收盘", "收盘", "close", "eod", "daily_close"):
+        return "15:00 收盘"
+    return s
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    if val is True:
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes")
+    return False
+
+
+def _is_explicit_false_flag(val: Any) -> bool:
+    if val is False:
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() in ("false", "0", "no")
+    return False
+
+
+def _extract_data_time_qualifier(payload: Mapping[str, Any]) -> str | None:
+    """从后端响应的顶层 / data / meta / groups 提取日频收盘或显式时点标识（如 15:00 收盘）。"""
+    if not isinstance(payload, Mapping):
+        return None
+    nested_data = payload.get("data") if isinstance(payload.get("data"), Mapping) else None
+    containers: list[Any] = [
+        payload,
+        nested_data,
+        payload.get("meta"),
+        nested_data.get("meta") if isinstance(nested_data, Mapping) else None,
+    ]
+    raw_groups = payload.get("groups")
+    if not isinstance(raw_groups, list) and isinstance(nested_data, Mapping):
+        raw_groups = nested_data.get("groups")
+    if isinstance(raw_groups, list):
+        for g in raw_groups:
+            if isinstance(g, Mapping):
+                containers.append(g)
+                containers.append(g.get("meta"))
+
+    # 1) 优先透出后端显式 data_time_label
+    for c in containers:
+        if not isinstance(c, Mapping):
+            continue
+        label = _normalize_data_time_label(c.get("data_time_label"))
+        if label:
+            return label
+
+    # 2) 优先判定显式 as_of_close（若任意层级显式为 False，则禁止通过 SINGLE_PERIOD 回退为 15:00 收盘）
+    has_explicit_not_close = False
+    for c in containers:
+        if not isinstance(c, Mapping):
+            continue
+        aoc = c.get("as_of_close")
+        if _is_truthy_flag(aoc):
+            return "15:00 收盘"
+        if _is_explicit_false_flag(aoc):
+            has_explicit_not_close = True
+    if has_explicit_not_close:
+        return None
+
+    # 3) 回退至日频周期标识 period_type=="SINGLE_PERIOD"
+    for c in containers:
+        if not isinstance(c, Mapping):
+            continue
+        pt = c.get("period_type")
+        if isinstance(pt, str) and pt.strip().upper() == "SINGLE_PERIOD":
+            return "15:00 收盘"
+    return None
+
+
+def _format_date_range_label(lo: str, hi: str, *, time_qualifier: str | None = None) -> str:
+    if lo == hi:
+        return f"数据日期：{lo}（{time_qualifier}）" if time_qualifier else f"数据日期：{lo}"
+    return f"数据区间：{lo} ~ {hi}"
 
 
 def extract_actual_date_label(payload: Mapping[str, Any]) -> str | None:
@@ -2440,12 +2666,13 @@ def extract_actual_date_label(payload: Mapping[str, Any]) -> str | None:
     1. 明确实际日期/区间字段（actual_*/start_time/end_time/start_date/end_date/target_date/trade_date/data_date/date），
        依次检索顶层、data、meta、groups 及 groups[].results[]；
     2. 仅当上述实际日期字段全部缺失时，回退至后端返回的 as_of_date（避免顶层基准日遮盖嵌套实际日期）。
-    - 单日：返回 `数据日期：YYYY-MM-DD`
+    - 单日：返回 `数据日期：YYYY-MM-DD`；若带日频收盘或显式时点标识，返回 `数据日期：YYYY-MM-DD（15:00 收盘）`（或对应时点文案）
     - 区间：返回 `数据区间：YYYY-MM-DD ~ YYYY-MM-DD`
     """
     if not isinstance(payload, Mapping):
         return None
 
+    time_qualifier = _extract_data_time_qualifier(payload)
     nested_data = payload.get("data") if isinstance(payload.get("data"), Mapping) else None
     candidates: list[Any] = [
         payload,
@@ -2461,7 +2688,7 @@ def extract_actual_date_label(payload: Mapping[str, Any]) -> str | None:
         for container in candidates:
             found = _extract_date_range_from_mapping(container, include_fallback=use_fallback)
             if found is not None:
-                return _format_date_range_label(found[0], found[1])
+                return _format_date_range_label(found[0], found[1], time_qualifier=time_qualifier)
 
         if isinstance(raw_groups, list):
             group_ranges: list[tuple[str, str]] = []
@@ -2477,7 +2704,7 @@ def extract_actual_date_label(payload: Mapping[str, Any]) -> str | None:
             if group_ranges:
                 lo = min(r[0] for r in group_ranges)
                 hi = max(r[1] for r in group_ranges)
-                return _format_date_range_label(lo, hi)
+                return _format_date_range_label(lo, hi, time_qualifier=time_qualifier)
 
             row_ranges: list[tuple[str, str]] = []
             for g in raw_groups:
@@ -2498,7 +2725,7 @@ def extract_actual_date_label(payload: Mapping[str, Any]) -> str | None:
             if row_ranges:
                 lo = min(r[0] for r in row_ranges)
                 hi = max(r[1] for r in row_ranges)
-                return _format_date_range_label(lo, hi)
+                return _format_date_range_label(lo, hi, time_qualifier=time_qualifier)
 
         # 扫描顶层或嵌套 data 下的 rows（支持 dict 行与 columns+list 行）
         raw_rows = payload.get("rows")
@@ -2532,17 +2759,24 @@ def extract_actual_date_label(payload: Mapping[str, Any]) -> str | None:
             if top_row_ranges:
                 lo = min(r[0] for r in top_row_ranges)
                 hi = max(r[1] for r in top_row_ranges)
-                return _format_date_range_label(lo, hi)
+                return _format_date_range_label(lo, hi, time_qualifier=time_qualifier)
 
     return None
 
 
 def append_actual_date_to_summary(summary: str, payload: Mapping[str, Any]) -> str:
-    """将后端实际数据日期/区间显式追加到 status_summary（已有同类文本时不重复追加）。"""
+    """将后端实际数据日期/区间显式追加到 status_summary（已有同类文本或括号时点时不重复拼接）。"""
+    if "数据日期：" in summary:
+        time_qualifier = _extract_data_time_qualifier(payload)
+        if time_qualifier and _SUMMARY_SINGLE_DATE_BARE_RE.search(summary):
+            return _SUMMARY_SINGLE_DATE_BARE_RE.sub(rf"\1（{time_qualifier}）", summary, count=1)
+        return summary
+    if "数据区间：" in summary:
+        return summary
     date_label = extract_actual_date_label(payload)
     if not date_label:
         return summary
-    if date_label in summary or "数据日期：" in summary or "数据区间：" in summary:
+    if date_label in summary:
         return summary
     if summary.endswith("。"):
         return f"{summary[:-1]}，{date_label}。"
