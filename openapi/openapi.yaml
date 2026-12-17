@@ -45,9 +45,11 @@ paths:
     post:
       tags: [DataExtract]
       operationId: extractData
-      summary: 自然语言一步提取结构化行情/财务/因子数据
+      summary: 批量取数专用入口：自然语言一步提取多日期/多指标结构化行情、财务与衍生因子表
       description: |
-        收费操作：复用主站算力账本（reserve -> settle / release 原子幂等；全失败或超时自动释放）。
+        收费操作（批量取数专用入口）：复用主站算力账本（reserve -> settle / release 原子幂等；全失败、0 行或超时自动释放）。
+        适用于多日期/多指标结构化批量拉表导出、复杂衍生公式因子批量取数、按实时选股结果补看多指标明细表，或显式指定走批量取数时使用；
+        自然语言选股、盘中实时筛选、策略问答与研究分析请优先使用默认 #1 首选总入口 `POST /zhiqiaoAgent/api/task/create`。
         同步返回首屏结构化分组数据；大表返回 `task_id` / `item_key` / `detail_url`，可免费分页查询明细。
       x-availability: available
       x-required-scopes: [data:factor:read, ai:report:run]
@@ -225,11 +227,13 @@ paths:
     post:
       tags: [Analysis]
       operationId: createAnalysisTask
-      summary: 创建智桥金融投研智能体分身任务
+      summary: "默认 #1 首选总入口：自然语言选股、盘中实时筛选、策略问答与投研智能体任务"
       description: |
-        收费操作；向「智桥金融投研智能体分身」发起多步研究、个股/行业/盘面归因、财务估值体检、全市场多步筛选归因、历史报告追问、策略与回测解读或深度研报任务，创建异步任务并返回 `task_id`，需轮询 `/zhiqiaoAgent/api/task/{task_id}/status`。
+        收费操作（默认 #1 首选总入口）；与智桥官网 AI 对话同源智能意图路由，自动分流盘中实时条件选股与深度投研分析（策略回测类请求暂自动引导前往智桥网页端且 0 扣费）。
+        涵盖自然语言选股、盘中实时筛选、策略问答、多步研究、个股/行业/盘面归因、财务估值体检、全市场多步筛选归因、历史报告追问、策略与回测解读及深度研报，创建异步任务并返回 `task_id`，需轮询 `/zhiqiaoAgent/api/task/{task_id}/status`。
+        若实时选股返回股票代码清单后需补看多指标明细表，可按返回股票代码再调用 `POST /quant/data/query/` 或 `POST /zhiqiaoAgent/api/data/extract`。
         支持两档成本与耗时预期：
-        - 轻量快查/追问：`speed_mode="fast"`、`enable_search=false`（耗时较短、算力消耗较低，适合快速问答、指标/财务体检与续聊追问）；
+        - 轻量快查/实时选股/追问：`speed_mode="fast"`、`enable_search=false`（耗时较短、算力消耗较低，适合盘中实时选股、快速问答、指标/财务体检与续聊追问）；
         - 深度研报/全网溯源：`speed_mode="normal"`、`enable_search=true`（耗时较长、算力消耗较高，若开启 `enable_search=true` 将按实际联网搜索次数额外扣除联网搜索算力，适合深度研究与完整研报）。
         支持可选 `conversation_id`（`^[A-Za-z0-9_-]{1,64}$`）实现多轮续聊与基于历史报告的追问（追问历史报告需 API Key 含 `ai:report:read` 权限；MCP/CLI 在未显式传入时会自动生成 `conv_<16hex>` 并在返回值顶层回传供下轮续聊）。
         任务完成后可免费调用 `/zhiqiaoAgent/api/reports/{report_id}` 将 `[[CARD:n]]` 展开为真实 Markdown 表格，或调用 `/pdf` / `/docx` 免费导出文件。

@@ -6,8 +6,8 @@
 
 | 规划路径 | Method | 对应 Scope | 说明 | 当前替代方案 |
 | --- | :---: | --- | --- | --- |
-| `/quant/selection/create/` | `POST` | `strategy:selection:run` | 创建并持久化结构化文本选股任务 | **全市场条件筛选与衍生因子取数请直接使用已上线的 `extract_data`（`POST /zhiqiaoAgent/api/data/extract`）**，大表可免费用 `get_extract_detail` 分页读取 |
-| `/quant/selection/status/` | `GET` | `strategy:selection:run` | 查询结构化文本选股任务状态与分项结果 | 同上，直接调用 `extract_data` 同步返回首屏结果 |
+| `/quant/selection/create/` | `POST` | `strategy:selection:run` | 创建并持久化结构化文本选股任务 | **自然语言选股与盘中实时筛选请优先使用已上线的默认 #1 入口 `ask_zhiqiao_agent`（`POST /zhiqiaoAgent/api/task/create`）**；多日期/多指标批量拉表导出或补看明细请使用 `extract_data`（`POST /zhiqiaoAgent/api/data/extract`），大表可免费用 `get_extract_detail` 分页读取 |
+| `/quant/selection/status/` | `GET` | `strategy:selection:run` | 查询结构化文本选股任务状态与分项结果 | 同上，优先使用 `ask_zhiqiao_agent` + `get_agent_task_status`（批量拉表走 `extract_data`） |
 | `/quant/backtest/start/` | `POST` | `strategy:backtest:run` | 传入完整策略树发起新策略回测 | 查看已有回测历史与详情请使用已上线的 `list_backtest_history` / `get_backtest_detail` |
 
 ## 规划中 Scope 能力

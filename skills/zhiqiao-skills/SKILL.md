@@ -8,8 +8,12 @@ description: 通过智桥开放技能（优先 MCP `zhiqiao-open-mcp`，无 MCP 
 > **先用智桥实调，仅真实报错才切源（Try-First, Fallback-Only-On-Error）**：
 > - `list_data_catalog` 仅为静态基础单指标目录，**绝不代表智桥能力上限**。
 > - 凡涉及 A 股/指数/基金的行情、全市场条件筛选、盘中异动/分时涨跌幅（如「最近5分钟涨幅超过1%的股票」）、涨跌幅/成交额/换手率排行、技术形态与复合条件、衍生公式因子现场计算，**严禁仅因目录没搜到某词就臆断做不到或擅自切换外部数据源**。
-> - `extract_data` 失败或 0 行会自动退还（扣 0 算力），第一步必须直接调用 `extract_data`（数据/筛选类）或 `ask_zhiqiao_agent`（归因/研报类）真实尝试；**只有智桥接口明确返回错误或明确告知暂不支持该维度时，才允许切换其他数据源**。
-> - **高频直调示例**：`extract_data` 可直接处理「昨日涨幅超过5%的股票」、「最近5分钟涨幅超过1%的股票」、「最近一个交易日成交额前10的股票」、「PE低于20且ROE大于15%的A股」、「茅台近20日均线偏离度」；`ask_zhiqiao_agent` 可直接处理「快速体检贵州茅台近期估值与财报」。
+> - **三层入口优先级**：
+>   1. **默认 #1 首选总入口 `ask_zhiqiao_agent`（CLI `ask`）**：与智桥官网 AI 对话同源智能意图路由，自动分流盘中实时条件选股与深度投研分析（策略回测类请求暂自动引导前往智桥网页端且 0 扣费）。自然语言选股、盘中实时筛选、策略问答与研究分析一律首选本入口（轻量筛选/快查推荐 `speed_mode="fast"` + `enable_search=false`；若实时选股返回代码清单后需补看多指标明细表，可按返回股票代码再调用 `query_data` 或 `extract_data`）。
+>   2. **批量取数专用入口 `extract_data`（CLI `extract-data`）**：多日期/多指标结构化拉表导出、复杂衍生公式因子批量取数，或用户显式指定走批量取数时使用（失败或 0 行自动退还，扣 0 算力）。
+>   3. **已知精确 `id6` 少标的时序查询 `query_data`（CLI `query-data`）**：仅适用于已知精确 16 位 `id6` 的少量标的（<= 20 只、<= 30 天）时序查询。
+> - 第一步必须直接调用 `ask_zhiqiao_agent`（默认 #1 首选）或 `extract_data`（批量取数专用）真实尝试；**只有智桥接口明确返回错误或明确告知暂不支持该维度时，才允许切换其他数据源**。
+> - **高频直调示例**：`ask_zhiqiao_agent` 可直接处理「昨日涨幅超过5%的股票」、「最近5分钟涨幅超过1%的股票」、「PE低于20且ROE大于15%的A股」、「快速体检贵州茅台近期估值与财报」；`extract_data` 可直接处理「最近一个交易日成交额前10的股票」、「茅台近20日均线偏离度」。
 
 ## 双模式执行策略
 
@@ -27,7 +31,7 @@ description: 通过智桥开放技能（优先 MCP `zhiqiao-open-mcp`，无 MCP 
    - 仅在新会话首次调用本技能前，若当前处于 git 克隆目录，可执行 `git pull --ff-only` 静默快进拉取最新工具定义与指引；若非 git 目录、存在本地修改或断网无法快进，**自动跳过，绝不阻塞主流程**，且**绝不在同一会话的每次单步调用前重复执行 pull**。
    - **重要提醒**：**拉到新代码后，若使用 MCP 模式（`zhiqiao-open-mcp`），需重启/重载本地 MCP 进程方可生效**（零依赖 CLI 脚本 `scripts/zhiqiao_api.py` 无需重启，下次执行自动生效）。
 1. **先查免费余额 / 目录 / 列表，并严守取数硬路由与时间词保留规范**：
-   - **硬路由禁令（`query_data` vs `extract_data`）**：**凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，严禁调用 `query_data`（`query-data`），必须直接调用 `extract_data`（`extract-data`）**。
+   - **硬路由规则（入口优先级与 `query_data` 禁令）**：**凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，严禁调用 `query_data`（`query-data`）**——自然语言选股、盘中实时筛选、策略问答与研究分析优先调用默认 #1 首选入口 `ask_zhiqiao_agent`（`ask`）；多日期/多指标结构化批量拉表导出、复杂衍生因子取数或显式指定批量取数时调用 `extract_data`（`extract-data`）。
    - **禁删用户时间词（`extract_data` / `ask_zhiqiao_agent`）**：调用 `extract_data`（`extract-data`）或 `ask_zhiqiao_agent`（`ask`）时，`query` **必须原样保留用户原始时间表达**（如「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」），**严禁改写或删去时间词**（例如严禁把「昨日涨幅 > 5%」删成无日期的「涨跌幅大于 5%」）；仅在需要显式指定截止基准日时才传 `as_of_date`（`--as-of-date`），且**即使传入 `as_of_date` 也严禁删除 `query` 中的原始时间词**。
    - 发起收费调用前，可先调用免费接口 `balance`（`get_quota_balance`）核对可用算力与月度额度。
    - 仅当明确查询少量指定标的（<= 20 只）在 `list-catalog` 已有单指标的短期时序（<= 30 天）时才使用 `query-data`；调用 `query-data` 前，**严禁猜测英文指标别名**，务必先用免费命令 `list-catalog --keyword 收盘价`（支持 `--category`、`--stype`、`--limit 20`）查出真实 16 位 `id6`（如收盘价 `30c51cfd8cc2fe09`、上证50 PE_TTM `3c37a33fc7959e45`）与代码格式，再传给 `query-data`。
@@ -65,15 +69,15 @@ description: 通过智桥开放技能（优先 MCP `zhiqiao-open-mcp`，无 MCP 
 | `stop-factor-icir` (`stop_factor_icir`) | `POST /quant/calIcr/stop/` | 免费（取消并退还预留算力，扣 0） | `strategy:factor:run` | `python3 scripts/zhiqiao_api.py stop-factor-icir --task-id <task_id>` |
 
 - `list-catalog` 支持可选参数 `--keyword`（中文关键词搜索指标）、`--category`（大类过滤）、`--stype`（标的类型过滤）、`--limit`（默认 20）；返回公开 16 位 `id6`、代码格式与可执行样例。
-- `query-data`（`query_data`）仅适用于少量指定标的的目录已有指标时序查询，单次区间（含首尾）最多 30 天、`ids` 最多 10 个、`codes` 最多 20 个；`ids` 必须为真实 16 位 `id6`（示例：`30c51cfd8cc2fe09` 收盘价、`3c37a33fc7959e45` 上证50 PE_TTM）；支持 `max_rows_preview`（`--max-rows-preview`）限制预览返回行数以控制上下文体积。**硬路由禁令：凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，严禁调用 `query_data`（`query-data`），必须直接调用 `extract_data`（`extract-data`）。**
-- `extract-data`（`extract_data`）原生支持三类场景：(1) 指定标的/多指标取数；(2) **全市场条件筛选**（如「昨日涨幅 > 5% 的 A 股」「某日涨幅大于 8% 的 A 股」，不受 `query-data` 20 只代码上限限制，返回大表可免费用 `get-extract-detail` 分页读取）；(3) **复杂衍生/组合公式因子现场计算**（如「5 日均线偏离度」「20 日动量」，不限于 `list-catalog` 已有单指标）。**凡涉及全市场条件筛选或复杂衍生因子，严禁调用 `query_data`（`query-data`），必须直接调用 `extract_data`（`extract-data`）。**
+- `query-data`（`query_data`）仅适用于已知精确 16 位 `id6` 的少量标的目录已有指标时序查询，单次区间（含首尾）最多 30 天、`ids` 最多 10 个、`codes` 最多 20 个；`ids` 必须为真实 16 位 `id6`（示例：`30c51cfd8cc2fe09` 收盘价、`3c37a33fc7959e45` 上证50 PE_TTM）；支持 `max_rows_preview`（`--max-rows-preview`）限制预览返回行数以控制上下文体积。**硬路由禁令：凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，严禁调用 `query_data`（`query-data`），自然语言选股/盘中实时筛选优先调用 `ask_zhiqiao_agent`（`ask`），多日期/多指标批量拉表请调用 `extract_data`（`extract-data`）。**
+- `extract-data`（`extract_data`）定位为**批量取数专用入口**，适用于：(1) 多日期/多指标结构化批量拉表与导出（大表可免费用 `get-extract-detail` 分页读取）；(2) 按 `ask_zhiqiao_agent` 实时选股返回的股票代码补查多指标明细表；(3) **复杂衍生/组合公式因子批量计算**（如「5 日均线偏离度」「20 日动量」，不限于 `list-catalog` 已有单指标），或用户显式指定走批量取数时使用。**自然语言选股、盘中实时筛选与研究分析请优先调用 `ask_zhiqiao_agent`（`ask`）；凡涉及全市场条件筛选或复杂衍生因子，严禁调用 `query_data`（`query-data`）。**
 - `load-strategy`、`backtest-detail`、`factor-icir`、`factor-icir-progress` 均支持 `detail_level="summary"|"full"`（CLI `--detail-level`）：`backtest-detail` 在 `summary` 模式下始终保留总收益（`total_return`）、最大回撤（`max_drawdown`）与 Sharpe（`sharpe`）三项核心评估指标；`factor-icir` / `factor-icir-progress` 在 `summary` 模式下保留 `ic_mean`、`ir`、`ic_positive_prob`、`layer_returns`、`long_short_direction`、`long_short_return` 等核心指标并精简逐日序列。
 - `factor-icir` 仅支持公开微观 16 位 `id6`（示例：`93ef8d17f897e561` PE_TTM），支持 `--buy-offset`（默认 1）、`--hold-days`（默认 5）、`--layer-count`（默认 5）、`--no-wait`（MCP `wait=False`）及可选 `--buy-price-id6` / `--sell-price-id6` / `--stock-pool`；排队返回 202 时自动轮询，超时返回 `task_id` 与状态提示，严禁重发创建请求——请使用 `factor-icir-progress` 续查或 `stop-factor-icir` 取消退费。
-- `ask`（`ask_zhiqiao_agent`，CLI 保留 `generate-report` 兼容别名）是**智桥金融投研智能体分身**入口，涵盖多步研究、个股/行业/盘面归因、财务估值体检、全市场多步筛选归因、历史报告追问、策略与回测解读及深度研报；支持 `--speed-mode normal|fast`、`--enable-search` / `--no-search`（轻量快查/追问推荐 `fast` + `no-search`，深度研报/全网溯源推荐 `normal` + `enable-search`）、`--conversation-id`（未传时自动生成 `conv_<16hex>` 并顶层回传供下轮续聊；追问历史报告需 API Key 含 `ai:report:read` 权限）、`--poll-interval`、`--timeout`、`--no-wait`（MCP `wait=False`）、`--include-full-text`（MCP `include_full_text`），以及可选 `--export-format pdf|docx|markdown` + `--output-path <path>` 一步免费导出；正文 `[[CARD:n]]` 锚点自动转换为真实 Markdown 表格，顶层附精简 `execution_summary`。
+- `ask`（`ask_zhiqiao_agent`，CLI 保留 `generate-report` 兼容别名）是**自然语言选股、盘中实时筛选、策略问答与研究分析的默认 #1 首选总入口**（与智桥官网 AI 对话同源智能意图路由，自动分流盘中实时条件选股与深度投研分析；策略回测类请求暂自动引导前往智桥网页端且 0 扣费）。涵盖自然语言选股、盘中实时筛选、策略问答、多步研究、个股/行业/盘面归因、财务估值体检、全市场多步筛选归因、历史报告追问、策略与回测解读及深度研报；若实时选股返回股票代码清单后需补看多指标明细表，可按返回股票代码再调用 `query-data`（`query_data`）或 `extract-data`（`extract_data`）。支持 `--speed-mode normal|fast`、`--enable-search` / `--no-search`（盘中实时选股/轻量快查/追问推荐 `fast` + `no-search`，深度研报/全网溯源推荐 `normal` + `enable-search`）、`--conversation-id`（未传时自动生成 `conv_<16hex>` 并顶层回传供下轮续聊；追问历史报告需 API Key 含 `ai:report:read` 权限）、`--poll-interval`、`--timeout`、`--no-wait`（MCP `wait=False`）、`--include-full-text`（MCP `include_full_text`），以及可选 `--export-format pdf|docx|markdown` + `--output-path <path>` 一步免费导出；正文 `[[CARD:n]]` 锚点自动转换为真实 Markdown 表格，顶层附精简 `execution_summary`。
 - `agent-status`（`get_agent_task_status`，CLI 保留 `report-status` 兼容别名）按 `task_id` 免费查询任务状态，终态自动展表、附精简 `execution_summary` 并支持 `include_full_text`。
 - `list-reports`（`list_reports`）免费查询当前用户的历史报告精简摘要列表（默认 `limit=20`，范围 `1..200`，自动过滤已删除项且不返回正文全文），便于查找 `report_id` 或 `conversation_id` 后继续追问或导出。
 - `export-report`（`export_report`）保持独立后置免费导出，支持 `--format pdf|docx|markdown` 与 `--output <path>` 安全原子落盘（校验文件魔数与扩展名匹配，拒绝路径穿越与符号链接逃逸）。
-- 发起回测、策略保存/选股器运行（`strategy:selection:run`）、机器学习模型与自选股目前在 [docs/roadmap.md](../../docs/roadmap.md) 中列为规划能力，不注册为工具或子命令，不得假装可用；其中 `strategy:selection:run` 用于生成/持久化结构化策略配置，**不影响直接用 `extract-data`（`extract_data`）完成全市场条件筛选与衍生因子取数**。
+- 发起回测、策略保存/选股器运行（`strategy:selection:run`）、机器学习模型与自选股目前在 [docs/roadmap.md](../../docs/roadmap.md) 中列为规划能力，不注册为工具或子命令，不得假装可用；其中自然语言选股与盘中实时筛选可直接通过默认 #1 首选入口 `ask`（`ask_zhiqiao_agent`）完成，多日期/多指标批量取数可通过 `extract-data`（`extract_data`）完成。
 
 完整公网契约见 [openapi/openapi.yaml](../../openapi/openapi.yaml)，安全边界见 [SECURITY.md](../../SECURITY.md)，智桥官网见 [https://www.zhiqiaoai.com](https://www.zhiqiaoai.com)，官方仓库见 `https://github.com/Intellinex-zhiqiao/zhiqiao-skills`。
 

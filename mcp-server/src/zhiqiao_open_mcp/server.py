@@ -57,12 +57,21 @@ mcp = FastMCP(
         "For any A-share/index/fund market quotes, full-market conditional screening, intraday alerts/minute-level moves "
         "(e.g. 「最近5分钟涨幅超过1%的股票」), gain/amount/turnover rankings, technical patterns, composite conditions, "
         "or live derived formula factors, NEVER assume Zhiqiao cannot do it or switch to external data sources just because "
-        "a term is not found in list_data_catalog. extract_data auto-refunds on failure or 0 rows (0 quota charged): "
-        "ALWAYS call extract_data (data/screening) or ask_zhiqiao_agent (attribution/research) first; ONLY switch to another "
+        "a term is not found in list_data_catalog. "
+        "ENTRY PRIORITY (3-TIER ROUTING): "
+        "(1) PRIMARY #1 ENTRYPOINT — ask_zhiqiao_agent: Default #1 entrypoint for natural-language stock screening, "
+        "intraday real-time screening, strategy Q&A, and investment research (same smart intent router as Zhiqiao web AI chat; "
+        "auto-routes real-time screening vs deep research, and guides backtest requests to web with 0 quota charged). "
+        "Use speed_mode='fast', enable_search=False for fast screening/Q&A; if real-time screening returns stock codes and "
+        "a multi-metric detail table is needed, follow up with query_data or extract_data using those codes. "
+        "(2) BATCH DATA EXTRACTION — extract_data: Dedicated entrypoint for multi-date/multi-metric structured batch table "
+        "extraction, derived formula factor extraction, or when explicitly requesting batch data export (auto-refunds on failure or 0 rows, 0 quota charged). "
+        "(3) EXACT ID6 SMALL-BATCH TIME-SERIES — query_data: Only for known exact 16-char id6 time-series on small code sets (<=20 codes, <=30 days). "
+        "ALWAYS call ask_zhiqiao_agent (default #1) or extract_data (batch extraction) first; ONLY switch to another "
         "data source if Zhiqiao explicitly returns an error or states that dimension is unsupported. "
-        "High-frequency direct examples: extract_data -> 「昨日涨幅超过5%的股票」「最近5分钟涨幅超过1%的股票」"
-        "「最近一个交易日成交额前10的股票」「PE低于20且ROE大于15%的A股」「茅台近20日均线偏离度」; "
-        "ask_zhiqiao_agent -> 「快速体检贵州茅台近期估值与财报」. "
+        "High-frequency direct examples: ask_zhiqiao_agent -> 「昨日涨幅超过5%的股票」「最近5分钟涨幅超过1%的股票」"
+        "「PE低于20且ROE大于15%的A股」「快速体检贵州茅台近期估值与财报」; "
+        "extract_data -> 「最近一个交易日成交额前10的股票」「茅台近20日均线偏离度」. "
         "Call Zhiqiao public APIs on https://api.zhiqiaocaijing.com using X-Api-Key. Never reveal API keys. "
         "ACTION IRON RULE: When the user explicitly asks for market quotes, full-market screening, derived factors, "
         "financial/valuation checkups, or quick Q&A, EXECUTE DIRECTLY (billable tools execute directly by default; "
@@ -82,9 +91,10 @@ mcp = FastMCP(
         "NEVER re-submit billable creation on timeout. "
         "Detail tools default to detail_level='summary' to keep responses compact; pass detail_level='full' "
         "only when full time-series or AST details are required. "
-        "HARD ROUTING RULE (query_data vs extract_data): For any full-market conditional screening "
+        "HARD ROUTING RULE (query_data prohibition): For any full-market conditional screening "
         "(e.g. '昨日涨幅 > 5% 的 A 股' / A-shares up >5% yesterday) or complex derived/composite factors, "
-        "NEVER call query_data; you MUST call extract_data directly. "
+        "NEVER call query_data; prefer ask_zhiqiao_agent for natural-language/intraday screening, "
+        "or use extract_data for multi-date/multi-metric batch table extraction. "
         "HARD TIME-PHRASE RULE (extract_data & ask_zhiqiao_agent): `query` MUST preserve the user's "
         "original time expressions verbatim (e.g. 「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」); "
         "NEVER rewrite or delete time words (e.g. NEVER strip 「昨日涨幅 > 5%」 into dateless 「涨跌幅大于 5%」). "
@@ -935,10 +945,10 @@ async def query_data(
     dry_run: bool = False,
     max_rows_preview: int = 100,
 ) -> dict[str, Any]:
-    """按指标 ID 批量查询因子库时序（收费，按查询规模阶梯扣算力，起步 2 算力，全失败自动退还，需 data:factor:read）。
+    """已知精确 id6 的少量标的时序查询（收费，按查询规模阶梯扣算力，起步 2 算力，全失败自动退还，需 data:factor:read）。
 
-    硬路由禁令：凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，严禁调用 query_data，
-    必须直接调用 extract_data。
+    硬路由禁令：凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，严禁调用 query_data；
+    自然语言选股/盘中实时筛选请优先调用 ask_zhiqiao_agent，多日期/多指标批量拉表或复杂衍生因子取数请调用 extract_data。
 
     默认直接执行；仅传 dry_run=true（或兼容参数 require_confirm=false）时返回不扣费的参数与计费预演。
     单次区间（含首尾）最多 30 天、ids 最多 10 个、codes 最多 20 个；自动消费后端 code_names 并在摘要与预览行展示股票代码与中文简称。
@@ -1002,20 +1012,20 @@ async def extract_data(
     dry_run: bool = False,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """自然语言一步提取结构化行情/财务/因子数据（收费，扣算力，需 data:factor:read 或 ai:report:run）。
+    """批量取数专用入口：自然语言一步提取多日期/多指标结构化行情、财务或衍生公式因子表（收费，扣算力，失败或 0 行自动退还，需 data:factor:read 或 ai:report:run）。
 
-    硬路由规则：凡涉及全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」）或复杂衍生因子，严禁调用 query_data，
-    必须直接调用 extract_data。
+    路由定位：自然语言选股、盘中实时筛选、策略问答与研究分析请优先使用默认 #1 首选总入口 ask_zhiqiao_agent；
+    本工具专用于多日期/多指标结构化批量拉表导出、复杂衍生公式因子取数、按选股结果补看多指标明细表，或用户显式指定走批量取数时使用。
+    硬路由禁令：凡涉及全市场条件筛选或复杂衍生因子，严禁调用 query_data。
 
     禁删用户时间词：query 必须原样保留用户原始时间表达（如「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」），
     严禁改写或删去时间词（例如严禁把「昨日涨幅 > 5%」删成无日期的「涨跌幅大于 5%」）；
     仅在需要显式指定截止基准日时才传 as_of_date，且即使传入 as_of_date 也严禁删除 query 中的原始时间词。
 
-    原生支持三类场景：
-    (1) 指定标的/多指标取数（返回显式包含股票代码 code 与中文简称 name）；
-    (2) 全市场条件筛选（如「昨日涨幅 > 5% 的 A 股」「某日涨幅大于 8% 的 A 股」，不受 query_data 20 只代码上限限制，
-        大表可免费用 get_extract_detail 分页读取）；
-    (3) 复杂衍生/组合公式因子现场计算（如「5 日均线偏离度」「20 日动量」，不限于 list_data_catalog 已有单指标）。
+    适用场景：
+    (1) 多日期/多指标结构化批量拉表与导出（返回显式包含股票代码 code 与中文简称 name，大表可免费用 get_extract_detail 分页读取）；
+    (2) 按 ask_zhiqiao_agent 实时选股返回的股票代码补查多指标明细表；
+    (3) 复杂衍生/组合公式因子批量计算（如「5 日均线偏离度」「20 日动量」，不限于 list_data_catalog 已有单指标）。
 
     默认直接执行；仅传 dry_run=true（或兼容参数 require_confirm=false）时返回不扣费的参数与计费预演。
     大表返回首屏预览与 extract_id / item_key，可配合 get_extract_detail 免费分页拉取。
@@ -1346,16 +1356,18 @@ async def ask_zhiqiao_agent(
     idempotency_key: str | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """调用智桥金融投研智能体分身（收费，需 ai:report:run；追问历史报告需 ai:report:read）。
+    """自然语言选股、盘中实时筛选、策略问答与研究分析的默认 #1 首选总入口（收费，需 ai:report:run；追问历史报告需 ai:report:read）。
 
-    涵盖多步研究、个股/行业/盘面归因、财务估值体检、全市场多步筛选归因、历史报告追问、
-    策略与回测解读及深度研报；完成后也可单独调用免费工具 export_report 导出 PDF/DOCX/Markdown。
+    与智桥官网 AI 对话同源智能意图路由，自动分流盘中实时条件选股与深度投研分析；策略回测类请求暂自动引导前往智桥网页端且 0 扣费。
+    涵盖自然语言选股、盘中实时条件筛选、策略问答、多步研究、个股/行业/盘面归因、财务估值体检、全市场多步筛选归因、
+    历史报告追问、策略与回测解读及深度研报；完成后也可单独调用免费工具 export_report 导出 PDF/DOCX/Markdown。
+    若实时选股返回股票代码清单后需补看多指标明细表，可按返回的股票代码再调用 query_data 或 extract_data。
 
     禁删用户时间词：query 必须原样保留用户原始时间表达（如「昨日」「今日」「上周五」「2026-12-11」「近5个交易日」），
     严禁改写或删去时间词（例如严禁把「昨日涨幅 > 5%」删成无日期的「涨跌幅大于 5%」）。
 
     轻重档成本与耗时预期：
-    - 轻量快查/追问：speed_mode="fast", enable_search=False（耗时较短、算力消耗较低，适合快速问答、单指标/财务体检与续聊追问）
+    - 轻量快查/实时选股/追问：speed_mode="fast", enable_search=False（耗时较短、算力消耗较低，适合盘中实时选股、快速问答、单指标/财务体检与续聊追问）
     - 深度研报/全网溯源：speed_mode="normal", enable_search=True（耗时较长、算力消耗较高，含联网检索配额，适合深度研究与完整研报）
 
     默认直接执行；仅传 dry_run=true（或兼容参数 require_confirm=false）时返回不扣费的参数与计费预演。
