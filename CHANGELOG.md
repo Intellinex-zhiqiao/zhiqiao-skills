@@ -4,7 +4,17 @@
 
 ## [Unreleased]
 
-- **公网直连对齐**：默认基址切换为 `https://api.zhiqiaocaijing.com`，默认鉴权头切换为 `X-Api-Key: sk-...`（兼容 `Authorization: Bearer sk-...`），前缀校验放宽为 `sk-`，环境变量支持 `ZHIQIAO_API_KEY` / `ZHIQIAO_BASE_URL`（向下兼容 `ZHIQIAO_OPEN_*`）。
+## [0.2.0] - 2026-12-17
+
+### Added & Changed
+
+- **全量 10,000 行 CSV 免费导出（MinIO 流式直出）**：新增 `export_extract_csv`（CLI `export-extract-csv`，`GET /zhiqiaoAgent/api/task/{task_id}/extract_detail/export?format=csv`），0 额外算力流式落盘 UTF-8 BOM CSV，仅向上下文返回前 20 行预览防撑爆。
+- **`extract_data` 1A 阶梯计费**：基础 1 算力（含 200 行 × 5 列），超出每 +500 行 +1、每 +5 列 +1，封顶 20 算力；0 行或失败自动退还（扣 0 算力）；分页 `get_extract_detail` 与全量 CSV 导出免费。
+- **三层真实限流与 Tushare 分批循环范式**：明确全局 `5 QPS`（按账号 / `user_id`）、在途并发上限（`extract_data` 单实例并发 `4`、排队超 `2s` 返 `429`、单次超时 `54s`；VIP 0~4 在途计费任务并发 `2/2/3/5/8` 路）与单次 `10,000` 行硬上限，提供按交易日分批拉取并落盘拼表范式。
+- **国内免翻墙 `open-kit` 文档与一键下载包**：公开 `https://api.zhiqiaocaijing.com/zhiqiaoAgent/open-kit/llms.txt`（同前缀支持 `README.md`、`AGENTS.md`、`SKILL.md`、`openapi.yaml`）及一键完整代码包 `zhiqiao-skills.zip`。
+- **24 小时节流、1.5 秒非阻塞版本更新检测**：`llms.txt` 增加 `Kit-Version: 0.2.0`；MCP 进程首次发现新版本时在工具返回中附带 `_update_notice`，CLI 仅向 `stderr` 输出 1 行提醒（绝不污染 `stdout` JSON、绝不静默覆写本地代码，支持 `ZHIQIAO_DISABLE_UPDATE_CHECK=1` 关闭）。
+- **`#1 首选 ask_zhiqiao_agent` 与 `extract_data` `NOT FOR / 严禁使用` 边界**：全口径统一默认 `#1 首选 ask_zhiqiao_agent`（头号正例「统计近30日首板进2板概率、次日平均涨幅及上涨概率」），严禁将统计概率/胜率/晋级率/次日平均涨幅/归因/研究结论误路由至 `extract_data`。
+- **公网直连对齐**：默认基址切换为 `https://api.zhiqiaocaijing.com`，默认鉴权头切换为 `X-Api-Key: <YOUR_ZHIQIAO_API_KEY>`（兼容 `Authorization: Bearer <YOUR_ZHIQIAO_API_KEY>`），前缀校验放宽为 `sk-`，环境变量支持 `ZHIQIAO_API_KEY` / `ZHIQIAO_BASE_URL`（向下兼容 `ZHIQIAO_OPEN_*`）。
 - **新增旗舰工具**：新增 `extract_data`（`POST /zhiqiaoAgent/api/data/extract`）与 `get_extract_detail`（`GET /zhiqiaoAgent/api/task/{task_id}/extract_detail`），支持自然语言一步取结构化数据与大表免费分页。
 - **路由与 Scope 全面归一**：MCP 工具对齐公网真实路径（`list_data_catalog`、`list_strategies`、`query_data`、`generate_analysis_report`）；OpenAPI 全面迁移至 13 项三段式 Scope（含 `ml:model:read` 读取机器学习模型、`ml:task:run` 运行机器学习）。
 - **错误体与轮询增强**：兼容 AI 服务（`/zhiqiaoAgent`）的 `detail`/`error` 与量化服务（`/quant`）的 `statusCode`/`data.error` 错误体，统一归一化 `invalid` / `scope_denied` / `ip_denied` / `route_not_allowed` / `forbidden` / `validation_error` / `quota_insufficient` / `rate_limited` / `upstream_unavailable`；异步轮询兼容 `task_id` 与 `job_id`。

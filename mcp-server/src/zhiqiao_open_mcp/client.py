@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import datetime
 import inspect
 import os
@@ -60,6 +61,7 @@ _INT_STR_RE = re.compile(r"^-?\d+$")
 _DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])")
 _VALID_DETAIL_LEVELS = {"summary", "full"}
 REPORT_PREVIEW_MAX_CHARS = 3000
+CSV_PREVIEW_MAX_ROWS = 20
 
 ProgressCallback = Callable[[float, float | None, str | None], Awaitable[None] | None]
 
@@ -392,7 +394,7 @@ class ZhiqiaoOpenClient:
     """对公网直连请求组装、确认门、三套错误归一化和异步任务轮询做统一封装。
 
     - 默认基址：`https://api.zhiqiaocaijing.com`（支持 `ZHIQIAO_BASE_URL` / `ZHIQIAO_OPEN_BASE_URL`）。
-    - 默认鉴权头：`X-Api-Key: sk-...`（可选 `auth_scheme="bearer"` 发送 `Authorization: Bearer sk-...`）。
+    - 默认鉴权头：`X-Api-Key: <YOUR_ZHIQIAO_API_KEY>`（可选 `auth_scheme="bearer"` 发送 `Authorization: Bearer <YOUR_ZHIQIAO_API_KEY>`）。
     - API Key 读取优先级：显式参数 > 环境变量 `ZHIQIAO_API_KEY` > 旧环境变量 `ZHIQIAO_OPEN_API_KEY` > 本机加密保险箱；前缀要求 `sk-`。
     """
 
@@ -584,6 +586,72 @@ class ZhiqiaoOpenClient:
             response.headers.get("Content-Disposition"),
         )
 
+    async def stream_to_file(
+        self,
+        method: str,
+        path: str,
+        target: Path,
+        *,
+        params: Mapping[str, Any] | None = None,
+        accept: str = "*/*",
+        timeout: float | None = None,
+        chunk_size: int = 65536,
+    ) -> tuple[int, str, str | None]:
+        """流式分块下载大文件（如全量 CSV）并原子落盘：禁止跟随 3xx 重定向，非 2xx 统一走 JSON 错误解析。"""
+        kwargs: dict[str, Any] = {
+            "params": params,
+            "headers": {"Accept": accept},
+        }
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.parent.is_symlink() or target.is_symlink():
+            raise ValueError("目标路径或其父目录为符号链接，已拒绝写入。")
+
+        try:
+            async with self._http.stream(method, path, **kwargs) as response:
+                if 300 <= response.status_code < 400:
+                    raise ApiError(
+                        response.status_code,
+                        "REDIRECT_BLOCKED",
+                        "redirect blocked to protect API key",
+                        response.headers.get("X-Request-Id"),
+                        category="redirect_blocked",
+                    )
+                if response.is_error:
+                    await response.aread()
+                    self._raise_api_error(response)
+
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(target.parent),
+                    prefix=f".{target.name}.",
+                    suffix=".tmp",
+                )
+                bytes_written = 0
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        async for chunk in response.aiter_bytes(chunk_size=chunk_size):
+                            if chunk:
+                                handle.write(chunk)
+                                bytes_written += len(chunk)
+                        handle.flush()
+                    os.replace(tmp_name, target)
+                except BaseException:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+
+                return (
+                    bytes_written,
+                    response.headers.get("Content-Type", ""),
+                    response.headers.get("Content-Disposition"),
+                )
+        except httpx.HTTPError as exc:
+            raise GatewayError(f"gateway transport error: {type(exc).__name__}") from exc
+
     def _raise_api_error(self, response: httpx.Response) -> None:
         request_id = response.headers.get("X-Request-Id")
         retry_after = _parse_retry_after(response.headers.get("Retry-After"))
@@ -621,6 +689,9 @@ class ZhiqiaoOpenClient:
             out = dict(data) if isinstance(data, Mapping) else {"result": data}
             if isinstance(payload.get("code_names"), Mapping) and "code_names" not in out:
                 out["code_names"] = dict(payload["code_names"])
+            for passthrough_key in ("quota_cost", "storage_tier", "export_url"):
+                if passthrough_key in payload and payload[passthrough_key] is not None and passthrough_key not in out:
+                    out[passthrough_key] = payload[passthrough_key]
             return out
         return dict(payload)
 
@@ -1004,6 +1075,7 @@ def build_billing_summary(
         qc.get("amount"),
         scalar_qc,
         meta.get("quota_charged"),
+        meta.get("quota_cost"),
         meta.get("total_quota"),
         data.get("quota_cost"),
         data.get("quota_charged"),
@@ -1410,6 +1482,100 @@ def atomic_write_bytes(target: Path, data: bytes) -> int:
             pass
         raise
     return len(data)
+
+
+def validate_task_id(task_id: str) -> str:
+    """校验 task_id 格式，禁止控制字符、路径穿越段与特殊路径分隔符。"""
+    raw = str(task_id or "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("task_id 禁止包含控制字符。")
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or cleaned.startswith(".")
+        or not _REPORT_ID_RE.fullmatch(cleaned)
+    ):
+        raise ValueError("task_id 格式非法，禁止包含路径分隔符或特殊字符。")
+    return cleaned
+
+
+def validate_csv_export_path(output_path: str | None, *, task_id: str) -> Path:
+    """校验全量 CSV 导出路径：禁止 '..' 路径穿越与符号链接逃逸，强制 .csv 后缀；留空时使用当前目录安全默认文件名。"""
+    clean_tid = validate_task_id(task_id)
+    raw_input = str(output_path or "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_input):
+        raise ValueError("output_path 禁止包含控制字符。")
+
+    raw_str = raw_input.strip()
+    if not raw_str:
+        raw_str = f"zhiqiao_extract_{clean_tid}.csv"
+    if raw_str.endswith(("/", "\\")):
+        raise ValueError("output_path 不能以目录分隔符结尾。")
+    if _DRIVE_REL_RE.match(raw_str):
+        raise ValueError("output_path 禁止使用驱动器相对路径。")
+
+    raw_parts = [p for p in re.split(r"[\\/]+", raw_str) if p]
+    if ".." in raw_parts:
+        raise ValueError("output_path 禁止包含 '..' 路径穿越段。")
+
+    raw_path = Path(raw_str)
+    if (raw_path.drive and not raw_path.root) or (os.name == "nt" and not raw_path.drive and bool(raw_path.root)):
+        raise ValueError("output_path 必须为明确的相对路径或带盘符绝对路径。")
+
+    if raw_path.suffix.lower() != ".csv":
+        raise ValueError("output_path 必须以 .csv 结尾。")
+
+    cwd_resolved = Path.cwd().resolve()
+    is_relative = not raw_path.is_absolute()
+    candidate = (cwd_resolved / raw_path) if is_relative else raw_path
+
+    check_chain = [candidate, *candidate.parents]
+    for ancestor in check_chain:
+        if ancestor.exists() or ancestor.is_symlink():
+            if ancestor.is_symlink():
+                raise ValueError(f"output_path 包含符号链接，已拒绝写入：{ancestor}")
+        if is_relative and ancestor == cwd_resolved:
+            break
+
+    if candidate.exists() and candidate.is_dir():
+        raise ValueError("output_path 不能指向已有目录。")
+
+    parent_resolved = candidate.parent.resolve()
+    final_resolved = parent_resolved / candidate.name
+    if is_relative:
+        try:
+            final_resolved.relative_to(cwd_resolved)
+        except ValueError as exc:
+            raise ValueError("相对 output_path 解析后越出当前工作目录，已拒绝写入。") from exc
+
+    return final_resolved
+
+
+def summarize_csv_file(target: Path, *, preview_limit: int = CSV_PREVIEW_MAX_ROWS) -> dict[str, Any]:
+    """流式统计本地 CSV 行数与表头，仅提取前 preview_limit 行预览，绝不将大表全量塞入上下文。"""
+    columns: list[str] = []
+    preview_rows: list[dict[str, str]] = []
+    total_rows = 0
+    with target.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.reader(handle)
+        header = next(reader, None)
+        if header is not None:
+            columns = [str(col) for col in header]
+            for row in reader:
+                total_rows += 1
+                if len(preview_rows) < preview_limit:
+                    if columns:
+                        padded = list(row) + [""] * max(0, len(columns) - len(row))
+                        preview_rows.append({col: padded[idx] for idx, col in enumerate(columns)})
+                    else:
+                        preview_rows.append({f"col_{idx}": val for idx, val in enumerate(row)})
+    return {
+        "columns": columns,
+        "total_rows": total_rows,
+        "preview_rows": preview_rows,
+        "truncated": total_rows > len(preview_rows),
+    }
 
 
 _BACKTEST_METRIC_ALIASES: dict[str, tuple[str, ...]] = {

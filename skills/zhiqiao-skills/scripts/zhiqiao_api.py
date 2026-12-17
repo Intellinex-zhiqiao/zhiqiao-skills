@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """智桥公网开放 API 零第三方依赖直调脚本（仅使用 Python 3 标准库）。
 
-支持 16 个已上线公网接口：
+支持 17 个已上线公网接口：
   - balance              (免费) GET  /vip/open/balance
   - list-catalog         (免费) GET  /quant/data/catalog/（支持 keyword/category/stype/limit）
   - list-strategies      (免费) POST /quant/listStrategiesBySession/
@@ -11,6 +11,7 @@
   - query-data           (收费) POST /quant/data/query/（支持 --max-rows-preview）
   - extract-data         (收费) POST /zhiqiaoAgent/api/data/extract
   - get-extract-detail   (免费) GET  /zhiqiaoAgent/api/task/{task_id}/extract_detail
+  - export-extract-csv   (免费) GET  /zhiqiaoAgent/api/task/{task_id}/extract_detail/export?format=csv
   - ask                  (收费) POST /zhiqiaoAgent/api/task/create + 轮询 /status（智桥金融投研智能体分身；兼容别名 generate-report）
   - agent-status         (免费) GET  /zhiqiaoAgent/api/task/{task_id}/status（完成时自动展表与瘦身；兼容别名 report-status）
   - list-reports         (免费) GET  /zhiqiaoAgent/api/reports（历史报告精简摘要列表，支持 --limit 1~200）
@@ -22,13 +23,14 @@
 安全约束：
   - API Key 优先从 ZHIQIAO_API_KEY（兼容 ZHIQIAO_OPEN_API_KEY）环境变量读取，未设置时自动从本机系统加密保险箱读取，禁止 CLI 传入明文。
   - 收费命令默认直接执行并附带唯一 Idempotency-Key；传入 --dry-run 时仅预览请求参数与计费说明、不发起网络请求且不扣算力（保留 --confirm 向下兼容）。
-  - 所有错误与日志均自动脱敏，严禁回显 sk-... 明文。
+  - 所有错误与日志均自动脱敏，严禁回显以 sk- 开头的明文 Key。
   - 报告落盘严禁路径穿越、符号链接逃逸与扩展名不匹配，采用同目录临时文件原子替换。
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime
 import getpass
 import json
@@ -51,6 +53,9 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 import key_store  # noqa: E402
 
+__version__ = "0.2.0"
+KIT_VERSION = __version__
+
 DEFAULT_BASE_URL = "https://api.zhiqiaocaijing.com"
 DEFAULT_AUTH_SCHEME = "x-api-key"
 DEFAULT_TIMEOUT_SECONDS = 60.0
@@ -58,6 +63,7 @@ EXTRACT_DEFAULT_TIMEOUT_SECONDS = 70.0
 EXPORT_DEFAULT_TIMEOUT_SECONDS = 120.0
 DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 DEFAULT_POLL_TIMEOUT_SECONDS = 300.0
+CSV_PREVIEW_MAX_ROWS = 20
 
 ATTRIBUTION_SOURCE = "智桥财经"
 ATTRIBUTION_WEBSITE = "https://www.zhiqiaoai.com"
@@ -419,6 +425,9 @@ def _unwrap_data(payload: Mapping[str, Any]) -> dict[str, Any]:
         out = dict(data) if isinstance(data, Mapping) else {"result": data}
         if isinstance(payload.get("code_names"), Mapping) and "code_names" not in out:
             out["code_names"] = dict(payload["code_names"])
+        for passthrough_key in ("quota_cost", "storage_tier", "export_url"):
+            if passthrough_key in payload and payload[passthrough_key] is not None and passthrough_key not in out:
+                out[passthrough_key] = payload[passthrough_key]
         return out
     return dict(payload)
 
@@ -458,7 +467,7 @@ def http_request(
 
     headers: dict[str, str] = {
         "Accept": "application/json",
-        "User-Agent": "zhiqiao-skills-cli/0.1.0",
+        "User-Agent": f"zhiqiao-skills-cli/{__version__}",
     }
     if auth_scheme == "bearer":
         headers["Authorization"] = f"Bearer {api_key}"
@@ -544,7 +553,7 @@ def http_request_bytes(
 
     headers: dict[str, str] = {
         "Accept": accept,
-        "User-Agent": "zhiqiao-skills-cli/0.2.0",
+        "User-Agent": f"zhiqiao-skills-cli/{__version__}",
     }
     if auth_scheme == "bearer":
         headers["Authorization"] = f"Bearer {api_key}"
@@ -559,6 +568,109 @@ def http_request_bytes(
             ctype = resp_headers.get("Content-Type", "") if hasattr(resp_headers, "get") else ""
             cdisp = resp_headers.get("Content-Disposition") if hasattr(resp_headers, "get") else None
             return content, str(ctype or ""), cdisp
+    except urllib.error.HTTPError as exc:
+        raw_headers = exc.headers or {}
+        request_id = raw_headers.get("X-Request-Id")
+        retry_after = _parse_retry_after(raw_headers.get("Retry-After"))
+        try:
+            body_text = exc.read().decode("utf-8", errors="replace")
+            body = json.loads(body_text) if body_text else None
+        except Exception:
+            body = None
+        code, message, quota_code = extract_error_fields(exc.code, body)
+        category = classify_error(exc.code, code, message, quota_code)
+        if category == "quota_insufficient" and QUOTA_INSUFFICIENT_GUIDANCE not in message:
+            clean_msg = message.strip()
+            if not clean_msg or clean_msg.lower() in {f"http {exc.code}", "quota_insufficient", "4001"}:
+                message = QUOTA_INSUFFICIENT_GUIDANCE
+            else:
+                sep = "" if clean_msg.endswith(("。", "!", "！", ".", ";", "；")) else "。"
+                message = f"{clean_msg}{sep}{QUOTA_INSUFFICIENT_GUIDANCE}"
+        raise CliError(
+            category,
+            code,
+            redact_secrets(message, api_key),
+            status_code=exc.code,
+            request_id=request_id,
+            retry_after=retry_after,
+            quota_code=quota_code,
+        ) from None
+    except (TimeoutError, socket.timeout):
+        raise CliError("timeout", "REQUEST_TIMEOUT", f"请求超时（>{timeout:g}s）。") from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise CliError("timeout", "REQUEST_TIMEOUT", f"请求超时（>{timeout:g}s）。") from None
+        reason_name = type(exc.reason).__name__ if exc.reason is not None else "URLError"
+        raise CliError("network_error", "NETWORK_ERROR", f"网络传输失败（{reason_name}）。") from None
+
+
+def http_stream_to_file(
+    method: str,
+    path: str,
+    target: Path,
+    *,
+    base_url: str,
+    api_key: str,
+    auth_scheme: str,
+    query_params: Mapping[str, Any] | None = None,
+    accept: str = "text/csv, application/json",
+    timeout: float = EXPORT_DEFAULT_TIMEOUT_SECONDS,
+    opener: Callable[..., Any] = _NO_REDIRECT_OPENER,
+    chunk_size: int = 65536,
+) -> tuple[int, str, str | None]:
+    """流式分块下载全量 CSV 并原子落盘，禁止跟随 3xx 重定向，错误响应按 JSON 解析并脱敏。"""
+    url = f"{base_url}{path}"
+    if query_params:
+        encoded = urllib.parse.urlencode(
+            {k: ("true" if v is True else "false" if v is False else str(v)) for k, v in query_params.items()}
+        )
+        url = f"{url}?{encoded}"
+
+    headers: dict[str, str] = {
+        "Accept": accept,
+        "User-Agent": f"zhiqiao-skills-cli/{__version__}",
+    }
+    if auth_scheme == "bearer":
+        headers["Authorization"] = f"Bearer {api_key}"
+    else:
+        headers["X-Api-Key"] = api_key
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.parent.is_symlink() or target.is_symlink():
+        raise CliError("validation_error", "SYMLINK_PATH_BLOCKED", "目标路径或其父目录为符号链接，已拒绝写入。")
+
+    req = urllib.request.Request(url, headers=headers, method=method.upper())
+    try:
+        with opener(req, timeout=timeout) as resp:
+            resp_headers = getattr(resp, "headers", None) or {}
+            ctype = resp_headers.get("Content-Type", "") if hasattr(resp_headers, "get") else ""
+            cdisp = resp_headers.get("Content-Disposition") if hasattr(resp_headers, "get") else None
+            fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
+            bytes_written = 0
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    while True:
+                        try:
+                            chunk = resp.read(chunk_size)
+                        except TypeError:
+                            chunk = resp.read()
+                            if chunk:
+                                handle.write(chunk)
+                                bytes_written += len(chunk)
+                            break
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        bytes_written += len(chunk)
+                    handle.flush()
+                os.replace(tmp_name, target)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            return bytes_written, str(ctype or ""), cdisp
     except urllib.error.HTTPError as exc:
         raw_headers = exc.headers or {}
         request_id = raw_headers.get("X-Request-Id")
@@ -626,7 +738,7 @@ def build_billing_summary(data: Mapping[str, Any], *, default_search_zero: bool 
     total_quota = _pick(
         billing.get("total_quota"), billing.get("quota_charged"), billing.get("quota_cost"), billing.get("amount"),
         qc.get("total_quota"), qc.get("amount"), scalar_qc,
-        meta.get("quota_charged"), meta.get("total_quota"),
+        meta.get("quota_charged"), meta.get("quota_cost"), meta.get("total_quota"),
         data.get("quota_cost"), data.get("quota_charged"), data.get("total_quota"),
     )
     search_quota = _pick(billing.get("search_quota"), qc.get("search_quota"), meta.get("search_quota"), data.get("search_quota"))
@@ -1393,6 +1505,83 @@ def atomic_write_bytes(target: Path, data: bytes) -> int:
             pass
         raise
     return len(data)
+
+
+def validate_task_id(task_id: str) -> str:
+    raw = str(task_id or "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise CliError("validation_error", "INVALID_TASK_ID", "task_id 禁止包含控制字符。")
+    cleaned = raw.strip()
+    if not cleaned or ".." in cleaned or cleaned.startswith(".") or not _REPORT_ID_RE.fullmatch(cleaned):
+        raise CliError("validation_error", "INVALID_TASK_ID", "task_id 格式非法，禁止包含路径分隔符或特殊字符。")
+    return cleaned
+
+
+def validate_csv_export_path(output_path: str | None, *, task_id: str) -> Path:
+    clean_tid = validate_task_id(task_id)
+    raw_input = str(output_path or "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_input):
+        raise CliError("validation_error", "INVALID_EXPORT_PATH", "output_path 禁止包含控制字符。")
+    raw_str = raw_input.strip()
+    if not raw_str:
+        raw_str = f"zhiqiao_extract_{clean_tid}.csv"
+    if raw_str.endswith(("/", "\\")):
+        raise CliError("validation_error", "INVALID_EXPORT_PATH", "output_path 不能以目录分隔符结尾。")
+    if _DRIVE_REL_RE.match(raw_str):
+        raise CliError("validation_error", "INVALID_EXPORT_PATH", "output_path 禁止使用驱动器相对路径。")
+    raw_parts = [p for p in re.split(r"[\\/]+", raw_str) if p]
+    if ".." in raw_parts:
+        raise CliError("validation_error", "PATH_TRAVERSAL_BLOCKED", "output_path 禁止包含 '..' 路径穿越段。")
+    raw_path = Path(raw_str)
+    if (raw_path.drive and not raw_path.root) or (os.name == "nt" and not raw_path.drive and bool(raw_path.root)):
+        raise CliError("validation_error", "INVALID_EXPORT_PATH", "output_path 必须为明确的相对路径或带盘符绝对路径。")
+    if raw_path.suffix.lower() != ".csv":
+        raise CliError("validation_error", "EXTENSION_MISMATCH", "output_path 必须以 .csv 结尾。")
+
+    cwd_resolved = Path.cwd().resolve()
+    is_relative = not raw_path.is_absolute()
+    candidate = (cwd_resolved / raw_path) if is_relative else raw_path
+    for ancestor in [candidate, *candidate.parents]:
+        if ancestor.exists() or ancestor.is_symlink():
+            if ancestor.is_symlink():
+                raise CliError("validation_error", "SYMLINK_PATH_BLOCKED", f"output_path 包含符号链接，已拒绝写入：{ancestor}")
+        if is_relative and ancestor == cwd_resolved:
+            break
+    if candidate.exists() and candidate.is_dir():
+        raise CliError("validation_error", "INVALID_EXPORT_PATH", "output_path 不能指向已有目录。")
+    parent_resolved = candidate.parent.resolve()
+    final_resolved = parent_resolved / candidate.name
+    if is_relative:
+        try:
+            final_resolved.relative_to(cwd_resolved)
+        except ValueError:
+            raise CliError("validation_error", "PATH_TRAVERSAL_BLOCKED", "相对 output_path 解析后越出当前工作目录，已拒绝写入。") from None
+    return final_resolved
+
+
+def summarize_csv_file(target: Path, *, preview_limit: int = CSV_PREVIEW_MAX_ROWS) -> dict[str, Any]:
+    columns: list[str] = []
+    preview_rows: list[dict[str, str]] = []
+    total_rows = 0
+    with target.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.reader(handle)
+        header = next(reader, None)
+        if header is not None:
+            columns = [str(col) for col in header]
+            for row in reader:
+                total_rows += 1
+                if len(preview_rows) < preview_limit:
+                    if columns:
+                        padded = list(row) + [""] * max(0, len(columns) - len(row))
+                        preview_rows.append({col: padded[idx] for idx, col in enumerate(columns)})
+                    else:
+                        preview_rows.append({f"col_{idx}": val for idx, val in enumerate(row)})
+    return {
+        "columns": columns,
+        "total_rows": total_rows,
+        "preview_rows": preview_rows,
+        "truncated": total_rows > len(preview_rows),
+    }
 
 
 def _suggest_catalog_keyword(bad_ids: list[str]) -> str:
@@ -2675,6 +2864,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_det.add_argument("--include-preset", action="store_true", help="是否包含预设字段")
     p_det.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数")
 
+    p_exp_csv = sub.add_parser(
+        "export-extract-csv",
+        help="免费流式导出 extract-data 全量大表为本地 UTF-8 BOM CSV（最多 10,000 行，0 额外算力，仅返回前 20 行预览防撑爆上下文）",
+    )
+    p_exp_csv.add_argument("--task-id", "--extract-id", dest="task_id", required=True, help="extract-data 返回的 task_id / extract_id")
+    p_exp_csv.add_argument("--output", "--output-path", dest="output", default=None, help="可选本地输出路径（必须以 .csv 结尾，禁止 '..' 路径穿越；留空默认保存到当前目录 zhiqiao_extract_<task_id>.csv）")
+    p_exp_csv.add_argument("--round", type=int, default=1, help="轮次（默认 1）")
+    p_exp_csv.add_argument("--task-index", type=int, default=0, help="子任务序号（默认 0）")
+    p_exp_csv.add_argument("--item-key", default="", help="可选大表 item_key")
+    p_exp_csv.add_argument("--timeout", type=float, default=None, help="单次下载超时秒数（默认 120s）")
+
     p_rep = sub.add_parser(
         "ask",
         aliases=["generate-report"],
@@ -3107,6 +3307,8 @@ def run_cli(
         if args.command == "export-report":
             validate_report_id(args.report_id)
             validate_export_path(args.output, args.format)
+        if args.command == "export-extract-csv":
+            validate_csv_export_path(args.output, task_id=args.task_id)
 
         base_url = resolve_base_url()
         auth_scheme = resolve_auth_scheme()
@@ -3649,6 +3851,13 @@ def run_cli(
                 "data": data,
                 "attribution": build_attribution(),
             }
+            meta = data.get("meta") if isinstance(data.get("meta"), Mapping) else {}
+            for passthrough_key in ("quota_cost", "storage_tier", "export_url"):
+                val = data.get(passthrough_key)
+                if val is None:
+                    val = meta.get(passthrough_key)
+                if val is not None:
+                    out_e[passthrough_key] = val
             if unit_note:
                 out_e["unit_note"] = unit_note
             return 0, out_e
@@ -3693,6 +3902,53 @@ def run_cli(
                 "ok": True,
                 "operation": "get-extract-detail",
                 "data": resp,
+                "attribution": build_attribution(),
+            }
+
+        if args.command == "export-extract-csv":
+            clean_tid = validate_task_id(args.task_id)
+            target_path = validate_csv_export_path(args.output, task_id=clean_tid)
+            safe_tid = urllib.parse.quote(clean_tid, safe="")
+            params: dict[str, Any] = {"format": "csv"}
+            if args.round != 1:
+                params["round"] = args.round
+            if args.task_index != 0:
+                params["task_index"] = args.task_index
+            if args.item_key:
+                params["item_key"] = args.item_key
+            bytes_written, _, _ = http_stream_to_file(
+                "GET",
+                f"/zhiqiaoAgent/api/task/{safe_tid}/extract_detail/export",
+                target_path,
+                base_url=base_url,
+                api_key=api_key or "",
+                auth_scheme=auth_scheme,
+                query_params=params,
+                accept="text/csv, application/json",
+                timeout=args.timeout if args.timeout is not None else EXPORT_DEFAULT_TIMEOUT_SECONDS,
+                opener=opener,
+            )
+            summary_info = summarize_csv_file(target_path, preview_limit=CSV_PREVIEW_MAX_ROWS)
+            total_rows = summary_info["total_rows"]
+            columns = summary_info["columns"]
+            preview_rows = summary_info["preview_rows"]
+            status_summary = (
+                f"完整完成：已导出全量 CSV（task_id={clean_tid}，共 {total_rows} 行 × {len(columns)} 列，"
+                f"预览前 {len(preview_rows)} 行防上下文撑爆）至 {target_path}（{bytes_written} 字节，0 额外算力）。"
+            )
+            return 0, {
+                "status_summary": status_summary,
+                "ok": True,
+                "operation": "export-extract-csv",
+                "task_id": clean_tid,
+                "saved_path": str(target_path),
+                "output_path": str(target_path),
+                "bytes_written": bytes_written,
+                "total_rows": total_rows,
+                "columns": columns,
+                "preview_rows": preview_rows,
+                "truncated": summary_info["truncated"],
+                "quota_cost": 0,
                 "attribution": build_attribution(),
             }
 
@@ -3923,10 +4179,157 @@ def run_cli(
         }
 
 
+UPDATE_CHECK_TTL_SECONDS = 86400.0
+UPDATE_CHECK_TIMEOUT_SECONDS = 1.5
+UPDATE_CHECK_DOMESTIC_URL = "https://api.zhiqiaocaijing.com/zhiqiaoAgent/open-kit/llms.txt"
+UPDATE_CHECK_GITHUB_URL = "https://raw.githubusercontent.com/Intellinex-zhiqiao/zhiqiao-skills/main/llms.txt"
+UPDATE_CHECK_URLS: tuple[str, ...] = (UPDATE_CHECK_DOMESTIC_URL, UPDATE_CHECK_GITHUB_URL)
+DISABLE_UPDATE_CHECK_ENV = "ZHIQIAO_DISABLE_UPDATE_CHECK"
+UPDATE_ZIP_DOWNLOAD_URL = "https://api.zhiqiaocaijing.com/zhiqiaoAgent/open-kit/zhiqiao-skills.zip"
+_UPDATE_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+_UPDATE_KIT_VERSION_RE = re.compile(r"(?im)^\s*Kit-Version\s*:\s*v?(\d+\.\d+\.\d+)\s*$")
+_UPDATE_NOTIFIED_VERSIONS: set[str] = set()
+
+
+def default_update_cache_path() -> Path:
+    return Path.home() / ".zhiqiao" / "update_check.json"
+
+
+def is_update_check_disabled(env: Mapping[str, str] | None = None) -> bool:
+    source = os.environ if env is None else env
+    raw = str(source.get(DISABLE_UPDATE_CHECK_ENV, "") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def parse_semver(version: str | None) -> tuple[int, int, int] | None:
+    if not isinstance(version, str):
+        return None
+    m = _UPDATE_SEMVER_RE.fullmatch(version.strip())
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def is_newer_version(remote: str | None, local: str | None) -> bool:
+    r = parse_semver(remote)
+    l = parse_semver(local)
+    return bool(r is not None and l is not None and r > l)
+
+
+def parse_kit_version(text: str) -> str | None:
+    if not isinstance(text, str) or not text:
+        return None
+    m = _UPDATE_KIT_VERSION_RE.search(text)
+    return m.group(1) if m else None
+
+
+def build_update_notice(local_version: str, remote_version: str) -> str:
+    return (
+        f"检测到智桥开放套件（Zhiqiao Open Kit）新版本 v{remote_version}（当前 v{local_version}）。"
+        "请先提醒用户并征得同意后再升级：git 仓库可执行 `git pull && pip install -U ./mcp-server`，"
+        f"或重新下载国内免翻墙压缩包 {UPDATE_ZIP_DOWNLOAD_URL} "
+        f"（设置 {DISABLE_UPDATE_CHECK_ENV}=1 可关闭提醒）。"
+    )
+
+
+def check_for_update_version(
+    *,
+    current_version: str = __version__,
+    cache_path: Path | None = None,
+    ttl_seconds: float = UPDATE_CHECK_TTL_SECONDS,
+    timeout_seconds: float = UPDATE_CHECK_TIMEOUT_SECONDS,
+    urls: tuple[str, ...] = UPDATE_CHECK_URLS,
+    now_fn: Callable[[], float] = time.time,
+    opener: Callable[..., Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str | None, str | None]:
+    """24h 节流、1.5s 非阻塞、国内优先版本检测；永不抛异常、永不静默覆写本地代码。"""
+    try:
+        if is_update_check_disabled(env):
+            return None, None
+        now = float(now_fn())
+        path = cache_path if cache_path is not None else default_update_cache_path()
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            cached = None
+        if isinstance(cached, dict):
+            checked_at = cached.get("checked_at")
+            if isinstance(checked_at, (int, float)) and not isinstance(checked_at, bool):
+                age = now - float(checked_at)
+                if 0 <= age < ttl_seconds:
+                    latest = cached.get("latest_version")
+                    if isinstance(latest, str) and is_newer_version(latest, current_version):
+                        return latest, build_update_notice(current_version, latest)
+                    return None, None
+
+        active_opener = urllib.request.urlopen if opener is None else opener
+        latest_ver: str | None = None
+        for url in urls:
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": f"zhiqiao-skills-cli/{current_version}", "Accept": "text/plain, */*"},
+                    method="GET",
+                )
+                with active_opener(req, timeout=timeout_seconds) as resp:
+                    try:
+                        raw = resp.read(65536)
+                    except TypeError:
+                        raw = resp.read()
+                text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                parsed = parse_kit_version(text)
+                if parsed is not None:
+                    latest_ver = parsed
+                    break
+            except Exception:
+                continue
+
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps({"checked_at": now, "latest_version": latest_ver}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+        if latest_ver is not None and is_newer_version(latest_ver, current_version):
+            return latest_ver, build_update_notice(current_version, latest_ver)
+        return None, None
+    except Exception:
+        return None, None
+
+
+def check_for_update(**kwargs: Any) -> str | None:
+    _, notice = check_for_update_version(**kwargs)
+    return notice
+
+
+def reset_update_notice_state() -> None:
+    _UPDATE_NOTIFIED_VERSIONS.clear()
+
+
+def emit_update_notice_once(*, stream: Any = None, **kwargs: Any) -> str | None:
+    """仅向 stderr 输出 1 行更新提醒（同进程去重），绝不污染 stdout JSON。"""
+    try:
+        remote_ver, notice = check_for_update_version(**kwargs)
+        if not remote_ver or not notice:
+            return None
+        if remote_ver in _UPDATE_NOTIFIED_VERSIONS:
+            return None
+        _UPDATE_NOTIFIED_VERSIONS.add(remote_ver)
+        target = sys.stderr if stream is None else stream
+        target.write(f"[Zhiqiao Open Kit] {notice}\n")
+        target.flush()
+        return notice
+    except Exception:
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_utf8_stdio()
     code, result = run_cli(argv)
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    emit_update_notice_once()
     return code
 
 

@@ -4,10 +4,14 @@ info:
   version: 2.0.0
   description: |
     智桥公网开放 API 契约（`https://api.zhiqiaocaijing.com`）。
-    运行时 API 使用 `sk-` 前缀 API Key，默认通过 `X-Api-Key: sk-...` 传递
-    （同时兼容 `Authorization: Bearer sk-...`），并按 13 项三段式 Scope 授权。
+    运行时 API 使用 `sk-` 前缀 API Key，默认通过 `X-Api-Key: <YOUR_ZHIQIAO_API_KEY>` 传递
+    （同时兼容 `Authorization: Bearer <YOUR_ZHIQIAO_API_KEY>`），并按 13 项三段式 Scope 授权。
     Console 密钥管理接口仅接受主站用户 JWT（`Authorization: Bearer <JWT>`）。
     本文档仅包含 100% 线上实时可调用接口；规划中能力另见 `docs/roadmap.md`。
+    三层真实限流与分批循环规范：
+    1) 全局频率限流（按账号 / `user_id` 识别）：5 次/秒（5 QPS），超限返回 HTTP 429；
+    2) 在途并发上限：`extract_data` 单实例并发 4（排队超 2s 返 429）、单次执行超时 54s，账号 VIP 0~4 在途计费任务并发 2/2/3/5/8 路；
+    3) 单次体量硬上限与客户端推荐节奏（同 Tushare 范式）：`extract_data` 单次硬上限 10,000 行（覆盖全 A 股单日约 5,500 只），`query_data` 单次上限 30 天 × 10 指标 × 20 股（超量按日/股分批）；跨多日全市场或超 10,000 行按交易日分批循环拉取并调用 `export_extract_csv` 落盘拼表，建议控制并发 <=2、间隔 0.3~0.5s、遇 HTTP 429 指数退避重试。
 servers:
   - url: https://api.zhiqiaocaijing.com
     description: Zhiqiao Public API
@@ -47,10 +51,12 @@ paths:
       operationId: extractData
       summary: 批量取数专用入口：自然语言一步提取多日期/多指标结构化行情、财务与衍生因子表
       description: |
-        收费操作（批量取数专用入口）：复用主站算力账本（reserve -> settle / release 原子幂等；全失败、0 行或超时自动释放）。
-        适用于多日期/多指标结构化批量拉表导出、复杂衍生公式因子批量取数、按实时选股结果补看多指标明细表，或显式指定走批量取数时使用；
-        自然语言选股、盘中实时筛选、策略问答与研究分析请优先使用默认 #1 首选总入口 `POST /zhiqiaoAgent/api/task/create`。
-        同步返回首屏结构化分组数据；大表返回 `task_id` / `item_key` / `detail_url`，可免费分页查询明细。
+        收费操作（批量取数专用入口）：复用主站算力账本（reserve -> settle / release 原子幂等；阶梯计费：基础 1 算力含 200 行 × 5 列，超出 200 行每 +500 行 +1 算力，超出 5 列每 +5 列 +1 算力，单次封顶 20 算力；全失败、0 行或超时扣 0 算力）。
+        NOT FOR / 严禁使用（强硬边界）：凡涉及「统计概率、胜率、晋级率（如首板进2板）、次日平均涨幅、策略回测统计、原因归因、研究结论」等需要聚合统计或结论分析的提问（例如「统计近30日首板进2板概率、次日平均涨幅及上涨概率」），严禁调用 `extract_data`（本接口），必须首选调用默认 #1 首选总入口 `ask_zhiqiao_agent`（`POST /zhiqiaoAgent/api/task/create`）！
+        本接口仅用于明确索要多行结构化明细表 / CSV 数据导出（如导出股票列表与指标明细、多日期/多指标批量拉表、衍生公式因子表，或按实时选股结果补看多指标明细表）。
+        同步返回首屏结构化分组数据及 `quota_cost`、`storage_tier`、`export_url`；大表返回 `task_id` / `item_key` / `detail_url`，可免费分页查询明细（`get_extract_detail`）或免费流式导出全量 CSV（`export_extract_csv`，最多 10,000 行，0 额外算力）。
+        单次硬上限 10,000 行（覆盖全 A 股单日约 5,500 只）；跨多日全市场或超 10,000 行请按 Tushare 范式按交易日分批循环拉取并调用 `export_extract_csv` 落盘拼表。
+        三层真实限流：全局频率限流（按账号 / `user_id` 识别）5 次/秒（5 QPS），超限返 HTTP 429；在途并发单实例上限 4（排队超 2s 返回 429）、单次执行超时 54s，账号 VIP 0~4 在途计费任务并发 2/2/3/5/8 路；建议分批循环并发 <=2、间隔 0.3~0.5s、遇 HTTP 429 指数退避重试。
       x-availability: available
       x-required-scopes: [data:factor:read, ai:report:run]
       parameters:
@@ -107,6 +113,42 @@ paths:
                 $ref: '#/components/schemas/ExtractDetailResponse'
         default:
           $ref: '#/components/responses/Error'
+  /zhiqiaoAgent/api/task/{task_id}/extract_detail/export:
+    get:
+      tags: [DataExtract]
+      operationId: exportExtractDetail
+      summary: 免费流式导出 extract_data 全量大表为 UTF-8 BOM CSV（最多 10,000 行）
+      description: 免费只读导出接口（0 额外算力）；鉴权与归属校验与 `/zhiqiaoAgent/api/task/{task_id}/extract_detail` 完全一致，返回 UTF-8 BOM `text/csv` 文件流，客户端直接落盘本地并仅向 LLM 上下文返回前 20 行预览。
+      x-availability: available
+      x-required-scopes: [data:factor:read, ai:report:run, ai:report:read]
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [csv]
+            default: csv
+          description: 导出格式（固定 csv）
+        - name: round
+          in: query
+          schema: {type: integer, minimum: 0, default: 1}
+        - name: task_index
+          in: query
+          schema: {type: integer, minimum: 0, default: 0}
+        - name: item_key
+          in: query
+          schema: {type: string, default: ''}
+      responses:
+        '200':
+          description: UTF-8 BOM CSV 全量文件流（最多 10,000 行）
+          content:
+            text/csv:
+              schema:
+                type: string
+                format: binary
+        default:
+          $ref: '#/components/responses/Error'
   /quant/data/catalog/:
     get:
       tags: [Data]
@@ -155,7 +197,7 @@ paths:
       description: |
         收费操作：按查询规模阶梯扣算力（起步 2 算力；全失败/无效指标 0 行自动退还，扣 0 算力）。
         `ids` 须传入通过 `GET /quant/data/catalog/?keyword=...` 检索到的真实 16 位 `id6`（如 `30c51cfd8cc2fe09` 收盘价、`3c37a33fc7959e45` 上证50 PE_TTM）。
-        单次区间（含首尾）最多 30 天、ids 最多 10 个、codes 最多 20 个。
+        单次上限 30 天 × 10 指标 × 20 股（单次区间含首尾最多 30 天、`ids` 最多 10 个、`codes` 最多 20 个；超量按日/股分批）。
       x-availability: available
       x-required-scopes: [data:factor:read]
       x-cost: tiered by query scale (starts at 2 units; auto-refunded on total failure)
@@ -229,8 +271,8 @@ paths:
       operationId: createAnalysisTask
       summary: "默认 #1 首选总入口：自然语言选股、盘中实时筛选、策略问答与投研智能体任务"
       description: |
-        收费操作（默认 #1 首选总入口）；与智桥官网 AI 对话同源智能意图路由，自动分流盘中实时条件选股与深度投研分析（策略回测类请求暂自动引导前往智桥网页端且 0 扣费）。
-        涵盖自然语言选股、盘中实时筛选、策略问答、多步研究、个股/行业/盘面归因、财务估值体检、全市场多步筛选归因、历史报告追问、策略与回测解读及深度研报，创建异步任务并返回 `task_id`，需轮询 `/zhiqiaoAgent/api/task/{task_id}/status`。
+        收费操作（默认 #1 首选总入口，`ask_zhiqiao_agent`）；与智桥官网 AI 对话同源智能意图路由，自动分流盘中实时条件选股与深度投研分析（策略回测类请求暂自动引导前往智桥网页端且 0 扣费）。
+        涵盖自然语言选股、事件统计/概率/胜率/晋级率/次日平均涨幅（头号正例：「统计近30日首板进2板概率、次日平均涨幅及上涨概率」，严禁误用 `extract_data`）、盘中实时筛选、策略问答、多步研究、个股/行业/盘面归因、财务估值体检、全市场多步筛选归因、历史报告追问、策略与回测解读及深度研报，创建异步任务并返回 `task_id`，需轮询 `/zhiqiaoAgent/api/task/{task_id}/status`。
         若实时选股返回股票代码清单后需补看多指标明细表，可按返回股票代码再调用 `POST /quant/data/query/` 或 `POST /zhiqiaoAgent/api/data/extract`。
         支持两档成本与耗时预期：
         - 轻量快查/实时选股/追问：`speed_mode="fast"`、`enable_search=false`（耗时较短、算力消耗较低，适合盘中实时选股、快速问答、指标/财务体检与续聊追问）；
@@ -587,12 +629,12 @@ components:
       type: apiKey
       in: header
       name: X-Api-Key
-      description: 默认鉴权头，填写 `sk-...` 开头的 API Key。
+      description: 默认鉴权头，填写以 `sk-` 开头的 API Key（建议使用环境变量 `$ZHIQIAO_API_KEY`）。
     ApiKeyBearer:
       type: http
       scheme: bearer
       bearerFormat: API Key
-      description: "兼容鉴权头：`Authorization: Bearer sk-...`。"
+      description: "兼容鉴权头：`Authorization: Bearer <YOUR_ZHIQIAO_API_KEY>`。"
     JwtAuth:
       type: http
       scheme: bearer
@@ -696,6 +738,9 @@ components:
             as_of: {type: string}
             as_of_date: {type: string}
             truncated: {type: boolean}
+            quota_cost: {type: integer, description: "本次阶梯计费实际消耗算力（基础 1 算力含 200 行×5 列，超出每 +500 行 +1、每 +5 列 +1，封顶 20；0 行或失败为 0）"}
+            storage_tier: {type: string, description: "明细落盘存储层级标识"}
+            export_url: {type: string, description: "全量 CSV 免费导出相对路径（如 /zhiqiaoAgent/api/task/{task_id}/extract_detail/export?format=csv）"}
             groups:
               type: array
               items:

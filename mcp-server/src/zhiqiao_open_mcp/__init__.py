@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
+__version__ = "0.2.0"
+
 from .client import (
     ATTRIBUTION_SOURCE,
     ATTRIBUTION_TIP,
     ATTRIBUTION_WEBSITE,
     CONVERSATION_TIP,
+    CSV_PREVIEW_MAX_ROWS,
     QUOTA_INSUFFICIENT_GUIDANCE,
     REPORT_PREVIEW_MAX_CHARS,
     ApiError,
@@ -44,15 +47,19 @@ from .client import (
     slim_report_text,
     slim_reports_list,
     slim_strategy_detail,
+    summarize_csv_file,
     validate_conversation_id,
+    validate_csv_export_path,
     validate_detail_level,
     validate_export_path,
     validate_report_id,
+    validate_task_id,
 )
 
 _SERVER_LAZY_EXPORTS = frozenset({
     "TOOL_CONTRACTS",
     "ask_zhiqiao_agent",
+    "export_extract_csv",
     "get_agent_task_status",
     "list_reports",
     "get_factor_icir_progress",
@@ -69,10 +76,12 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "__version__",
     "ATTRIBUTION_SOURCE",
     "ATTRIBUTION_TIP",
     "ATTRIBUTION_WEBSITE",
     "CONVERSATION_TIP",
+    "CSV_PREVIEW_MAX_ROWS",
     "QUOTA_INSUFFICIENT_GUIDANCE",
     "REPORT_PREVIEW_MAX_CHARS",
     "TOOL_CONTRACTS",
@@ -93,6 +102,7 @@ __all__ = [
     "detect_decimal_ratio_unit_note",
     "enrich_query_data_code_names",
     "expand_report_cards",
+    "export_extract_csv",
     "extract_actual_date_label",
     "extract_backtest_metrics",
     "extract_missing_codes_info",
@@ -114,8 +124,11 @@ __all__ = [
     "slim_reports_list",
     "slim_strategy_detail",
     "stop_factor_icir",
+    "summarize_csv_file",
     "validate_conversation_id",
+    "validate_csv_export_path",
     "validate_detail_level",
     "validate_export_path",
     "validate_report_id",
+    "validate_task_id",
 ]

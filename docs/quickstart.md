@@ -9,7 +9,13 @@
 3. 克隆仓库并运行一行命令，弹出本地小窗口加密保存 Key（自动调用 Windows DPAPI / macOS Keychain / Linux Secret Service，**零明文落盘**）：
 
 ```bash
+# 国内免翻墙一键下载完整代码包（解压后直接跑 python3 setup_key.py + zhiqiao_api.py / pip install ./mcp-server）：
+curl -fL "https://api.zhiqiaocaijing.com/zhiqiaoAgent/open-kit/zhiqiao-skills.zip" -o zhiqiao-skills.zip && unzip zhiqiao-skills.zip
+# 海外或具备 GitHub 网络也可直接克隆最新 main：
 git clone https://github.com/Intellinex-zhiqiao/zhiqiao-skills.git
+# 注：若仅需国内免翻墙直读文档（无需下载代码包），可直接访问：
+# https://api.zhiqiaocaijing.com/zhiqiaoAgent/open-kit/llms.txt
+# （同前缀亦支持 README.md、AGENTS.md、SKILL.md、openapi.yaml）
 cd zhiqiao-skills
 
 # 桌面环境：弹出小窗口加密保存（推荐）
@@ -35,7 +41,8 @@ python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py logout
 https://api.zhiqiaocaijing.com
 ```
 
-鉴权方式：默认通过 `X-Api-Key: sk-...` 传递（后端同时兼容 `Authorization: Bearer sk-...`）。
+鉴权方式：默认通过 `X-Api-Key: $ZHIQIAO_API_KEY` 传递（后端同时兼容 `Authorization: Bearer $ZHIQIAO_API_KEY`）。
+> **接入方式按能力分流**：只要当前环境具备本机终端 + Python，无论何种客户端均优先克隆/更新最新 `main` 并运行 `python3 setup_key.py`（无桌面 `--cli`）加密存 Key（严禁在聊天框贴明文 Key）+ CLI/MCP 接入；仅纯网页无终端环境才走 HTTPS POST。
 收费接口建议带唯一 `Idempotency-Key`（1~80 位字母、数字及 `._:-`）以支持幂等重试、防止重复扣费。
 
 推荐优先使用零第三方依赖的 Skill 直调脚本 `skills/zhiqiao-skills/scripts/zhiqiao_api.py`（仅用 Python 3 标准库）：
@@ -50,8 +57,9 @@ python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py list-catalog --keyword 收�
 # 3. 用真实 id6 批量查数（如收盘价 30c51cfd8cc2fe09、上证50 PE_TTM 3c37a33fc7959e45）
 python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py query-data --ids 30c51cfd8cc2fe09,3c37a33fc7959e45 --start 2025-01-02 --end 2025-01-10 --codes 600519.SH,000016.SH --confirm
 
-# 4. 自然语言一步取数
-python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "贵州茅台近5个交易日收盘价" --confirm
+# 4. 自然语言一步取数（大表可免费用 export-extract-csv 导出全量 CSV，最多 10,000 行）
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py extract-data --query "贵州茅台近5个交易日收盘价"
+python3 skills/zhiqiao-skills/scripts/zhiqiao_api.py export-extract-csv --task-id <task_id> --output ./extract.csv
 
 # 5. 调用智桥金融投研智能体分身（轻量快查用 --speed-mode fast --no-search；深度研报用 --speed-mode normal --enable-search）
 # 未传 --conversation-id 时自动生成 conv_<16hex> 并顶层回传供下轮续聊（追问历史报告需含 ai:report:read 权限）；CLI 保留 generate-report / report-status 兼容别名
@@ -86,7 +94,7 @@ python -m venv .venv
 # .venv\Scripts\python -m pip install -e ".[test]"
 ```
 
-当前注册的 16 个 MCP 工具（10 只读免费 + 2 非只读幂等 + 4 收费非幂等）：
+当前注册的 17 个 MCP 工具（10 只读免费 + 3 非只读幂等 + 4 收费非幂等）：
 
 | 工具 | 公网路径 | 计费 |
 |------|------|------|
@@ -97,8 +105,9 @@ python -m venv .venv
 | `list_backtest_history` | `POST /quant/backtest/history/list/` | 否（分页读取本人回测历史摘要） |
 | `get_backtest_detail` | `POST /quant/backtest/history/detail/` | 否（按 `task_id` 读取回测详情，支持 `detail_level="summary"\|"full"`，始终展示总收益、最大回撤与 Sharpe） |
 | `query_data` | `POST /quant/data/query/` | 是（按查询规模阶梯扣算力，起步 2 算力，全失败/无效指标 0 行自动退还，扣 0 算力；支持 `max_rows_preview`） |
-| `extract_data` | `POST /zhiqiaoAgent/api/data/extract` | 是（自然语言一步取数，全失败释放；MCP 模式自动发送进度保活） |
-| `get_extract_detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | 否（大表免费分页） |
+| `extract_data` | `POST /zhiqiaoAgent/api/data/extract` | 是（阶梯扣算力：基础 1 算力含 200 行×5 列，超出每 +500 行 +1、每 +5 列 +1，封顶 20 算力；0 行或失败扣 0；MCP 模式自动发送进度保活） |
+| `get_extract_detail` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail` | 否（大表免费分页，0 算力） |
+| `export_extract_csv` | `GET /zhiqiaoAgent/api/task/{task_id}/extract_detail/export?format=csv` | 否（免费流式导出全量 CSV 至本地，最多 10,000 行，仅预览前 20 行防撑爆上下文，0 算力） |
 | `ask_zhiqiao_agent` | `POST /zhiqiaoAgent/api/task/create` + `GET /zhiqiaoAgent/api/task/{task_id}/status` | 是（智桥金融投研智能体分身：轻量快查推荐 `speed_mode="fast", enable_search=False`，深度研报推荐 `speed_mode="normal", enable_search=True` 且联网搜索按次额外扣费；未传 `conversation_id` 自动生成 `conv_<16hex>` 并顶层回传续聊，返回精简 `execution_summary`；支持 `wait=False`、`include_full_text` 及一步导出；追问历史报告需 `ai:report:read`） |
 | `get_agent_task_status` | `GET /zhiqiaoAgent/api/task/{task_id}/status` | 否（按 `task_id` 查询智桥金融投研智能体分身任务状态、终态展表结果与精简 `execution_summary`，支持 `include_full_text`） |
 | `list_reports` | `GET /zhiqiaoAgent/api/reports` | 否（免费查询当前用户的历史报告精简摘要列表，默认 `limit=20`，支持 `1..200`，不塞正文全文） |
@@ -122,7 +131,7 @@ python -m venv .venv
 
 > 如需在特定客户端或 CI 中显式覆盖，仍 100% 兼容在 `env` 中传入 `"ZHIQIAO_API_KEY": "${env:ZHIQIAO_API_KEY}"`。
 
-收费工具默认拒绝执行。Agent 必须先展示完整参数与费用，再向用户发起第二次确认；仅在本次得到明确同意后才传 `require_confirm=true`。
+0 算力自检与常规低消耗取数（1~3 算力）默认直接执行不打断；首次本机安装/存 Key 或预计高算力消耗（如深度智能体/大表批量取数）前请先向用户确认，如需仅预览参数与计费说明可随时传 `dry_run=true`（兼容 `require_confirm=false`）。
 
 ## 4. 本地验证
 
