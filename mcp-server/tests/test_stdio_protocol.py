@@ -11,7 +11,7 @@ import pytest
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-EXPECTED_16_TOOLS = {
+EXPECTED_17_TOOLS = {
     "get_quota_balance",
     "list_data_catalog",
     "list_strategies",
@@ -21,6 +21,7 @@ EXPECTED_16_TOOLS = {
     "query_data",
     "extract_data",
     "get_extract_detail",
+    "export_extract_csv",
     "ask_zhiqiao_agent",
     "get_agent_task_status",
     "list_reports",
@@ -42,7 +43,7 @@ READONLY_TOOLS = {
     "list_reports",
     "get_factor_icir_progress",
 }
-FREE_MUTATING_TOOLS = {"export_report", "stop_factor_icir"}
+FREE_MUTATING_TOOLS = {"export_report", "export_extract_csv", "stop_factor_icir"}
 PAID_ACTION_TOOLS = {
     "query_data",
     "extract_data",
@@ -240,6 +241,7 @@ async def test_real_mcp_stdio_initialize_list_tools_and_call_with_progress() -> 
         env = dict(os.environ)
         env["ZHIQIAO_API_KEY"] = "sk-test-" + "stdio_protocol_001"
         env["ZHIQIAO_BASE_URL"] = mock_api.base_url
+        env["ZHIQIAO_DISABLE_UPDATE_CHECK"] = "1"
         env["PYTHONUTF8"] = "1"
         server_params = StdioServerParameters(
             command=sys.executable,
@@ -254,8 +256,8 @@ async def test_real_mcp_stdio_initialize_list_tools_and_call_with_progress() -> 
 
                 listed = await session.list_tools()
                 tools_by_name = {t.name: t for t in listed.tools}
-                assert set(tools_by_name) == EXPECTED_16_TOOLS
-                assert len(tools_by_name) == 16
+                assert set(tools_by_name) == EXPECTED_17_TOOLS
+                assert len(tools_by_name) == 17
                 assert "generate_analysis_report" not in tools_by_name
                 assert "get_report_status" not in tools_by_name
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import re
 from pathlib import Path
 
 import yaml
@@ -57,6 +58,7 @@ def test_openapi_exposes_public_runtime_and_console_paths() -> None:
         "/vip/open/balance",
         "/zhiqiaoAgent/api/data/extract",
         "/zhiqiaoAgent/api/task/{task_id}/extract_detail",
+        "/zhiqiaoAgent/api/task/{task_id}/extract_detail/export",
         "/quant/data/catalog/",
         "/quant/data/query/",
         "/quant/listStrategiesBySession/",
@@ -119,6 +121,7 @@ def test_mcp_tools_only_bind_available_operations() -> None:
         "query_data",
         "extract_data",
         "get_extract_detail",
+        "export_extract_csv",
         "ask_zhiqiao_agent",
         "get_agent_task_status",
         "list_reports",
@@ -152,7 +155,7 @@ def test_mcp_tools_only_bind_available_operations() -> None:
 def test_wave_b_available_vs_planned_boundary() -> None:
     document = _load_openapi()
     paths = document["paths"]
-    assert len(paths) == 21
+    assert len(paths) == 22
     assert "x-planned-capabilities" not in document
     for p, methods in paths.items():
         for m, op in methods.items():
@@ -222,11 +225,11 @@ def test_openapi_create_analysis_task_supports_conversation_id_and_additional_pr
     assert conv["pattern"] == r"^[A-Za-z0-9_-]{1,64}$"
 
 
-def test_all_16_mcp_tools_declare_accurate_tool_annotations() -> None:
+def test_all_17_mcp_tools_declare_accurate_tool_annotations() -> None:
     server_mod = _load_mcp_server()
     tools = {t.name: t for t in server_mod.mcp._tool_manager.list_tools()}
     assert set(tools) == set(server_mod.TOOL_CONTRACTS)
-    assert len(tools) == 16
+    assert len(tools) == 17
     assert "generate_analysis_report" not in tools
     assert "get_report_status" not in tools
 
@@ -242,7 +245,7 @@ def test_all_16_mcp_tools_declare_accurate_tool_annotations() -> None:
         "list_reports",
         "get_factor_icir_progress",
     }
-    free_mutating_tools = {"export_report", "stop_factor_icir"}
+    free_mutating_tools = {"export_report", "export_extract_csv", "stop_factor_icir"}
     paid_action_tools = {
         "query_data",
         "extract_data",
@@ -250,7 +253,7 @@ def test_all_16_mcp_tools_declare_accurate_tool_annotations() -> None:
         "run_factor_icir",
     }
     assert len(readonly_tools) == 10
-    assert len(free_mutating_tools) == 2
+    assert len(free_mutating_tools) == 3
     assert len(paid_action_tools) == 4
     assert readonly_tools | free_mutating_tools | paid_action_tools == set(tools)
 
@@ -301,10 +304,10 @@ def test_secret_scan_rules_cover_internal_leaks_banned_terms_and_allow_placehold
 
     samples = [
         ("192." + "168.1.10", "private IPv4"),
-        ("gitlab" + ".zhiqiaoai.com/foo", "internal domain"),
+        ("git" + "lab" + ".zhiqiaoai.com/foo", "internal domain"),
         ("open" + ".zhiqiaocaijing.com/open/v1", "deprecated gateway domain"),
-        ("E:/" + "workcode/demo", "local absolute path"),
-        ("C:\\" + "Users\\dev\\file", "local absolute path"),
+        ("E" + ":/" + "work" + "code/demo", "local absolute path"),
+        ("C:\\" + "Us" + "ers\\dev\\file", "local absolute path"),
         ("repo open" + "_platform", "internal repo name"),
         ("repo zhiqiao" + "_agent", "internal repo name"),
         ("path/zhiqiao" + "_agent/src", "internal repo name"),
@@ -320,7 +323,7 @@ def test_secret_scan_rules_cover_internal_leaks_banned_terms_and_allow_placehold
         assert any(expected_label in hit for hit in hits), (sample, hits)
 
     safe_samples = [
-        "ZHIQIAO_API_KEY=sk-REPLACE_ME",
+        "ZHIQIAO_API_KEY=" + "sk-" + "REPLACE_ME",
         "sk-test-" + "key_value_001",
         "https://api.zhiqiaocaijing.com/zhiqiaoAgent/api/data/extract",
         "机器学习模型 / 运行机器学习（ml:model:read / ml:task:run）",
@@ -394,27 +397,74 @@ def test_query_data_vs_extract_data_hard_routing_in_mcp_and_skill() -> None:
     instructions = server_mod.mcp.instructions or ""
     assert "query_data" in instructions
     assert "extract_data" in instructions
+    assert "ask_zhiqiao_agent" in instructions
     assert "NEVER call query_data" in instructions
-    assert "MUST call extract_data" in instructions
     assert "full-market conditional screening" in instructions
 
     q_doc = server_mod.query_data.__doc__ or ""
     assert "全市场条件筛选" in q_doc
     assert "复杂衍生因子" in q_doc
     assert "严禁调用 query_data" in q_doc
-    assert "必须直接调用 extract_data" in q_doc
+    assert "ask_zhiqiao_agent" in q_doc
+    assert "extract_data" in q_doc
 
     e_doc = server_mod.extract_data.__doc__ or ""
     assert "全市场条件筛选" in e_doc
     assert "复杂衍生因子" in e_doc
     assert "严禁调用 query_data" in e_doc
-    assert "必须直接调用 extract_data" in e_doc
+    assert "批量取数专用入口" in e_doc
+    assert "ask_zhiqiao_agent" in e_doc
 
     skill_md = (REPO_ROOT / "skills/zhiqiao-skills/SKILL.md").read_text(encoding="utf-8")
     assert "全市场条件筛选" in skill_md
     assert "复杂衍生因子" in skill_md
     assert "严禁调用 `query_data`" in skill_md
-    assert "必须直接调用 `extract_data`" in skill_md
+    assert "ask_zhiqiao_agent" in skill_md
+    assert "批量取数专用入口" in skill_md
+
+
+def test_ask_zhiqiao_agent_primary_entrypoint_routing_priority() -> None:
+    """校验三层入口优先级：ask_zhiqiao_agent #1 首选，extract_data 批量取数专用，query_data 精确 id6 少标的。"""
+    server_mod = _load_mcp_server()
+    instructions = server_mod.mcp.instructions or ""
+    assert "PRIMARY #1 ENTRYPOINT — ask_zhiqiao_agent" in instructions
+    assert "BATCH DATA EXTRACTION — extract_data" in instructions
+    assert "EXACT ID6 SMALL-BATCH TIME-SERIES — query_data" in instructions
+
+    a_doc = server_mod.ask_zhiqiao_agent.__doc__ or ""
+    assert "默认 #1 首选总入口" in a_doc
+    assert "盘中实时" in a_doc
+    assert "0 扣费" in a_doc
+    assert "query_data 或 extract_data" in a_doc
+
+    e_doc = server_mod.extract_data.__doc__ or ""
+    assert "批量取数专用入口" in e_doc
+    assert "#1 首选总入口 ask_zhiqiao_agent" in e_doc
+
+    q_doc = server_mod.query_data.__doc__ or ""
+    assert "已知精确 id6 的少量标的时序查询" in q_doc
+
+    llms_txt = (REPO_ROOT / "llms.txt").read_text(encoding="utf-8")
+    assert len(llms_txt.splitlines()) <= 80
+    assert "Default #1 entrypoint is `ask_zhiqiao_agent`" in llms_txt
+    assert llms_txt.index("/zhiqiaoAgent/api/task/create") < llms_txt.index("/zhiqiaoAgent/api/data/extract")
+
+    skill_md = (REPO_ROOT / "skills/zhiqiao-skills/SKILL.md").read_text(encoding="utf-8")
+    assert "默认 #1 首选总入口" in skill_md
+    assert "批量取数专用入口" in skill_md
+    assert "已知精确 `id6` 少标的时序查询" in skill_md
+
+    doc = _load_openapi()
+    task_op = doc["paths"]["/zhiqiaoAgent/api/task/create"]["post"]
+    ext_op = doc["paths"]["/zhiqiaoAgent/api/data/extract"]["post"]
+    assert "#1 首选总入口" in task_op["summary"]
+    assert "0 扣费" in task_op["description"]
+    assert "批量取数专用入口" in ext_op["summary"]
+    assert "/zhiqiaoAgent/api/task/create" in ext_op["description"]
+
+    roadmap = (REPO_ROOT / "docs/roadmap.md").read_text(encoding="utf-8")
+    assert "ask_zhiqiao_agent" in roadmap
+    assert "/zhiqiaoAgent/api/task/create" in roadmap
 
 
 def test_forbid_deleting_user_time_phrases_in_mcp_skill_and_readme() -> None:
@@ -503,5 +553,247 @@ def test_try_first_fallback_only_on_error_and_six_examples_in_all_entry_docs() -
     assert len(targets["llms.txt"].splitlines()) <= 80
 
 
+def test_no_dlp_sk_placeholder_tokens_in_public_files() -> None:
+    """防回归：所有公开文档/示例/OpenAPI/Skill/生产脚本中严禁出现会触发第三方 DLP 误报的 sk- 占位串。"""
+    dlp_patterns = [
+        ("legacy placeholder your", re.compile(r"\b" + "sk-" + "your-", re.IGNORECASE)),
+        ("legacy placeholder replace", re.compile(r"\b" + "sk-" + r"replace[_-]?me\b", re.IGNORECASE)),
+        ("legacy placeholder dots", re.compile(r"\b" + "sk-" + r"\.\.\.")),
+        ("legacy placeholder xxx", re.compile(r"\b" + "sk-" + r"x{3,}\b", re.IGNORECASE)),
+        ("X-Api-Key literal prefix", re.compile(r"X-Api-Key\s*:\s*['\"]?" + "sk-", re.IGNORECASE)),
+        ("Bearer literal prefix", re.compile(r"Bearer\s+" + "sk-", re.IGNORECASE)),
+        ("export literal prefix", re.compile(r"export\s+ZHIQIAO_API_KEY\s*=\s*['\"]?" + "sk-", re.IGNORECASE)),
+    ]
+    public_files = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "AGENTS.md",
+        REPO_ROOT / "llms.txt",
+        REPO_ROOT / ".env.example",
+        REPO_ROOT / "CHANGELOG.md",
+        REPO_ROOT / "setup_key.py",
+        REPO_ROOT / "openapi/openapi.yaml",
+        REPO_ROOT / "skills/zhiqiao-skills/SKILL.md",
+        *sorted((REPO_ROOT / "docs").glob("*.md")),
+        *sorted((REPO_ROOT / "examples").rglob("*")),
+        *sorted((REPO_ROOT / "mcp-server/src/zhiqiao_open_mcp").glob("*.py")),
+        *sorted((REPO_ROOT / "skills/zhiqiao-skills/scripts").glob("*.py")),
+    ]
+    hits: list[str] = []
+    for path in public_files:
+        if not path.is_file() or "__pycache__" in path.parts or path.suffix.lower() in {".pyc", ".pyo"}:
+            continue
+        text = path.read_text(encoding="utf-8")
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for label, pat in dlp_patterns:
+                if pat.search(line):
+                    hits.append(f"{rel}:{lineno}: {label}: {line.strip()}")
+    assert hits == [], "\n".join(hits)
 
 
+def test_public_docs_capability_routing_and_tiered_billing_contracts() -> None:
+    """校验能力分流文案、算力确认分级、1A 阶梯计费与 10,000 行免费 CSV 导出文档同步。"""
+    agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    llms_txt = (REPO_ROOT / "llms.txt").read_text(encoding="utf-8")
+    readme_md = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    skill_md = (REPO_ROOT / "skills/zhiqiao-skills/SKILL.md").read_text(encoding="utf-8")
+    bootstrap_md = (REPO_ROOT / "docs/bootstrap-prompt.md").read_text(encoding="utf-8")
+
+    assert len(agents_md.splitlines()) <= 80
+    assert len(llms_txt.splitlines()) <= 80
+    assert "0 算力自检与常规低消耗取数（1~3 算力）直接执行不打断" in agents_md
+    assert "首次本机安装/存 Key" in agents_md
+    assert "具备本机终端 + Python" in agents_md
+    assert "仅纯网页无终端环境才走 HTTPS POST" in agents_md
+    assert "具备本机终端 + Python" in readme_md
+    assert "具备本机终端 + Python" in bootstrap_md
+
+    for doc_name, content in (
+        ("README.md", readme_md),
+        ("SKILL.md", skill_md),
+        ("AGENTS.md", agents_md),
+    ):
+        assert "export_extract_csv" in content, doc_name
+        assert "10,000" in content, doc_name
+        assert "200" in content and "500" in content and "20" in content, doc_name
+
+    assert "export_extract_csv" in llms_txt
+    assert "10,000" in llms_txt
+    assert "200x5" in llms_txt and "+1/500" in llms_txt and "cap 20" in llms_txt
+
+    quickstart_md = (REPO_ROOT / "docs/quickstart.md").read_text(encoding="utf-8")
+    dead_mirror = "git" + "ee.com"
+    for doc_name, content in (
+        ("README.md", readme_md),
+        ("AGENTS.md", agents_md),
+        ("llms.txt", llms_txt),
+        ("docs/quickstart.md", quickstart_md),
+        ("docs/bootstrap-prompt.md", bootstrap_md),
+        ("skills/zhiqiao-skills/SKILL.md", skill_md),
+    ):
+        assert dead_mirror not in content.lower(), doc_name
+        assert "https://api.zhiqiaocaijing.com/zhiqiaoAgent/open-kit/llms.txt" in content, doc_name
+        assert "https://github.com/Intellinex-zhiqiao/zhiqiao-skills" in content, doc_name
+
+
+def test_public_docs_hard_limits_tushare_batching_and_rate_limits() -> None:
+    """校验 5 处公开文档同步声明单次硬上限、Tushare 分批循环范式与真实限流规则，且全公开文档 0 死链。"""
+    dead_mirror = "git" + "ee.com"
+    target_paths = (
+        "README.md",
+        "llms.txt",
+        "AGENTS.md",
+        "skills/zhiqiao-skills/SKILL.md",
+        "openapi/openapi.yaml",
+    )
+    for rel_path in target_paths:
+        content = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        assert dead_mirror not in content.lower(), rel_path
+        for token in (
+            "5 QPS",
+            "5 次/秒",
+            "user_id",
+            "10,000",
+            "Tushare",
+            "export_extract_csv",
+            "54s",
+            "429",
+            "2/2/3/5/8",
+            "<=2",
+            "0.3~0.5s",
+            "30 天 × 10 指标 × 20 股",
+        ):
+            assert token in content, (rel_path, token)
+    for extra_doc in sorted((REPO_ROOT / "docs").glob("*.md")):
+        assert dead_mirror not in extra_doc.read_text(encoding="utf-8").lower(), extra_doc.name
+
+
+def test_extract_data_not_for_boundary_and_primary_agent_alignment() -> None:
+    """校验 6 处文档/契约统一声明 extract_data 严禁边界、#1 首选 ask_zhiqiao_agent 与头号正例，且无旧冲突文案。"""
+    server_mod = _load_mcp_server()
+    instructions = server_mod.mcp.instructions or ""
+    extract_doc = server_mod.extract_data.__doc__ or ""
+    agent_doc = server_mod.ask_zhiqiao_agent.__doc__ or ""
+    skill_md = (REPO_ROOT / "skills/zhiqiao-skills/SKILL.md").read_text(encoding="utf-8")
+    llms_txt = (REPO_ROOT / "llms.txt").read_text(encoding="utf-8")
+    agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    readme_md = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    openapi_text = (REPO_ROOT / "openapi/openapi.yaml").read_text(encoding="utf-8")
+    openapi_doc = _load_openapi()
+    ext_op_desc = openapi_doc["paths"]["/zhiqiaoAgent/api/data/extract"]["post"]["description"]
+    task_op_desc = openapi_doc["paths"]["/zhiqiaoAgent/api/task/create"]["post"]["description"]
+
+    # 行数硬约束
+    assert len(llms_txt.splitlines()) <= 80
+    assert len(agents_md.splitlines()) <= 80
+
+    headline_example = "统计近30日首板进2板概率、次日平均涨幅及上涨概率"
+    not_for_tokens = (
+        "NOT FOR",
+        "统计概率",
+        "胜率",
+        "晋级率",
+        "次日平均涨幅",
+        "策略回测统计",
+        "原因归因",
+        "研究结论",
+    )
+
+    # 1) 6 处均具备 NOT FOR / 严禁使用边界 + 头号正例 + 严禁误用 extract_data
+    six_surfaces: dict[str, str] = {
+        "FastMCP.instructions": instructions,
+        "extract_data.__doc__": extract_doc,
+        "skills/zhiqiao-skills/SKILL.md": skill_md,
+        "llms.txt": llms_txt,
+        "AGENTS.md": agents_md,
+        "README.md": readme_md,
+        "openapi/openapi.yaml (/data/extract)": ext_op_desc,
+    }
+    for name, text in six_surfaces.items():
+        for tok in not_for_tokens:
+            assert tok in text, (name, tok)
+        assert "严禁" in text, name
+        assert "ask_zhiqiao_agent" in text, name
+        assert "CSV" in text, name
+
+    # 2) 头号正例在 6 处均体现（server.py / SKILL.md / llms.txt / AGENTS.md / README.md / openapi.yaml）
+    for name, text in (
+        ("FastMCP.instructions", instructions),
+        ("extract_data.__doc__", extract_doc),
+        ("ask_zhiqiao_agent.__doc__", agent_doc),
+        ("skills/zhiqiao-skills/SKILL.md", skill_md),
+        ("llms.txt", llms_txt),
+        ("AGENTS.md", agents_md),
+        ("README.md", readme_md),
+        ("openapi.yaml (/data/extract)", ext_op_desc),
+        ("openapi.yaml (/task/create)", task_op_desc),
+    ):
+        assert headline_example in text, name
+
+    # 3) AGENTS.md / README.md / llms.txt 入口顺序统一：#1 首选 ask_zhiqiao_agent（/task/create）在 /data/extract 之前
+    assert agents_md.index("/zhiqiaoAgent/api/task/create") < agents_md.index("/zhiqiaoAgent/api/data/extract")
+    assert readme_md.index("/zhiqiaoAgent/api/task/create") < readme_md.index("/zhiqiaoAgent/api/data/extract")
+    assert llms_txt.index("/zhiqiaoAgent/api/task/create") < llms_txt.index("/zhiqiaoAgent/api/data/extract")
+    assert "#1 首选 ask_zhiqiao_agent" in agents_md
+    assert "#1 首选 ask_zhiqiao_agent" in readme_md
+
+    # README 核心主入口表中 ask_zhiqiao_agent 排在 extract_data 之前
+    core_table = readme_md.split("### 核心主入口", 1)[1].split("<details>", 1)[0]
+    assert core_table.index("`ask_zhiqiao_agent`") < core_table.index("`extract_data`")
+
+    # 4) 彻底清除诱使弱模型盲打 extract_data 的旧冲突文案
+    assert "第一步必须直接调用 `extract_data`（数据/筛选类）" not in agents_md
+    assert "全市场条件筛选或复杂衍生因子**必须直接调 `extract_data`**" not in agents_md
+    assert "### 入口 1：结构化取数" not in agents_md
+    assert "# 主入口 1：结构化取数" not in readme_md
+    assert "其中全市场条件筛选与衍生因子取数请直接使用 `extract_data`" not in readme_md
+    assert "openapi: 3.1.0" in openapi_text
+
+
+def test_version_0_2_0_and_update_check_rule_contracts() -> None:
+    """校验 0.2.0 版本号、Kit-Version、CHANGELOG 与 4 份文档的 24h 更新检查规则一致。"""
+    import zhiqiao_open_mcp
+
+    pyproject = (REPO_ROOT / "mcp-server/pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.2.0"' in pyproject
+    assert zhiqiao_open_mcp.__version__ == "0.2.0"
+    assert "__version__" in zhiqiao_open_mcp.__all__
+
+    cli_path = REPO_ROOT / "skills/zhiqiao-skills/scripts/zhiqiao_api.py"
+    cli_text = cli_path.read_text(encoding="utf-8")
+    assert '__version__ = "0.2.0"' in cli_text
+    assert "KIT_VERSION = __version__" in cli_text
+
+    llms_txt = (REPO_ROOT / "llms.txt").read_text(encoding="utf-8")
+    agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    readme_md = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    skill_md = (REPO_ROOT / "skills/zhiqiao-skills/SKILL.md").read_text(encoding="utf-8")
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+
+    assert len(llms_txt.splitlines()) <= 80
+    assert len(agents_md.splitlines()) <= 80
+    assert "Kit-Version: 0.2.0" in llms_txt
+
+    for name, doc in (
+        ("llms.txt", llms_txt),
+        ("AGENTS.md", agents_md),
+        ("README.md", readme_md),
+        ("SKILL.md", skill_md),
+    ):
+        assert "https://api.zhiqiaocaijing.com/zhiqiaoAgent/open-kit/llms.txt" in doc, name
+        assert "24" in doc and "git fetch" in doc, name
+        assert "征得" in doc or "consent" in doc, name
+
+    assert "## [0.2.0] - 2026-12-17" in changelog
+    for tok in (
+        "export_extract_csv",
+        "10,000",
+        "1A",
+        "5 QPS",
+        "Tushare",
+        "zhiqiao-skills.zip",
+        "_update_notice",
+        "ask_zhiqiao_agent",
+        "NOT FOR",
+    ):
+        assert tok in changelog, tok

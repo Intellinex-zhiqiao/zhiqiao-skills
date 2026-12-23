@@ -26,8 +26,25 @@ from zhiqiao_open_mcp.client import (
 
 # 测试用占位 Key（sk-test- 前缀，符合 scan_secrets 白名单）。
 API_KEY = "sk-test-" + "key_value_001"
-LEGACY_API_KEY = "sk-zhiqiao-" + "test_key_value"
+LEGACY_API_KEY = "sk-" + "zhiqiao-" + "test_key_value"
 TASK_STATUS_PATH = "/zhiqiaoAgent/api/task/{task_id}/status"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_env_and_disable_update_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in (
+        "ZHIQIAO_API_KEY",
+        "ZHIQIAO_OPEN_API_KEY",
+        "ZHIQIAO_BASE_URL",
+        "ZHIQIAO_OPEN_BASE_URL",
+        "ZHIQIAO_AUTH_SCHEME",
+        "ZHIQIAO_TIMEOUT_SECONDS",
+        "ZHIQIAO_OPEN_TIMEOUT_SECONDS",
+        "ZHIQIAO_JOB_POLL_INTERVAL_SECONDS",
+        "ZHIQIAO_JOB_TIMEOUT_SECONDS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("ZHIQIAO_DISABLE_UPDATE_CHECK", "1")
 
 
 def make_client(
@@ -898,7 +915,7 @@ async def test_run_factor_icir_poll_error_preserves_task_id_and_backtest_percent
 
 
 @pytest.mark.asyncio
-async def test_all_16_mcp_tools_attach_isolated_attribution_and_skip_on_non_success(
+async def test_all_17_mcp_tools_attach_isolated_attribution_and_skip_on_non_success(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -934,6 +951,8 @@ async def test_all_16_mcp_tools_attach_isolated_attribution_and_skip_on_non_succ
             return httpx.Response(200, json={"task_id": "ext_1", "groups": [{"results": [{"code": "600519.SH"}]}], "quota_consumed": 1})
         if path == "/zhiqiaoAgent/api/task/ext_1/extract_detail":
             return httpx.Response(200, json={"rows": [{"code": "600519.SH"}], "total_rows": 1})
+        if path == "/zhiqiaoAgent/api/task/ext_1/extract_detail/export":
+            return httpx.Response(200, content="\ufeffcode,name\r\n600519.SH,贵州茅台\r\n".encode("utf-8"), headers={"Content-Type": "text/csv; charset=utf-8"})
         if path == "/zhiqiaoAgent/api/task/create":
             return httpx.Response(202, json={"task_id": "tsk_attr_1", "status": "pending"})
         if path == "/zhiqiaoAgent/api/task/tsk_attr_1/status":
@@ -995,6 +1014,7 @@ async def test_all_16_mcp_tools_attach_isolated_attribution_and_skip_on_non_succ
             "query_data": await server.query_data(ids=["30c51cfd8cc2fe09"], start="2025-01-02", end="2025-01-10", require_confirm=True),
             "extract_data": await server.extract_data(query="贵州茅台收盘价", require_confirm=True),
             "get_extract_detail": await server.get_extract_detail(task_id="ext_1"),
+            "export_extract_csv": await server.export_extract_csv(task_id="ext_1", output_path="ext_attr.csv"),
             "ask_zhiqiao_agent": await server.ask_zhiqiao_agent(
                 query="分析白酒",
                 export_format="pdf",
@@ -2492,6 +2512,510 @@ async def test_unit_note_summary_no_double_period_mcp(
         assert "数值口径提示：" in r_qd["status_summary"]
 
 
+@pytest.mark.asyncio
+async def test_export_extract_csv_streaming_preview_truncation_and_path_security(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from zhiqiao_open_mcp import server, validate_csv_export_path
+
+    monkeypatch.chdir(tmp_path)
+
+    # 1. 路径安全校验：阻止 .. 路径穿越、非 .csv 后缀与非法 task_id
+    for bad_path in ("../escape.csv", "sub/../../escape.csv", "out.txt", "out.json", "dir/"):
+        with pytest.raises(ValueError):
+            validate_csv_export_path(bad_path, task_id="ext_csv_1")
+    with pytest.raises(ValueError):
+        validate_csv_export_path("ok.csv", task_id="../bad_tid")
+    with pytest.raises(ValueError):
+        validate_csv_export_path("ok.csv", task_id="bad/tid")
+
+    # 2. 构造带 UTF-8 BOM 的 50 行 CSV，验证流式落盘 + 仅预览前 20 行防撑爆上下文
+    header = "code,name,close,pct_chg\r\n"
+    body_lines = "".join(f"6000{i:02d}.SH,测试股{i},{10.0 + i:.2f},{0.5 + i * 0.1:.2f}\r\n" for i in range(50))
+    csv_bytes = ("\ufeff" + header + body_lines).encode("utf-8")
+
+    captured: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.method, str(request.url)))
+        assert request.url.path == "/zhiqiaoAgent/api/task/ext_csv_50/extract_detail/export"
+        assert request.url.params.get("format") == "csv"
+        return httpx.Response(200, content=csv_bytes, headers={"Content-Type": "text/csv; charset=utf-8"})
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        # 显式指定 .csv 路径
+        res = await server.export_extract_csv(task_id="ext_csv_50", output_path="exports/full.csv")
+        assert res["task_id"] == "ext_csv_50"
+        assert res["quota_cost"] == 0
+        assert res["total_rows"] == 50
+        assert res["columns"] == ["code", "name", "close", "pct_chg"]
+        assert len(res["preview_rows"]) == 20
+        assert res["truncated"] is True
+        assert res["preview_rows"][0]["code"] == "600000.SH"
+        assert res["preview_rows"][0]["name"] == "测试股0"
+        saved = Path(res["saved_path"])
+        assert saved.exists()
+        assert saved.read_bytes() == csv_bytes
+        assert "0 额外算力" in res["status_summary"]
+
+        # 留空 output_path 使用当前目录安全默认文件名
+        res_def = await server.export_extract_csv(task_id="ext_csv_50")
+        default_saved = Path(res_def["saved_path"])
+        assert default_saved.name == "zhiqiao_extract_ext_csv_50.csv"
+        assert default_saved.exists()
+        assert len(captured) == 2
+
+        # 调用路径非法时在发请求前即拦截（不增加 HTTP 请求数）
+        with pytest.raises(ValueError, match="\\.\\."):
+            await server.export_extract_csv(task_id="ext_csv_50", output_path="../evil.csv")
+        with pytest.raises(ValueError, match="\\.csv"):
+            await server.export_extract_csv(task_id="ext_csv_50", output_path="evil.txt")
+        assert len(captured) == 2
 
 
+@pytest.mark.asyncio
+async def test_extract_data_surfaces_quota_cost_storage_tier_and_export_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
 
+    responses = iter([
+        {
+            "code": 0,
+            "message": "ok",
+            "data": {
+                "task_id": "ext_tier_1",
+                "extract_id": "ext_tier_1",
+                "quota_cost": 3,
+                "storage_tier": "oss_csv",
+                "export_url": "/zhiqiaoAgent/api/task/ext_tier_1/extract_detail/export?format=csv",
+                "groups": [{"results": [{"code": "600519.SH", "name": "贵州茅台"}]}],
+                "meta": {"quota_cost": 3},
+            },
+        },
+        {
+            "code": 0,
+            "message": "ok",
+            "quota_cost": 2,
+            "storage_tier": "redis_hot",
+            "export_url": "/zhiqiaoAgent/api/task/ext_tier_2/extract_detail/export?format=csv",
+            "data": {
+                "task_id": "ext_tier_2",
+                "extract_id": "ext_tier_2",
+                "groups": [{"results": [{"code": "600019.SH", "name": "宝钢股份"}]}],
+                "meta": {},
+            },
+        },
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(responses))
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        r1 = await server.extract_data(query="全市场高ROE筛选")
+        assert r1["quota_cost"] == 3
+        assert r1["storage_tier"] == "oss_csv"
+        assert r1["export_url"] == "/zhiqiaoAgent/api/task/ext_tier_1/extract_detail/export?format=csv"
+        assert r1["billing_summary"]["total_quota"] == 3
+
+        r2 = await server.extract_data(query="宝钢股份近5日收盘价")
+        assert r2["quota_cost"] == 2
+        assert r2["storage_tier"] == "redis_hot"
+        assert r2["export_url"] == "/zhiqiaoAgent/api/task/ext_tier_2/extract_detail/export?format=csv"
+        assert r2["billing_summary"]["total_quota"] == 2
+
+
+@pytest.mark.asyncio
+async def test_status_query_billing_summary_history_and_balance_wording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+
+    # 1) Helper contract: free status queries say 历史结算 + 当时余额; live runs say 本次扣 + 扣后余额
+    icir_data = {
+        "task_id": "icir_hist_1",
+        "status": "done",
+        "summary": {"ic_mean": 0.04, "ir": 0.65, "ic_positive_prob": 0.6, "long_short_return": 0.12},
+    }
+    rep_data = {"task_id": "rep_hist_1", "report_id": "rpt_hist_1", "status": "completed"}
+
+    for cost in (5, 0, None):
+        icir_st = server._summarize_factor_icir(
+            icir_data,
+            {"total_quota": cost, "balance_after": 95},
+            is_status_query=True,
+        )
+        assert "本次查询扣 0" in icir_st
+        assert "当时余额 95" in icir_st
+        assert "本次扣" not in icir_st and "扣后余额" not in icir_st
+        if cost is None:
+            assert "历史结算" not in icir_st
+        else:
+            assert f"该任务历史结算 {cost} 算力（本次查询扣 0）" in icir_st
+
+        icir_live = server._summarize_factor_icir(
+            icir_data,
+            {"total_quota": cost, "balance_after": 95},
+        )
+        assert "扣后余额 95" in icir_live
+        assert "历史结算" not in icir_live and "当时余额" not in icir_live
+        if cost is not None:
+            assert f"本次扣 {cost} 算力" in icir_live
+
+    for cost in (7, 0, None):
+        rep_st = server._summarize_report(
+            rep_data,
+            {"total_quota": cost, "balance_after": 93},
+            is_status_query=True,
+        )
+        assert "当时余额 93" in rep_st
+        assert "本次扣" not in rep_st and "扣后余额" not in rep_st
+        if cost is None:
+            assert "历史结算" not in rep_st
+        else:
+            assert f"该任务历史结算 {cost} 算力（本次查询扣 0）" in rep_st
+
+        rep_live = server._summarize_report(
+            rep_data,
+            {"total_quota": cost, "balance_after": 93},
+        )
+        assert "扣后余额 93" in rep_live
+        assert "历史结算" not in rep_live and "当时余额" not in rep_live
+        if cost is not None:
+            assert f"本次扣 {cost} 算力" in rep_live
+
+    # 2) End-to-end MCP tool paths
+    icir_done_payload = {
+        "task_id": "icir_e2e_1",
+        "status": "done",
+        "summary": {"ic_mean": 0.05, "ir": 0.8, "ic_positive_prob": 0.62, "long_short_return": 0.15},
+        "quota_consumed": {"amount": 5, "balance_after": 95},
+    }
+    agent_done_payload = {
+        "task_id": "tsk_e2e_1",
+        "report_id": "rep_e2e_1",
+        "status": "completed",
+        "final_result": "# 投研分析\n完成",
+        "quota_consumed": {"amount": 7, "balance_after": 93},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/quant/calIcr/progress/":
+            return httpx.Response(200, json={"statusCode": 200, "data": icir_done_payload})
+        if path == "/quant/calIcr/":
+            return httpx.Response(200, json={"statusCode": 200, "data": icir_done_payload})
+        if path == "/zhiqiaoAgent/api/task/create":
+            return httpx.Response(200, json={"task_id": "tsk_e2e_1", "status": "pending"})
+        if path == "/zhiqiaoAgent/api/task/tsk_e2e_1/status":
+            return httpx.Response(200, json=agent_done_payload)
+        raise AssertionError(f"unexpected request: {request.method} {path}")
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+
+        p_res = await server.get_factor_icir_progress(task_id="icir_e2e_1")
+        assert "该任务历史结算 5 算力（本次查询扣 0）" in p_res["status_summary"]
+        assert "当时余额 95" in p_res["status_summary"]
+        assert "本次扣 5" not in p_res["status_summary"] and "扣后余额" not in p_res["status_summary"]
+
+        r_res = await server.run_factor_icir(
+            factor_id6="93ef8d17f897e561",
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+        )
+        assert "本次扣 5 算力" in r_res["status_summary"]
+        assert "扣后余额 95" in r_res["status_summary"]
+        assert "历史结算" not in r_res["status_summary"] and "当时余额" not in r_res["status_summary"]
+
+        s_res = await server.get_agent_task_status(task_id="tsk_e2e_1")
+        assert "该任务历史结算 7 算力（本次查询扣 0）" in s_res["status_summary"]
+        assert "当时余额 93" in s_res["status_summary"]
+        assert "本次扣 7" not in s_res["status_summary"] and "扣后余额" not in s_res["status_summary"]
+
+        a_res = await server.ask_zhiqiao_agent(query="分析白酒", wait=True)
+        assert "本次扣 7 算力" in a_res["status_summary"]
+        assert "扣后余额 93" in a_res["status_summary"]
+        assert "历史结算" not in a_res["status_summary"] and "当时余额" not in a_res["status_summary"]
+
+
+@pytest.mark.asyncio
+async def test_agent_picks_projection_nested_fallback_and_non_terminal_quota_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zhiqiao_open_mcp import server
+    from zhiqiao_open_mcp.client import project_agent_task_payload
+
+    # 1) Top-level projection: whitelist picks (preserves +/-/0 change_pct), strips containers & junk
+    raw_top = {
+        "task_id": "tsk_pick_1",
+        "status": "completed",
+        "final_result": "选股完成",
+        "id701": "  701_abc  ",
+        "pick_count": 3,
+        "picks": [
+            {"code": "000001.SZ", "name": "平安银行", "change_pct": 9.98, "rank": 1, "internal": "drop"},
+            {"code": "600519.SH", "name": "贵州茅台", "change_pct": -2.35, "rank": 2},
+            {"code": "300750.SZ", "name": None, "change_pct": 0.0, "rank": 3, "extra": {"drop": True}},
+            "bad-item",
+            {"only_internal": "drop"},
+        ],
+        "steps": [{"blob": "drop"}],
+        "tool_outputs": {"raw": "drop"},
+        "data_packs": [{"raw": "drop"}],
+        "raw_cards": [{"raw": "drop"}],
+        "plan": {"nodes": ["drop"]},
+    }
+    proj = project_agent_task_payload(raw_top, is_terminal_success=True)
+    assert proj["id701"] == "701_abc"
+    assert proj["pick_count"] == 3
+    assert proj["picks"] == [
+        {"code": "000001.SZ", "name": "平安银行", "change_pct": 9.98, "rank": 1},
+        {"code": "600519.SH", "name": "贵州茅台", "change_pct": -2.35, "rank": 2},
+        {"code": "300750.SZ", "change_pct": 0.0, "rank": 3},
+    ]
+    for fk in ("steps", "tool_outputs", "data_packs", "raw_cards", "plan"):
+        assert fk not in proj
+    non_term = project_agent_task_payload(raw_top, is_terminal_success=False)
+    for k in ("picks", "pick_count", "id701"):
+        assert k not in non_term
+
+    # Defensive edges: empty picks, derived count, invalid types/bool/dict fields ignored
+    empty = project_agent_task_payload(
+        {"task_id": "tsk_empty", "status": "completed", "picks": [], "id701": "701_empty"},
+        is_terminal_success=True,
+    )
+    assert empty["picks"] == [] and empty["pick_count"] == 0 and empty["id701"] == "701_empty"
+    junk = project_agent_task_payload(
+        {
+            "task_id": "tsk_junk",
+            "status": "completed",
+            "picks": [{"code": "000001.SZ", "name": ["bad"], "change_pct": True, "rank": {"bad": 1}}],
+            "pick_count": True,
+            "id701": "   ",
+        },
+        is_terminal_success=True,
+    )
+    assert junk["picks"] == [{"code": "000001.SZ"}] and junk["pick_count"] == 1 and "id701" not in junk
+
+    # 2) Nested execution_results / plan_rounds fallback without leaking containers or stale pick_count
+    nested_detail = {
+        "task_id": "tsk_nested",
+        "status": "completed",
+        "final_result": "# 筛选结果",
+        "execution_results": [
+            {
+                "api_results": [
+                    {
+                        "success": True,
+                        "skill_name": "smartstock-screen",
+                        "data": {
+                            "id701": "701_screen",
+                            "pick_count": 18,
+                            "picks": [{"code": "000001.SZ", "name": "平安银行", "change_pct": 10.0, "rank": 1, "raw": "x"}],
+                        },
+                    },
+                    {
+                        "success": True,
+                        "skill_name": "other-helper",
+                        "data": {"id701": "701_other", "pick_count": 99, "picks": [{"code": "999999.SZ", "rank": 1}]},
+                    },
+                ]
+            }
+        ],
+        "plan_rounds": [
+            {
+                "execution_results": [
+                    {
+                        "api_results": [
+                            {
+                                "success": True,
+                                "skill_name": "smartstock-screen",
+                                "data": {"id701": "701_old", "pick_count": 50, "picks": [{"code": "600000.SH", "rank": 1}]},
+                            }
+                        ]
+                    }
+                ]
+            }
+        ],
+        "quota_consumed": {"amount": 1},
+    }
+    proj_nested = project_agent_task_payload(nested_detail, is_terminal_success=True)
+    assert proj_nested["id701"] == "701_screen" and proj_nested["pick_count"] == 18
+    assert proj_nested["picks"] == [{"code": "000001.SZ", "name": "平安银行", "change_pct": 10.0, "rank": 1}]
+    assert "execution_results" not in proj_nested and "plan_rounds" not in proj_nested
+
+    rounds_only = {
+        "task_id": "tsk_r2",
+        "status": "completed",
+        "execution_results": [],
+        "plan_rounds": [
+            {"execution_results": [{"api_results": [{"success": True, "skill_name": "smartstock-screen", "data": {"id701": "701_r1", "pick_count": 10, "picks": [{"code": "000001.SZ", "rank": 1}]}}]}]},
+            {"execution_results": [{"api_results": [{"success": True, "skill_name": "smartstock-screen", "data": {"id701": "701_r2", "picks": [{"code": "300750.SZ", "name": "宁德时代", "rank": 1}]}}]}]},
+        ],
+    }
+    proj_r2 = project_agent_task_payload(rounds_only, is_terminal_success=True)
+    assert proj_r2["id701"] == "701_r2" and proj_r2["pick_count"] == 1
+
+    # Top-level wins over nested
+    top_wins = {**nested_detail, "id701": "701_top", "pick_count": 2, "picks": [{"code": "600519.SH", "rank": 1}]}
+    assert project_agent_task_payload(top_wins, is_terminal_success=True)["id701"] == "701_top"
+
+    # 3) build_execution_summary: non-terminal vs terminal amount==0 wording
+    for st, expected in (
+        ("running", "执行中，完成后按实际结算。"),
+        ("poll_error", "状态查询中断，请稍后重试确认结算。"),
+        ("timeout", "轮询超时，状态未确认，请稍后查询确认结算。"),
+    ):
+        s = build_execution_summary({"status": st, "quota_consumed": {"amount": 0}})
+        assert "zero_quota_early_exit" not in s and s["quota_note"] == expected
+    s_msg = build_execution_summary({"status": "running", "quota_consumed": {"amount": 0, "msg": "预留中。"}})
+    assert s_msg["quota_note"] == "执行中，完成后按实际结算（预留中）。"
+    s_skip = build_execution_summary({"status": "running", "quota_consumed": {"amount": 0, "skipped": True, "msg": "白名单免计费"}})
+    assert s_skip["zero_quota_early_exit"] is True and "白名单免计费" in s_skip["quota_note"]
+    s_done = build_execution_summary({"status": "completed", "quota_consumed": {"amount": 0}})
+    assert s_done["zero_quota_early_exit"] is True
+
+    # 4) E2E via get_agent_task_status
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/zhiqiaoAgent/api/task/tsk_run/status":
+            return httpx.Response(200, json={"task_id": "tsk_run", "status": "running", "quota_consumed": {"amount": 0}})
+        if request.url.path == "/zhiqiaoAgent/api/task/tsk_nested/status":
+            return httpx.Response(200, json=nested_detail)
+        raise AssertionError(f"unexpected path: {request.url.path}")
+
+    async with make_client(handler) as client:
+        monkeypatch.setattr(server, "gateway", lambda: client)
+        r_run = await server.get_agent_task_status("tsk_run")
+        assert "zero_quota_early_exit" not in r_run["execution_summary"]
+        assert r_run["execution_summary"]["quota_note"] == "执行中，完成后按实际结算。"
+        r_done = await server.get_agent_task_status("tsk_nested")
+        assert r_done["id701"] == "701_screen" and r_done["pick_count"] == 18
+        assert "execution_results" not in r_done and "picks" not in r_done["execution_summary"]
+
+
+@pytest.mark.asyncio
+async def test_update_check_ttl_fallback_disable_errors_and_dedup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import urllib.error
+
+    from zhiqiao_open_mcp import __version__, server, update_check
+
+    class _FakeResp:
+        def __init__(self, body: str) -> None:
+            self._raw = body.encode("utf-8")
+
+        def read(self, n: int = -1) -> bytes:
+            return self._raw if n < 0 else self._raw[:n]
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    # Semver & header parse
+    assert update_check.is_newer_version("0.10.0", "0.2.0") is True
+    assert update_check.is_newer_version("0.2.0", "0.2.0") is False
+    assert update_check.is_newer_version("bad", "0.2.0") is False
+    assert update_check.parse_kit_version("# Zhiqiao\nKit-Version: 0.2.1\n") == "0.2.1"
+
+    # Same version silent + domestic-first
+    c_same = tmp_path / "same.json"
+    seen: list[str] = []
+
+    def opener_same(req, timeout=0.0):
+        seen.append(req.full_url)
+        return _FakeResp("Kit-Version: 0.2.0\n")
+
+    assert update_check.check_for_update(current_version="0.2.0", cache_path=c_same, now_fn=lambda: 1000.0, opener=opener_same, env={}) is None
+    assert seen == [update_check.DOMESTIC_LLMS_URL]
+    assert json.loads(c_same.read_text(encoding="utf-8")) == {"checked_at": 1000.0, "latest_version": "0.2.0"}
+
+    # Domestic timeout -> GitHub raw fallback
+    fb_urls: list[str] = []
+
+    def opener_fb(req, timeout=0.0):
+        fb_urls.append(req.full_url)
+        if req.full_url == update_check.DOMESTIC_LLMS_URL:
+            raise TimeoutError("domestic timeout")
+        return _FakeResp("Kit-Version: 0.3.0\n")
+
+    notice_fb = update_check.check_for_update(current_version="0.2.0", cache_path=tmp_path / "fb.json", now_fn=lambda: 2000.0, opener=opener_fb, env={})
+    assert notice_fb is not None and "v0.3.0" in notice_fb and "zhiqiao-skills.zip" in notice_fb
+    assert fb_urls == [update_check.DOMESTIC_LLMS_URL, update_check.GITHUB_LLMS_URL]
+
+    # 24h TTL cache hit -> 0 network calls; expired -> refetches
+    c_ttl = tmp_path / "ttl.json"
+    c_ttl.write_text(json.dumps({"checked_at": 10_000.0, "latest_version": "0.2.2"}), encoding="utf-8")
+    calls = 0
+
+    def opener_ttl(req, timeout=0.0):
+        nonlocal calls
+        calls += 1
+        return _FakeResp("Kit-Version: 0.2.3\n")
+
+    n_hit = update_check.check_for_update(current_version="0.2.0", cache_path=c_ttl, now_fn=lambda: 13_600.0, opener=opener_ttl, env={})
+    assert calls == 0 and n_hit is not None and "v0.2.2" in n_hit
+    n_exp = update_check.check_for_update(current_version="0.2.0", cache_path=c_ttl, now_fn=lambda: 96_401.0, opener=opener_ttl, env={})
+    assert calls == 1 and n_exp is not None and "v0.2.3" in n_exp
+
+    # Disable env skips completely
+    for flag in ("1", "true", "yes"):
+        assert (
+            update_check.check_for_update(
+                current_version="0.2.0",
+                cache_path=tmp_path / "dis.json",
+                opener=opener_ttl,
+                env={update_check.DISABLE_UPDATE_CHECK_ENV: flag},
+            )
+            is None
+        )
+    assert calls == 1
+
+    # Network error & unwritable cache dir never crash
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("file", encoding="utf-8")
+    assert (
+        update_check.check_for_update(
+            current_version="0.2.0",
+            cache_path=blocker / "update_check.json",
+            opener=lambda _r, timeout=0.0: (_ for _ in ()).throw(urllib.error.URLError("offline")),
+            env={},
+        )
+        is None
+    )
+
+    # MCP attaches _update_notice once per process
+    update_check.reset_notified_state()
+    monkeypatch.delenv("ZHIQIAO_DISABLE_UPDATE_CHECK", raising=False)
+    c_mcp = tmp_path / "mcp.json"
+    c_mcp.write_text(json.dumps({"checked_at": 50_000.0, "latest_version": "0.2.9"}), encoding="utf-8")
+    monkeypatch.setattr(
+        server,
+        "_get_update_notice_once",
+        lambda: update_check.get_update_notice_once(
+            current_version=__version__, cache_path=c_mcp, now_fn=lambda: 50_100.0, env={}
+        ),
+    )
+    mock_client = ZhiqiaoOpenClient(
+        api_key=API_KEY,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"code": 0, "data": {"remaining_quota": 100}})),
+        poll=PollConfig(interval_seconds=0, timeout_seconds=1),
+    )
+    monkeypatch.setattr(server, "_client", mock_client)
+    try:
+        first = await server.get_quota_balance()
+        second = await server.get_quota_balance()
+    finally:
+        await mock_client.aclose()
+        monkeypatch.setattr(server, "_client", None)
+        update_check.reset_notified_state()
+    assert "_update_notice" in first and "v0.2.9" in first["_update_notice"]
+    assert "_update_notice" not in second

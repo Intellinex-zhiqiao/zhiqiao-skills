@@ -90,6 +90,7 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "ZHIQIAO_JOB_TIMEOUT_SECONDS",
     ):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("ZHIQIAO_DISABLE_UPDATE_CHECK", "1")
 
 
 def test_list_catalog_and_list_strategies(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -648,7 +649,7 @@ def test_windows_utf8_stdio_and_chinese_json_output(monkeypatch: pytest.MonkeyPa
 
 def test_scan_secrets_allows_public_security_email_and_blocks_internal_domain() -> None:
     assert scan_secrets.scan_text("官方安全联络邮箱：jakelin@zhiqiaoai.com", "SECURITY.md") == []
-    internal_hits = scan_secrets.scan_text("https://" + "gitlab" + ".zhiqiaoai.com/group/repo", "doc.md")
+    internal_hits = scan_secrets.scan_text("https://" + "git" + "lab" + ".zhiqiaoai.com/group/repo", "doc.md")
     assert any("internal domain" in hit for hit in internal_hits)
     assert scan_secrets.scan() == []
 
@@ -2222,7 +2223,360 @@ def test_cli_unit_note_summary_no_double_period(
     assert "数值口径提示：" in o2["status_summary"]
 
 
+def test_cli_export_extract_csv_streaming_preview_and_security(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+    monkeypatch.chdir(tmp_path)
+
+    header = "code,name,close\r\n"
+    body = "".join(f"0000{i:02d}.SZ,样例{i},{20.0 + i:.2f}\r\n" for i in range(45))
+    csv_bytes = ("\ufeff" + header + body).encode("utf-8")
+
+    calls: list[str] = []
+
+    class _FakeBytesResp:
+        def __init__(self, raw: bytes) -> None:
+            self._buf = io.BytesIO(raw)
+            self.headers = {"Content-Type": "text/csv; charset=utf-8"}
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_opener(req, timeout=None):
+        calls.append(req.full_url)
+        return _FakeBytesResp(csv_bytes)
+
+    # 路径穿越与非 .csv 扩展名在发起任何 HTTP 请求前即被拦截
+    c_bad1, o_bad1 = cli.run_cli(
+        ["export-extract-csv", "--task-id", "ext_cli_45", "--output", "../escape.csv"],
+        opener=fake_opener,
+    )
+    assert c_bad1 != 0 and o_bad1["ok"] is False
+    c_bad2, o_bad2 = cli.run_cli(
+        ["export-extract-csv", "--task-id", "ext_cli_45", "--output", "out.txt"],
+        opener=fake_opener,
+    )
+    assert c_bad2 != 0 and o_bad2["ok"] is False
+    assert calls == []
+
+    # 正常流式导出：落盘全量 45 行，响应仅预览前 20 行
+    c_ok, o_ok = cli.run_cli(
+        ["export-extract-csv", "--task-id", "ext_cli_45", "--output", "out/data.csv"],
+        opener=fake_opener,
+    )
+    assert c_ok == 0 and o_ok["ok"] is True
+    assert o_ok["operation"] == "export-extract-csv"
+    assert o_ok["task_id"] == "ext_cli_45"
+    assert o_ok["quota_cost"] == 0
+    assert o_ok["total_rows"] == 45
+    assert o_ok["columns"] == ["code", "name", "close"]
+    assert len(o_ok["preview_rows"]) == 20
+    assert o_ok["truncated"] is True
+    assert o_ok["preview_rows"][0]["code"] == "000000.SZ"
+    saved = Path(o_ok["saved_path"])
+    assert saved.exists() and saved.read_bytes() == csv_bytes
+    assert len(calls) == 1
+    assert "/zhiqiaoAgent/api/task/ext_cli_45/extract_detail/export?format=csv" in calls[0]
 
 
+def test_cli_extract_data_surfaces_quota_cost_storage_tier_and_export_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+
+    resp = FakeResponse({
+        "code": 0,
+        "message": "ok",
+        "data": {
+            "task_id": "ext_cli_tier_1",
+            "extract_id": "ext_cli_tier_1",
+            "quota_cost": 4,
+            "storage_tier": "oss_csv",
+            "export_url": "/zhiqiaoAgent/api/task/ext_cli_tier_1/extract_detail/export?format=csv",
+            "groups": [{"results": [{"code": "600519.SH", "name": "贵州茅台"}]}],
+            "meta": {"quota_cost": 4},
+        },
+    })
+
+    code, out = cli.run_cli(
+        ["extract-data", "--query", "贵州茅台近20日指标"],
+        opener=lambda req, timeout=None: resp,
+    )
+    assert code == 0 and out["ok"] is True
+    assert out["quota_cost"] == 4
+    assert out["storage_tier"] == "oss_csv"
+    assert out["export_url"] == "/zhiqiaoAgent/api/task/ext_cli_tier_1/extract_detail/export?format=csv"
+    assert out["billing_summary"]["total_quota"] == 4
 
 
+def test_cli_update_check_same_version_newer_ttl_disable_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli.reset_update_notice_state()
+    monkeypatch.delenv("ZHIQIAO_DISABLE_UPDATE_CHECK", raising=False)
+
+    # 1) Same version -> silent
+    c_same = tmp_path / "same.json"
+    assert (
+        cli.check_for_update(
+            current_version="0.2.0",
+            cache_path=c_same,
+            now_fn=lambda: 1000.0,
+            opener=lambda req, timeout=None: FakeResponse(raw_bytes=b"Kit-Version: 0.2.0\n"),
+            env={},
+        )
+        is None
+    )
+
+    # 2) Remote newer via main(--demo) -> stdout stays pure JSON, stderr gets 1 notice line, 2nd call silent
+    c_new = tmp_path / "new.json"
+    net_calls = 0
+
+    def fake_opener(req, timeout=None):
+        nonlocal net_calls
+        net_calls += 1
+        return FakeResponse(raw_bytes=b"# Zhiqiao\nKit-Version: 0.2.4\n")
+
+    monkeypatch.setattr(cli, "default_update_cache_path", lambda: c_new)
+    monkeypatch.setattr(cli.urllib.request, "urlopen", fake_opener)
+
+    try:
+        rc1 = cli.main(["extract-data", "--query", "昨日涨幅超过5%的股票", "--demo"])
+        cap1 = capsys.readouterr()
+        assert rc1 == 0
+        parsed1 = json.loads(cap1.out)
+        assert parsed1["ok"] is True
+        assert "_update_notice" not in parsed1
+        assert "v0.2.4" in cap1.err
+        assert "zhiqiao-skills.zip" in cap1.err
+        assert len(cap1.err.strip().splitlines()) == 1
+        assert net_calls == 1
+
+        # Second invocation in same process: TTL cache hit (0 network) + anti-spam (empty stderr)
+        rc2 = cli.main(["extract-data", "--query", "昨日涨幅超过5%的股票", "--demo"])
+        cap2 = capsys.readouterr()
+        assert rc2 == 0
+        assert json.loads(cap2.out)["ok"] is True
+        assert cap2.err == ""
+        assert net_calls == 1
+    finally:
+        cli.reset_update_notice_state()
+
+    # 3) ZHIQIAO_DISABLE_UPDATE_CHECK=1 -> skips check, 0 network calls
+    c_dis = tmp_path / "dis.json"
+    dis_calls = 0
+
+    def dis_opener(req, timeout=None):
+        nonlocal dis_calls
+        dis_calls += 1
+        return FakeResponse(raw_bytes=b"Kit-Version: 9.9.9\n")
+
+    assert (
+        cli.check_for_update(
+            current_version="0.2.0",
+            cache_path=c_dis,
+            opener=dis_opener,
+            env={"ZHIQIAO_DISABLE_UPDATE_CHECK": "1"},
+        )
+        is None
+    )
+    assert dis_calls == 0
+
+    # 4) Timeout + unwritable cache dir -> 0 crashes
+    blocker = tmp_path / "blocker_file"
+    blocker.write_text("x", encoding="utf-8")
+    assert (
+        cli.check_for_update(
+            current_version="0.2.0",
+            cache_path=blocker / "update_check.json",
+            opener=lambda req, timeout=None: (_ for _ in ()).throw(TimeoutError("timeout")),
+            env={},
+        )
+        is None
+    )
+
+
+def test_cli_status_query_billing_summary_history_and_balance_wording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+
+    # 1) Direct helper contract
+    icir_data = {
+        "task_id": "icir_cli_hist_1",
+        "status": "done",
+        "summary": {"ic_mean": 0.04, "ir": 0.65, "ic_positive_prob": 0.6, "long_short_return": 0.12},
+    }
+    rep_data = {"task_id": "rep_cli_hist_1", "report_id": "rpt_cli_hist_1", "status": "completed"}
+
+    for cost in (5, 0, None):
+        icir_st = cli._summarize_factor_icir(
+            icir_data,
+            {"total_quota": cost, "balance_after": 95},
+            is_status_query=True,
+        )
+        assert "本次查询扣 0" in icir_st and "当时余额 95" in icir_st
+        assert "本次扣" not in icir_st and "扣后余额" not in icir_st
+        if cost is None:
+            assert "历史结算" not in icir_st
+        else:
+            assert f"该任务历史结算 {cost} 算力（本次查询扣 0）" in icir_st
+
+        icir_live = cli._summarize_factor_icir(
+            icir_data,
+            {"total_quota": cost, "balance_after": 95},
+        )
+        assert "扣后余额 95" in icir_live
+        assert "历史结算" not in icir_live and "当时余额" not in icir_live
+        if cost is not None:
+            assert f"本次扣 {cost} 算力" in icir_live
+
+    for cost in (7, 0, None):
+        rep_st = cli._summarize_report(
+            rep_data,
+            {"total_quota": cost, "balance_after": 93},
+            is_status_query=True,
+        )
+        assert "当时余额 93" in rep_st
+        assert "本次扣" not in rep_st and "扣后余额" not in rep_st
+        if cost is None:
+            assert "历史结算" not in rep_st
+        else:
+            assert f"该任务历史结算 {cost} 算力（本次查询扣 0）" in rep_st
+
+        rep_live = cli._summarize_report(
+            rep_data,
+            {"total_quota": cost, "balance_after": 93},
+        )
+        assert "扣后余额 93" in rep_live
+        assert "历史结算" not in rep_live and "当时余额" not in rep_live
+        if cost is not None:
+            assert f"本次扣 {cost} 算力" in rep_live
+
+    # 2) End-to-end CLI subcommand paths
+    icir_done_payload = {
+        "task_id": "icir_cli_e2e_1",
+        "status": "done",
+        "summary": {"ic_mean": 0.05, "ir": 0.8, "ic_positive_prob": 0.62, "long_short_return": 0.15},
+        "quota_consumed": {"amount": 5, "balance_after": 95},
+    }
+    agent_done_payload = {
+        "task_id": "tsk_cli_e2e_1",
+        "report_id": "rep_cli_e2e_1",
+        "status": "completed",
+        "final_result": "# 投研分析\n完成",
+        "quota_consumed": {"amount": 7, "balance_after": 93},
+    }
+
+    def fake_opener(req, timeout=None):
+        url = req.full_url
+        if "/quant/calIcr/progress/" in url:
+            return FakeResponse({"statusCode": 200, "data": icir_done_payload})
+        if "/quant/calIcr/" in url:
+            return FakeResponse({"statusCode": 200, "data": icir_done_payload})
+        if "/zhiqiaoAgent/api/task/create" in url:
+            return FakeResponse({"task_id": "tsk_cli_e2e_1", "status": "pending"})
+        if "/zhiqiaoAgent/api/task/tsk_cli_e2e_1/status" in url:
+            return FakeResponse(agent_done_payload)
+        raise AssertionError(f"unexpected cli request: {url}")
+
+    c_p, o_p = cli.run_cli(["factor-icir-progress", "--task-id", "icir_cli_e2e_1"], opener=fake_opener)
+    assert c_p == 0 and o_p["ok"] is True
+    assert "该任务历史结算 5 算力（本次查询扣 0）" in o_p["status_summary"]
+    assert "当时余额 95" in o_p["status_summary"]
+    assert "本次扣 5" not in o_p["status_summary"] and "扣后余额" not in o_p["status_summary"]
+
+    c_r, o_r = cli.run_cli(
+        ["factor-icir", "--factor-id6", "93ef8d17f897e561", "--start-date", "2025-01-01", "--end-date", "2025-06-30"],
+        opener=fake_opener,
+    )
+    assert c_r == 0 and o_r["ok"] is True
+    assert "本次扣 5 算力" in o_r["status_summary"] and "扣后余额 95" in o_r["status_summary"]
+    assert "历史结算" not in o_r["status_summary"] and "当时余额" not in o_r["status_summary"]
+
+    c_s, o_s = cli.run_cli(["agent-status", "--task-id", "tsk_cli_e2e_1"], opener=fake_opener)
+    assert c_s == 0 and o_s["ok"] is True
+    assert "该任务历史结算 7 算力（本次查询扣 0）" in o_s["status_summary"]
+    assert "当时余额 93" in o_s["status_summary"]
+    assert "本次扣 7" not in o_s["status_summary"] and "扣后余额" not in o_s["status_summary"]
+
+    c_a, o_a = cli.run_cli(["ask", "--query", "分析白酒"], opener=fake_opener, sleep_fn=lambda _s: None)
+    assert c_a == 0 and o_a["ok"] is True
+    assert "本次扣 7 算力" in o_a["status_summary"] and "扣后余额 93" in o_a["status_summary"]
+    assert "历史结算" not in o_a["status_summary"] and "当时余额" not in o_a["status_summary"]
+
+
+def test_cli_agent_picks_projection_nested_fallback_and_non_terminal_quota_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+
+    # Top-level projection preserves +/-/0 change_pct and strips internal keys/containers
+    raw_top = {
+        "task_id": "tsk_cli_pick",
+        "status": "completed",
+        "id701": "  701_cli_top  ",
+        "picks": [
+            {"code": "000001.SZ", "name": "平安银行", "change_pct": 9.98, "rank": 1, "secret": "drop"},
+            {"code": "600519.SH", "name": "贵州茅台", "change_pct": -2.35, "rank": 2},
+            {"code": "300750.SZ", "name": "宁德时代", "change_pct": 0.0, "rank": 3},
+        ],
+        "steps": [{"raw": "drop"}],
+    }
+    proj = cli.project_agent_task_payload(raw_top, is_terminal_success=True)
+    assert proj["id701"] == "701_cli_top" and proj["pick_count"] == 3 and "steps" not in proj
+    assert [p["change_pct"] for p in proj["picks"]] == [9.98, -2.35, 0.0]
+
+    # Non-terminal vs terminal amount==0 summary wording
+    assert "zero_quota_early_exit" not in cli.build_execution_summary({"status": "running", "quota_consumed": {"amount": 0}})
+    assert cli.build_execution_summary({"status": "poll_error", "quota_consumed": {"amount": 0}})["quota_note"] == "状态查询中断，请稍后重试确认结算。"
+    assert cli.build_execution_summary({"status": "timeout", "quota_consumed": {"amount": 0}})["quota_note"] == "轮询超时，状态未确认，请稍后查询确认结算。"
+    assert cli.build_execution_summary({"status": "completed", "quota_consumed": {"amount": 0}})["zero_quota_early_exit"] is True
+
+    # Nested execution_results fallback + E2E CLI agent-status
+    nested_detail = {
+        "task_id": "tsk_cli_nested",
+        "status": "completed",
+        "final_result": "# 选股完成",
+        "execution_results": [
+            {
+                "api_results": [
+                    {
+                        "success": True,
+                        "skill_name": "smartstock-screen",
+                        "data": {
+                            "id701": "701_cli_nested",
+                            "pick_count": 1,
+                            "picks": [{"code": "600519.SH", "name": "贵州茅台", "change_pct": 2.34, "rank": 1, "internal": True}],
+                        },
+                    }
+                ]
+            }
+        ],
+        "quota_consumed": {"amount": 1},
+    }
+
+    def opener(req, timeout=None):
+        if "/task/tsk_cli_run/status" in req.full_url:
+            return FakeResponse({"task_id": "tsk_cli_run", "status": "running", "quota_consumed": {"amount": 0}})
+        if "/task/tsk_cli_nested/status" in req.full_url:
+            return FakeResponse(nested_detail)
+        raise AssertionError(req.full_url)
+
+    c_run, o_run = cli.run_cli(["agent-status", "--task-id", "tsk_cli_run"], opener=opener)
+    assert c_run == 0 and "zero_quota_early_exit" not in o_run["execution_summary"]
+    assert o_run["execution_summary"]["quota_note"] == "执行中，完成后按实际结算。"
+
+    c_done, o_done = cli.run_cli(["agent-status", "--task-id", "tsk_cli_nested"], opener=opener)
+    assert c_done == 0 and o_done["data"]["id701"] == "701_cli_nested" and o_done["data"]["pick_count"] == 1
+    assert o_done["data"]["picks"] == [{"code": "600519.SH", "name": "贵州茅台", "change_pct": 2.34, "rank": 1}]
+    assert "execution_results" not in o_done["data"]
+    assert o_done["execution_summary"]["id701"] == "701_cli_nested" and o_done["execution_summary"]["pick_count"] == 1
