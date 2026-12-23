@@ -564,7 +564,7 @@ def _summarize_report(
         call_txt = f"/{s_calls} 次" if s_calls else ""
         cost_bits.append(f"含联网搜索 {s_quota} 算力{call_txt}")
     if bal is not None:
-        cost_bits.append(f"扣后余额 {bal}")
+        cost_bits.append(f"当时余额 {bal}" if is_status_query else f"扣后余额 {bal}")
     cost_str = f"，{'，'.join(cost_bits)}" if cost_bits else ""
     replay_part = "（幂等重放，未重复扣费）" if _is_idempotent_replayed(data, billing) else ""
 
@@ -595,6 +595,8 @@ def _summarize_backtest_detail(task_id: str, data: Mapping[str, Any]) -> str:
 def _summarize_factor_icir(
     data: Mapping[str, Any],
     billing: Mapping[str, Any],
+    *,
+    is_status_query: bool = False,
 ) -> str:
     status = str(data.get("status") or "").strip().lower()
     task_id = str(data.get("task_id") or "").strip()
@@ -628,11 +630,16 @@ def _summarize_factor_icir(
     bal = billing.get("balance_after")
     cost_bits: list[str] = []
     if cost is not None:
-        cost_bits.append(f"本次扣 {cost} 算力")
+        if is_status_query:
+            cost_bits.append(f"该任务历史结算 {cost} 算力（本次查询扣 0）")
+        else:
+            cost_bits.append(f"本次扣 {cost} 算力")
+    elif is_status_query:
+        cost_bits.append("本次查询扣 0，历史实际扣费可免费调用 get_quota_balance 核对")
     else:
         cost_bits.append("实际扣费可免费调用 get_quota_balance 核对")
     if bal is not None:
-        cost_bits.append(f"扣后余额 {bal}")
+        cost_bits.append(f"当时余额 {bal}" if is_status_query else f"扣后余额 {bal}")
     cost_str = f"，{'，'.join(cost_bits)}" if cost_bits else ""
     replay_part = "（幂等重放，未重复扣费）" if _is_idempotent_replayed(data, billing) else ""
     ref_str = f"（task_id={task_id}）" if task_id else ""
@@ -929,7 +936,7 @@ async def get_factor_icir_progress(
         final_data = {"task_id": clean_tid, **data, "status": "done"}
         billing = build_billing_summary(final_data, default_search_zero=True)
         billing_out = _format_icir_billing_output(billing)
-        status_summary = _summarize_factor_icir(final_data, billing)
+        status_summary = _summarize_factor_icir(final_data, billing, is_status_query=True)
         slimmed = slim_factor_icir(final_data, level)
         return {
             "status_summary": status_summary,
