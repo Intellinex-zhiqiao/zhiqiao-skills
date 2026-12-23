@@ -813,19 +813,43 @@ def build_execution_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(raw_incomplete, bool):
         summary["has_incomplete_data"] = raw_incomplete
 
+    norm_status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+    is_terminal_status = norm_status in (TERMINAL_SUCCESS_STATES | TERMINAL_FAILURE_STATES)
+
     raw_qc = payload.get("quota_consumed")
     if isinstance(raw_qc, Mapping):
         qc_amount = _to_int_or_none(raw_qc.get("amount"))
         qc_skipped = raw_qc.get("skipped") is True
-        if qc_skipped or qc_amount == 0:
+        raw_msg = str(raw_qc.get("msg") or "").strip().rstrip("。； \t\r\n")
+        if qc_skipped or (qc_amount == 0 and is_terminal_status):
             summary["zero_quota_early_exit"] = True
-            raw_msg = str(raw_qc.get("msg") or "").strip()
             summary["quota_note"] = (
                 f"未扣减算力（{raw_msg}）" if raw_msg else "任务提前结束或跳过计费，本次未扣减算力。"
             )
+        elif qc_amount == 0:
+            if norm_status == "poll_error":
+                base_note = "状态查询中断，请稍后重试确认结算"
+            elif norm_status == "timeout":
+                base_note = "轮询超时，状态未确认，请稍后查询确认结算"
+            else:
+                base_note = "执行中，完成后按实际结算"
+            summary["quota_note"] = f"{base_note}（{raw_msg}）。" if raw_msg else f"{base_note}。"
     elif _to_int_or_none(raw_qc) == 0:
-        summary["zero_quota_early_exit"] = True
-        summary["quota_note"] = "本次未扣减算力。"
+        if is_terminal_status:
+            summary["zero_quota_early_exit"] = True
+            summary["quota_note"] = "本次未扣减算力。"
+        elif norm_status == "poll_error":
+            summary["quota_note"] = "状态查询中断，请稍后重试确认结算。"
+        elif norm_status == "timeout":
+            summary["quota_note"] = "轮询超时，状态未确认，请稍后查询确认结算。"
+        else:
+            summary["quota_note"] = "执行中，完成后按实际结算。"
+
+    screen_fields = _extract_agent_screen_fields(payload)
+    if "pick_count" in screen_fields:
+        summary["pick_count"] = screen_fields["pick_count"]
+    if "id701" in screen_fields:
+        summary["id701"] = screen_fields["id701"]
 
     raw_err = payload.get("error_message")
     if isinstance(raw_err, str) and raw_err.strip():
@@ -1608,6 +1632,153 @@ _AGENT_SUCCESS_EXTRA_WHITELIST: tuple[str, ...] = (
 )
 
 
+_AGENT_PICK_FIELDS: tuple[str, ...] = ("code", "name", "change_pct", "rank")
+
+
+def _project_agent_picks(raw_picks: Any) -> list[dict[str, Any]]:
+    """将 picks 严格白名单投影为含 code/name/change_pct/rank 的精简列表，过滤无关内部字段。"""
+    if not isinstance(raw_picks, list):
+        return []
+    projected: list[dict[str, Any]] = []
+    for item in raw_picks:
+        if not isinstance(item, Mapping):
+            continue
+        row: dict[str, Any] = {}
+        for key in _AGENT_PICK_FIELDS:
+            if key not in item:
+                continue
+            val = item[key]
+            if isinstance(val, bool) or not isinstance(val, (str, int, float)):
+                continue
+            row[key] = val
+        if row:
+            projected.append(row)
+    return projected
+
+
+def _clean_id701(val: Any) -> str | int | None:
+    """安全规范化 id701（仅接受非空字符串或非 bool 整数）。"""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return cleaned if cleaned else None
+    return None
+
+
+def _extract_screen_fields_from_exec_results(exec_results: Any) -> dict[str, Any]:
+    """从 execution_results[].api_results[] 提取选股字段，优先最新成功的 smartstock-screen。"""
+    if not isinstance(exec_results, list):
+        return {}
+    preferred: list[Mapping[str, Any]] = []
+    fallback: list[Mapping[str, Any]] = []
+    for exec_item in reversed(exec_results):
+        if not isinstance(exec_item, Mapping):
+            continue
+        api_results = exec_item.get("api_results")
+        if not isinstance(api_results, list):
+            continue
+        exec_skill = str(exec_item.get("skill_name") or "").strip()
+        for api_item in reversed(api_results):
+            if not isinstance(api_item, Mapping) or api_item.get("success") is not True:
+                continue
+            data = api_item.get("data")
+            if not isinstance(data, Mapping):
+                continue
+            api_skill = str(api_item.get("skill_name") or exec_skill).strip()
+            has_pick_or_id = (
+                "id701" in data
+                or isinstance(data.get("picks"), list)
+                or _to_int_or_none(data.get("pick_count")) is not None
+            )
+            if api_skill == "smartstock-screen":
+                preferred.append(data)
+            elif has_pick_or_id:
+                fallback.append(data)
+
+    candidates = preferred + fallback
+    out: dict[str, Any] = {}
+    picks_source: Mapping[str, Any] | None = None
+    for cand in candidates:
+        if "picks" not in out and isinstance(cand.get("picks"), list):
+            proj = _project_agent_picks(cand.get("picks"))
+            if proj or len(cand["picks"]) == 0:
+                out["picks"] = proj
+                picks_source = cand
+                raw_cnt = _to_int_or_none(cand.get("pick_count"))
+                out["pick_count"] = raw_cnt if (raw_cnt is not None and raw_cnt >= 0) else len(proj)
+                cid = _clean_id701(cand.get("id701"))
+                if cid is not None:
+                    out["id701"] = cid
+        if picks_source is not None and "id701" in out:
+            break
+
+    if "pick_count" not in out:
+        for cand in candidates:
+            raw_cnt = _to_int_or_none(cand.get("pick_count"))
+            if raw_cnt is not None and raw_cnt >= 0:
+                out["pick_count"] = raw_cnt
+                break
+
+    if "id701" not in out:
+        for cand in candidates:
+            cid = _clean_id701(cand.get("id701"))
+            if cid is not None:
+                out["id701"] = cid
+                break
+
+    return out
+
+
+def _extract_agent_screen_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """提取选股结果字段（picks / pick_count / id701）：顶层优先，缺失回退 execution_results 与 plan_rounds。"""
+    out: dict[str, Any] = {}
+    top_picks = payload.get("picks")
+    if isinstance(top_picks, list):
+        proj = _project_agent_picks(top_picks)
+        if proj or len(top_picks) == 0:
+            out["picks"] = proj
+
+    top_cnt = _to_int_or_none(payload.get("pick_count"))
+    if top_cnt is not None and top_cnt >= 0:
+        out["pick_count"] = top_cnt
+    elif "picks" in out:
+        out["pick_count"] = len(out["picks"])
+
+    top_id701 = _clean_id701(payload.get("id701"))
+    if top_id701 is not None:
+        out["id701"] = top_id701
+
+    if "picks" in out and "pick_count" in out and "id701" in out:
+        return out
+
+    sources: list[Any] = [payload.get("execution_results")]
+    plan_rounds = payload.get("plan_rounds")
+    if isinstance(plan_rounds, list):
+        for rnd in reversed(plan_rounds):
+            if isinstance(rnd, Mapping):
+                sources.append(rnd.get("execution_results"))
+
+    for exec_results in sources:
+        nested = _extract_screen_fields_from_exec_results(exec_results)
+        if not nested:
+            continue
+        if "picks" not in out and "picks" in nested:
+            out["picks"] = nested["picks"]
+            if "pick_count" not in out and "pick_count" in nested:
+                out["pick_count"] = nested["pick_count"]
+        elif "pick_count" not in out and "pick_count" in nested:
+            out["pick_count"] = nested["pick_count"]
+        if "id701" not in out and "id701" in nested:
+            out["id701"] = nested["id701"]
+        if "picks" in out and "pick_count" in out and "id701" in out:
+            break
+
+    return out
+
+
 def project_agent_task_payload(
     data: Mapping[str, Any],
     *,
@@ -1641,6 +1812,11 @@ def project_agent_task_payload(
                 out[key] = source[key]
         if source.get("cards_inlined") is False and isinstance(source.get("cards"), list):
             out["cards"] = source["cards"]
+
+        screen_fields = _extract_agent_screen_fields(source)
+        for key in ("picks", "pick_count", "id701"):
+            if key in screen_fields:
+                out[key] = screen_fields[key]
     return out
 
 
