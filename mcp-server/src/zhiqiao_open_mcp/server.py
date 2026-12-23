@@ -541,6 +541,7 @@ def _summarize_report(
     billing: Mapping[str, Any],
     *,
     export_info: Mapping[str, Any] | None = None,
+    is_status_query: bool = False,
 ) -> str:
     status = str(data.get("status") or "").strip().lower()
     task_id = str(data.get("task_id") or "").strip()
@@ -555,7 +556,10 @@ def _summarize_report(
     bal = billing.get("balance_after")
     cost_bits: list[str] = []
     if cost is not None:
-        cost_bits.append(f"本次扣 {cost} 算力")
+        if is_status_query:
+            cost_bits.append(f"该任务历史结算 {cost} 算力（本次查询扣 0）")
+        else:
+            cost_bits.append(f"本次扣 {cost} 算力")
     if s_quota:
         call_txt = f"/{s_calls} 次" if s_calls else ""
         cost_bits.append(f"含联网搜索 {s_quota} 算力{call_txt}")
@@ -1432,7 +1436,7 @@ async def get_agent_task_status(
             include_full_text=include_full_text,
             is_terminal_success=True,
         )
-        status_summary = _summarize_report(enriched, billing)
+        status_summary = _summarize_report(enriched, billing, is_status_query=True)
         result: dict[str, Any] = {
             "status_summary": status_summary,
             "billing_summary": billing,
