@@ -1066,13 +1066,20 @@ components:
           properties:
             status:
               type: string
-              enum: [done, running, failed]
+              enum: [done, running, queued, pending, failed, cancelled, stopped, expired, not_found]
             task_id: {type: string}
             summary:
               $ref: '#/components/schemas/FactorIcirSummary'
             ic: {}
             n: {type: integer}
             error: {}
+            cache_hit: {type: boolean}
+            billing_source: {type: string}
+            compute_quota_charged: {type: [integer, 'null']}
+            reserved: {type: [integer, 'null']}
+            released: {type: [integer, 'null']}
+            actual: {type: [integer, 'null']}
+            balance_after: {type: [integer, 'null']}
     FactorIcirStopEnvelope:
       type: object
       required: [data]

@@ -21,11 +21,13 @@ from .client import (
     JobFailedError,
     JobTimeoutError,
     ZhiqiaoOpenClient,
+    _pick_quota_int,
     append_actual_date_to_summary,
     atomic_write_bytes,
     build_attribution,
     build_billing_summary,
     build_execution_summary,
+    build_quota_summary,
     detect_decimal_ratio_unit_note,
     enrich_query_data_code_names,
     expand_report_cards,
@@ -35,6 +37,7 @@ from .client import (
     format_missing_codes_note,
     format_stocks_note,
     generate_conversation_id,
+    is_cache_hit_payload,
     is_dry_run_request,
     project_agent_task_payload,
     redact_secrets,
@@ -384,6 +387,9 @@ def _summarize_query_data(
     missing = data.get("missing") if isinstance(data.get("missing"), list) else []
     cost = billing.get("total_quota")
     bal = billing.get("balance_after")
+    is_cache = is_cache_hit_payload(data) and (cost is None or cost == 0)
+    if is_cache:
+        bal = None
     bal_part = f"，扣后余额 {bal}" if bal is not None else ""
     replay_part = "（幂等重放，未重复扣费）" if _is_idempotent_replayed(data, billing) else ""
     clean_unit_note = str(unit_note or "").strip().rstrip("。 \t\r\n")
@@ -416,7 +422,7 @@ def _summarize_query_data(
             return f"无可用数据（0 行，如非交易日或停牌），本次实扣 {cost} 算力{bal_part}{replay_part}{mc_part}。"
         return f"无可用数据（0 行，扣 0 算力{bal_part}）{replay_part}{mc_part}。"
 
-    cost_part = f"，本次扣 {cost} 算力" if cost is not None else ""
+    cost_part = "，命中缓存，本次扣 0 算力" if is_cache else (f"，本次扣 {cost} 算力" if cost is not None else "")
     trunc_part = (
         f"（共 {data.get('total_rows')} 行，已预览前 {data.get('returned_rows')} 行）"
         if data.get("truncated")
@@ -478,7 +484,10 @@ def _summarize_extract_data(
 
     cost = billing.get("total_quota")
     bal = billing.get("balance_after")
-    cost_part = f"，本次扣 {cost} 算力" if cost is not None else ""
+    is_cache = is_cache_hit_payload(data) and (cost is None or cost == 0)
+    if is_cache:
+        bal = None
+    cost_part = "，命中缓存，本次扣 0 算力" if is_cache else (f"，本次扣 {cost} 算力" if cost is not None else "")
     bal_part = f"，扣后余额 {bal}" if bal is not None else ""
     replay_part = "（幂等重放，未重复扣费）" if _is_idempotent_replayed(data, billing) else ""
     ref_part = f"（extract_id={extract_id}，可用 get_extract_detail 免费分页回读）" if extract_id else ""
@@ -554,8 +563,13 @@ def _summarize_report(
     s_quota = billing.get("search_quota")
     s_calls = billing.get("search_calls")
     bal = billing.get("balance_after")
+    is_cache = is_cache_hit_payload(data) and (cost is None or cost == 0)
+    if is_cache:
+        bal = None
     cost_bits: list[str] = []
-    if cost is not None:
+    if is_cache:
+        cost_bits.append("命中缓存，本次查询扣 0 算力" if is_status_query else "命中缓存，本次扣 0 算力")
+    elif cost is not None:
         if is_status_query:
             cost_bits.append(f"该任务历史结算 {cost} 算力（本次查询扣 0）")
         else:
@@ -628,8 +642,13 @@ def _summarize_factor_icir(
 
     cost = billing.get("total_quota")
     bal = billing.get("balance_after")
+    is_cache = is_cache_hit_payload(data) and (cost is None or cost == 0)
+    if is_cache:
+        bal = None
     cost_bits: list[str] = []
-    if cost is not None:
+    if is_cache:
+        cost_bits.append("命中缓存，本次查询扣 0 算力" if is_status_query else "命中缓存，本次扣 0 算力")
+    elif cost is not None:
         if is_status_query:
             cost_bits.append(f"该任务历史结算 {cost} 算力（本次查询扣 0）")
         else:
@@ -646,6 +665,65 @@ def _summarize_factor_icir(
     return (
         f"完整完成：因子 IC/IR 检验已完成{ref_str}，"
         f"IC均值={ic_mean}，IR={ir_val}，IC>0占比={pos_prob}，{ls_dir}={ls_ret}{cost_str}{replay_part}。"
+    )
+
+
+def _build_icir_terminal_failure_payload(
+    task_id: str,
+    status: str,
+    data: Mapping[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    st = status.strip().lower()
+    err_detail = str(data.get("error") or data.get("message") or "").strip()
+    err_part = f"（{redact_secrets(err_detail)}）" if err_detail else ""
+    if st in {"cancelled", "stopped"}:
+        summary = (
+            f"已取消：因子 IC/IR 任务（task_id={task_id}）状态为 {st}{err_part}，"
+            "预占算力已退回或正在异步退回；如需重新计算请确认后再发起新任务。"
+        )
+        return summary, build_quota_summary(data, mode="refunded")
+    if st == "expired":
+        summary = (
+            f"状态已过期或待确认：因子 IC/IR 任务（task_id={task_id}）未查到有效结果{err_part}。"
+            "若刚执行过取消，请勿盲目重提，请先核对任务状态或算力余额后再决定是否发起新任务。"
+        )
+        return summary, build_quota_summary(data, mode="free")
+    fail_bill = build_billing_summary(data, default_search_zero=True)
+    cost = fail_bill.get("total_quota")
+    if isinstance(cost, int) and not isinstance(cost, bool) and cost > 0:
+        summary = f"任务失败：因子 IC/IR 任务（task_id={task_id}）状态为 {st}{err_part}，实扣 {cost} 算力。"
+        return summary, build_quota_summary(data, fail_bill, mode="settled")
+    summary = (
+        f"任务失败：因子 IC/IR 任务（task_id={task_id}）状态为 {st}{err_part}，"
+        "预占算力已退回或将异步退回（扣 0 算力）。"
+    )
+    return summary, build_quota_summary(data, fail_bill, mode="refunded")
+
+
+def _summarize_stop_factor_icir(task_id: str, data: Mapping[str, Any]) -> str:
+    raw_cancelled = data.get("cancelled")
+    st = str(data.get("status") or "").strip().lower()
+    reason = str(data.get("message") or data.get("error") or data.get("reason") or "").strip()
+    reason_safe = redact_secrets(reason) if reason else ""
+    reason_part = f"（{reason_safe}）" if reason_safe else ""
+    if raw_cancelled is False:
+        if st in {"done", "succeeded", "completed"}:
+            return f"未取消：因子 IC/IR 任务（task_id={task_id}）已完成，无法取消{reason_part}（本次取消请求扣 0；实际扣费可通过 get_quota_balance 核对）。"
+        if st in {"not_found", "expired"}:
+            return (
+                f"未取消：未找到可取消的因子 IC/IR 任务（task_id={task_id}，状态={st}）{reason_part}"
+                "（本次取消请求扣 0；若刚执行过取消请勿盲目重提，请先核对任务状态）。"
+            )
+        if st in {"cancelled", "stopped"}:
+            return f"已取消：因子 IC/IR 任务（task_id={task_id}）此前已取消{reason_part}（预占算力已退还或异步退回，可通过 get_quota_balance 核对）。"
+        return f"未取消：停止因子 IC/IR 任务（task_id={task_id}）未生效{reason_part}（本次取消请求扣 0；请调用 get_factor_icir_progress 确认状态）。"
+    if st in {"done", "succeeded", "completed"}:
+        return f"未取消：因子 IC/IR 任务（task_id={task_id}）已完成，无法取消{reason_part}（本次取消请求扣 0；实际扣费可通过 get_quota_balance 核对）。"
+    if st == "not_found":
+        return f"未取消：未找到因子 IC/IR 任务（task_id={task_id}）{reason_part}（本次取消请求扣 0）。"
+    return (
+        f"完整完成：停止因子 IC/IR 任务（task_id={task_id}）已受理，"
+        "未消耗算力将异步退回（稍后可通过 get_quota_balance 核对）。"
     )
 
 
@@ -667,7 +745,12 @@ async def get_quota_balance() -> dict[str, Any]:
     if plan_name:
         parts.append(f"套餐：{plan_name}")
     status_summary = "完整完成：" + ("；".join(parts) if parts else "已获取算力余额") + "（免费只读）。"
-    return {"status_summary": status_summary, **data, "attribution": build_attribution()}
+    return {
+        "status_summary": status_summary,
+        "quota_summary": build_quota_summary(mode="free"),
+        **data,
+        "attribution": build_attribution(),
+    }
 
 
 @_registered_tool(annotations=_ANNOTATIONS_READONLY)
@@ -743,6 +826,7 @@ async def list_data_catalog(
 
     return {
         "status_summary": status_summary,
+        "quota_summary": build_quota_summary(mode="free"),
         **data,
         "code_format_hint": code_format_hint,
         "query_example": query_example,
@@ -762,7 +846,12 @@ async def list_strategies() -> dict[str, Any]:
         status_summary = f"完整完成：返回 {len(items)} 条策略配置（免费只读）。"
     else:
         status_summary = "无可用数据：当前账号暂无已保存策略（免费只读）。"
-    return {"status_summary": status_summary, **data, "attribution": build_attribution()}
+    return {
+        "status_summary": status_summary,
+        "quota_summary": build_quota_summary(mode="free"),
+        **data,
+        "attribution": build_attribution(),
+    }
 
 
 @_registered_tool(annotations=_ANNOTATIONS_READONLY)
@@ -780,7 +869,12 @@ async def load_strategy(
     name = str(data.get("name") or data.get("strategy_name") or data.get("title") or "").strip()
     name_part = f"，名称：{name}" if name else ""
     status_summary = f"完整完成：已读取策略详情（id501={id501.strip()}{name_part}）（免费只读）。"
-    return {"status_summary": status_summary, **slimmed, "attribution": build_attribution()}
+    return {
+        "status_summary": status_summary,
+        "quota_summary": build_quota_summary(mode="free"),
+        **slimmed,
+        "attribution": build_attribution(),
+    }
 
 
 @_registered_tool(annotations=_ANNOTATIONS_READONLY)
@@ -795,7 +889,12 @@ async def list_backtest_history(page: int = 1, page_size: int = 20) -> dict[str,
         status_summary = f"完整完成：第 {page} 页返回 {len(items)} 条回测历史{total_part}（免费只读）。"
     else:
         status_summary = f"无可用数据：第 {page} 页无回测历史记录（免费只读）。"
-    return {"status_summary": status_summary, **data, "attribution": build_attribution()}
+    return {
+        "status_summary": status_summary,
+        "quota_summary": build_quota_summary(mode="free"),
+        **data,
+        "attribution": build_attribution(),
+    }
 
 
 @_registered_tool(annotations=_ANNOTATIONS_READONLY)
@@ -816,6 +915,7 @@ async def get_backtest_detail(
     return {
         "status_summary": status_summary,
         "metrics_summary": metrics,
+        "quota_summary": build_quota_summary(mode="free"),
         **slimmed,
         "attribution": build_attribution(),
     }
@@ -881,33 +981,60 @@ async def run_factor_icir(
     async def _on_progress(progress: float, total: float | None, message: str | None) -> None:
         await _safe_report_progress(ctx, progress, total, message)
 
-    data = await gateway().run_factor_icir(
-        factor_id6=factor_id6,
-        start_date=start_date,
-        end_date=end_date,
-        buy_offset=buy_offset,
-        hold_days=hold_days,
-        layer_count=layer_count,
-        buy_price_id6=buy_price_id6,
-        sell_price_id6=sell_price_id6,
-        stock_pool=stock_pool,
-        require_confirm=require_confirm,
-        dry_run=dry_run,
-        idempotency_key=idempotency_key,
-        wait=wait,
-        progress_callback=_on_progress if ctx is not None else None,
-    )
+    try:
+        data = await gateway().run_factor_icir(
+            factor_id6=factor_id6,
+            start_date=start_date,
+            end_date=end_date,
+            buy_offset=buy_offset,
+            hold_days=hold_days,
+            layer_count=layer_count,
+            buy_price_id6=buy_price_id6,
+            sell_price_id6=sell_price_id6,
+            stock_pool=stock_pool,
+            require_confirm=require_confirm,
+            dry_run=dry_run,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            progress_callback=_on_progress if ctx is not None else None,
+        )
+    except JobFailedError as exc:
+        job_data = dict(exc.job)
+        f_status = str(job_data.get("status") or "failed").strip().lower()
+        f_tid = str(job_data.get("task_id") or "").strip()
+        f_summary, f_quota = _build_icir_terminal_failure_payload(f_tid, f_status, job_data)
+        return {
+            **job_data,
+            "status_summary": f_summary,
+            "quota_summary": f_quota,
+            "ok": False,
+            "category": "job_failed",
+            "task_id": f_tid,
+            "status": f_status,
+            "message": f_summary,
+            "attribution": build_attribution(),
+        }
     status_lower = str(data.get("status") or "").strip().lower()
     billing = build_billing_summary(data, default_search_zero=True)
     is_done = status_lower in {"done", "succeeded", "completed"}
     billing_out = _format_icir_billing_output(billing) if is_done else billing
+    quota_summary = build_quota_summary(
+        data,
+        billing,
+        mode="settled" if is_done else "reserved_pending",
+    )
     status_summary = _summarize_factor_icir(data, billing)
     payload_data = (
         slim_factor_icir(data, level)
         if is_done
         else dict(data)
     )
-    result: dict[str, Any] = {"status_summary": status_summary, "billing_summary": billing_out, **payload_data}
+    result: dict[str, Any] = {
+        "status_summary": status_summary,
+        "billing_summary": billing_out,
+        "quota_summary": quota_summary,
+        **payload_data,
+    }
     if status_lower not in {"timeout", "poll_error"}:
         result["attribution"] = build_attribution()
         await _safe_report_progress(
@@ -936,30 +1063,57 @@ async def get_factor_icir_progress(
         final_data = {"task_id": clean_tid, **data, "status": "done"}
         billing = build_billing_summary(final_data, default_search_zero=True)
         billing_out = _format_icir_billing_output(billing)
+        quota_summary = build_quota_summary(final_data, billing, mode="historical", is_status_query=True)
         status_summary = _summarize_factor_icir(final_data, billing, is_status_query=True)
         slimmed = slim_factor_icir(final_data, level)
         return {
             "status_summary": status_summary,
             "billing_summary": billing_out,
+            "quota_summary": quota_summary,
             **slimmed,
             "attribution": build_attribution(),
         }
     if p_status in {"running", "pending", "queued"}:
         status_summary = f"执行中：因子 IC/IR 任务（task_id={clean_tid}）当前状态：{p_status}（免费只读，请稍后重试）。"
+        quota_summary = build_quota_summary(data, mode="free")
     elif p_status == "expired":
-        status_summary = f"任务已过期：因子 IC/IR 任务（task_id={clean_tid}）结果已过期清理，请重新发起检验（免费只读）。"
+        status_summary = (
+            f"状态已过期或待确认：因子 IC/IR 任务（task_id={clean_tid}）未查到有效结果（免费只读，本次查询扣 0）。"
+            "若刚执行过取消，请勿盲目重提，请先核对任务状态或算力余额后再决定是否发起新任务。"
+        )
+        quota_summary = build_quota_summary(data, mode="free")
     elif p_status == "not_found":
         status_summary = f"任务不存在：未找到因子 IC/IR 任务（task_id={clean_tid}），可能不存在或已清理（免费只读）。"
-    elif p_status in {"failed", "error", "cancelled", "stopped"}:
+        quota_summary = build_quota_summary(data, mode="free")
+    elif p_status in {"cancelled", "stopped"}:
         err_detail = str(data.get("error") or data.get("message") or "").strip()
         err_part = f"（{redact_secrets(err_detail)}）" if err_detail else ""
-        status_summary = f"任务已结束：因子 IC/IR 任务（task_id={clean_tid}）状态为 {p_status}{err_part}（免费只读）。"
+        status_summary = (
+            f"已取消：因子 IC/IR 任务（task_id={clean_tid}）状态为 {p_status}{err_part}，"
+            "预占算力已退回或正在异步退回（本次查询扣 0）；如需重新计算请确认后再发起新任务。"
+        )
+        quota_summary = build_quota_summary(data, mode="refunded")
+    elif p_status in {"failed", "error"}:
+        err_detail = str(data.get("error") or data.get("message") or "").strip()
+        err_part = f"（{redact_secrets(err_detail)}）" if err_detail else ""
+        fail_bill = build_billing_summary(data, default_search_zero=True)
+        hist_cost = fail_bill.get("total_quota")
+        if isinstance(hist_cost, int) and not isinstance(hist_cost, bool) and hist_cost > 0:
+            refund_note = f"历史记录扣 {hist_cost} 算力（本次查询扣 0）"
+            quota_summary = build_quota_summary(data, fail_bill, mode="historical", is_status_query=True)
+        else:
+            refund_note = "预占算力已退回或将异步退回（本次查询扣 0）"
+            quota_summary = build_quota_summary(data, fail_bill, mode="refunded")
+        status_summary = f"任务失败：因子 IC/IR 任务（task_id={clean_tid}）状态为 {p_status}{err_part}，{refund_note}（免费只读）。"
     elif not p_status:
         status_summary = f"状态未知：服务端未返回因子 IC/IR 任务（task_id={clean_tid}）的状态字段，请核对 task_id 或稍后重试（免费只读）。"
+        quota_summary = build_quota_summary(data, mode="free")
     else:
         status_summary = f"因子 IC/IR 任务（task_id={clean_tid}）当前状态：{p_status}（免费只读）。"
+        quota_summary = build_quota_summary(data, mode="free")
     return {
         "status_summary": status_summary,
+        "quota_summary": quota_summary,
         "task_id": clean_tid,
         **data,
         "attribution": build_attribution(),
@@ -971,12 +1125,18 @@ async def stop_factor_icir(task_id: str) -> dict[str, Any]:
     """免费取消排队或运行中的因子 IC / IR 任务并退还全部预留算力（扣 0 算力，需 strategy:factor:run）。"""
     clean_tid = str(task_id or "").strip()
     data = await gateway().stop_factor_icir(clean_tid)
-    status_summary = (
-        f"完整完成：停止因子 IC/IR 任务（task_id={clean_tid}）已受理，"
-        "未消耗算力将异步退回（稍后可通过 get_quota_balance 核对）。"
+    status_summary = _summarize_stop_factor_icir(clean_tid, data)
+    stop_st = str(data.get("status") or "").strip().lower()
+    has_refund_triplet = (
+        _pick_quota_int(data, "reserved", "quota_reserved", "released", "quota_released", "refunded") is not None
     )
+    if (data.get("cancelled") is True or stop_st in {"cancelled", "stopped"}) and has_refund_triplet:
+        quota_summary = build_quota_summary(data, mode="refunded")
+    else:
+        quota_summary = build_quota_summary(data, mode="free")
     return {
         "status_summary": status_summary,
+        "quota_summary": quota_summary,
         "task_id": clean_tid,
         **data,
         "attribution": build_attribution(),
@@ -1042,6 +1202,7 @@ async def query_data(
     out: dict[str, Any] = {
         "status_summary": status_summary,
         "billing_summary": billing,
+        "quota_summary": build_quota_summary(data, billing, mode="settled"),
         **slimmed,
         "attribution": build_attribution(),
     }
@@ -1126,6 +1287,7 @@ async def extract_data(
     out: dict[str, Any] = {
         "status_summary": status_summary,
         "billing_summary": billing,
+        "quota_summary": build_quota_summary(data, billing, mode="settled"),
         **data,
         "attribution": build_attribution(),
     }
@@ -1189,7 +1351,12 @@ async def get_extract_detail(
     else:
         status_summary = f"无可用数据：第 {page} 页无更多取数明细（task_id={resolved_id}，免费只读）。"
     status_summary = append_actual_date_to_summary(status_summary, resp)
-    return {"status_summary": status_summary, **resp, "attribution": build_attribution()}
+    return {
+        "status_summary": status_summary,
+        "quota_summary": build_quota_summary(mode="free"),
+        **resp,
+        "attribution": build_attribution(),
+    }
 
 
 @_registered_tool(annotations=_ANNOTATIONS_FREE_MUTATING)
@@ -1258,6 +1425,7 @@ async def export_extract_csv(
         "preview_rows": preview_rows,
         "truncated": summary_info["truncated"],
         "quota_cost": 0,
+        "quota_summary": build_quota_summary(mode="free"),
         "attribution": build_attribution(),
     }
 
@@ -1394,7 +1562,11 @@ async def export_report(
         label=f"导出报告 {report_id}",
     )
     await _safe_report_progress(ctx, 100.0, 100.0, "报告导出并落盘完成")
-    return {**result, "attribution": build_attribution()}
+    return {
+        **result,
+        "quota_summary": build_quota_summary(mode="free"),
+        "attribution": build_attribution(),
+    }
 
 
 @_registered_tool(annotations=_ANNOTATIONS_READONLY)
@@ -1415,6 +1587,7 @@ async def list_reports(limit: int = 20) -> dict[str, Any]:
         "count": len(reports),
         "limit": limit,
         "reports": reports,
+        "quota_summary": build_quota_summary(mode="free"),
         "attribution": build_attribution(),
     }
 
@@ -1447,6 +1620,7 @@ async def get_agent_task_status(
         result: dict[str, Any] = {
             "status_summary": status_summary,
             "billing_summary": billing,
+            "quota_summary": build_quota_summary(enriched, billing, mode="historical", is_status_query=True),
             "execution_summary": execution_summary,
         }
         result.update(projected)
@@ -1455,8 +1629,15 @@ async def get_agent_task_status(
     execution_summary = build_execution_summary(data)
     projected = project_agent_task_payload(data, is_terminal_success=False)
     if status in TERMINAL_FAILURE_STATES:
+        fail_bill = build_billing_summary(data)
+        hist_cost = fail_bill.get("total_quota")
+        if isinstance(hist_cost, int) and not isinstance(hist_cost, bool) and hist_cost > 0:
+            fail_quota_summary = build_quota_summary(data, fail_bill, mode="historical", is_status_query=True)
+        else:
+            fail_quota_summary = build_quota_summary(data, fail_bill, mode="refunded")
         result = {
             "status_summary": f"任务失败：智桥投研智能体任务 {clean_tid} 状态为 {status}（免费查询）。",
+            "quota_summary": fail_quota_summary,
             "execution_summary": execution_summary,
         }
         result.update(projected)
@@ -1466,6 +1647,7 @@ async def get_agent_task_status(
         "status_summary": (
             f"执行中：智桥投研智能体任务 {clean_tid} 当前状态为 {status or 'running'}（免费查询，请稍后重试 get_agent_task_status）。"
         ),
+        "quota_summary": build_quota_summary(data, mode="free"),
         "execution_summary": execution_summary,
     }
     result.update(projected)
@@ -1591,6 +1773,7 @@ async def ask_zhiqiao_agent(
             "status": init_status,
             "conversation_id": active_conv_id,
             "conversation_tip": CONVERSATION_TIP,
+            "quota_summary": build_quota_summary(accepted_data, mode="reserved_pending"),
             "execution_summary": build_execution_summary({**accepted_data, "status": init_status}),
             "poll_tool": "get_agent_task_status",
             "poll_path": status_path,
@@ -1623,6 +1806,7 @@ async def ask_zhiqiao_agent(
             "task_id": task_id,
             "conversation_id": active_conv_id,
             "conversation_tip": CONVERSATION_TIP,
+            "quota_summary": build_quota_summary(mode="reserved_pending"),
             "execution_summary": build_execution_summary({"status": "timeout", "task_id": task_id}),
             "poll_tool": "get_agent_task_status",
             "poll_path": status_path,
@@ -1640,6 +1824,7 @@ async def ask_zhiqiao_agent(
             "task_id": task_id,
             "conversation_id": active_conv_id,
             "conversation_tip": CONVERSATION_TIP,
+            "quota_summary": build_quota_summary(mode="reserved_pending"),
             "execution_summary": build_execution_summary(
                 {"status": "poll_error", "task_id": task_id, "error_message": err_msg}
             ),
@@ -1684,6 +1869,7 @@ async def ask_zhiqiao_agent(
     out_done: dict[str, Any] = {
         "status_summary": status_summary,
         "billing_summary": billing,
+        "quota_summary": build_quota_summary(enriched, billing, mode="settled"),
         "execution_summary": execution_summary,
         "conversation_id": active_conv_id,
         "conversation_tip": CONVERSATION_TIP,

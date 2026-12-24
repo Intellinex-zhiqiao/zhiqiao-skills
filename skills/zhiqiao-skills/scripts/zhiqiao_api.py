@@ -419,13 +419,27 @@ def classify_error(status_code: int, raw_code: str, message: str, quota_code: in
     return "http_error"
 
 
+_QUOTA_PASSTHROUGH_KEYS = (
+    "quota_cost",
+    "storage_tier",
+    "export_url",
+    "cache_hit",
+    "reserved",
+    "released",
+    "actual",
+    "compute_quota_charged",
+    "billing_source",
+    "balance_after",
+)
+
+
 def _unwrap_data(payload: Mapping[str, Any]) -> dict[str, Any]:
     if "data" in payload:
         data = payload["data"]
         out = dict(data) if isinstance(data, Mapping) else {"result": data}
         if isinstance(payload.get("code_names"), Mapping) and "code_names" not in out:
             out["code_names"] = dict(payload["code_names"])
-        for passthrough_key in ("quota_cost", "storage_tier", "export_url"):
+        for passthrough_key in _QUOTA_PASSTHROUGH_KEYS:
             if passthrough_key in payload and payload[passthrough_key] is not None and passthrough_key not in out:
                 out[passthrough_key] = payload[passthrough_key]
         return out
@@ -736,10 +750,11 @@ def build_billing_summary(data: Mapping[str, Any], *, default_search_zero: bool 
         return None
 
     total_quota = _pick(
-        billing.get("total_quota"), billing.get("quota_charged"), billing.get("quota_cost"), billing.get("amount"),
-        qc.get("total_quota"), qc.get("amount"), scalar_qc,
-        meta.get("quota_charged"), meta.get("quota_cost"), meta.get("total_quota"),
-        data.get("quota_cost"), data.get("quota_charged"), data.get("total_quota"),
+        billing.get("total_quota"), billing.get("quota_charged"), billing.get("compute_quota_charged"),
+        billing.get("actual"), billing.get("quota_cost"), billing.get("amount"),
+        qc.get("total_quota"), qc.get("compute_quota_charged"), qc.get("actual"), qc.get("amount"), scalar_qc,
+        meta.get("quota_charged"), meta.get("compute_quota_charged"), meta.get("actual"), meta.get("quota_cost"), meta.get("total_quota"),
+        data.get("quota_cost"), data.get("quota_charged"), data.get("compute_quota_charged"), data.get("actual"), data.get("total_quota"),
     )
     search_quota = _pick(billing.get("search_quota"), qc.get("search_quota"), meta.get("search_quota"), data.get("search_quota"))
     search_calls = _pick(billing.get("search_calls"), qc.get("search_calls"), meta.get("search_calls"), data.get("search_calls"))
@@ -1200,6 +1215,8 @@ def slim_factor_icir(data: Mapping[str, Any], detail_level: str = "summary") -> 
         "progress", "message", "hint", "poll_path", "stop_path", "poll_tool", "stop_tool",
         "ic_mean", "ir", "ic_positive_prob", "win_rate", "long_short_direction", "long_short_return",
         "rank_ic_mean", "rank_ic_ir", "layer_summary", "group_summary",
+        "cache_hit", "billing_source", "compute_quota_charged", "quota_cost", "quota_charged",
+        "total_quota", "reserved", "released", "actual", "balance_after",
     })
     slimmed = _slim_mapping_recursive(
         data, heavy_keys=_ICIR_HEAVY_KEYS, protected_keys=protected,
@@ -2119,6 +2136,166 @@ def _is_idempotent_replayed(data: Mapping[str, Any], billing: Mapping[str, Any])
     return isinstance(meta, Mapping) and meta.get("idempotent_replayed") is True
 
 
+def _to_non_negative_int_or_none(val: Any) -> int | None:
+    parsed = _to_int_or_none(val)
+    if parsed is None or parsed < 0:
+        return None
+    return parsed
+
+
+def is_cache_hit_payload(data: Mapping[str, Any] | None) -> bool:
+    if not isinstance(data, Mapping):
+        return False
+    if data.get("cache_hit") is True:
+        return True
+    for nested_key in ("billing", "quota_consumed", "meta"):
+        nested = data.get(nested_key)
+        if isinstance(nested, Mapping) and nested.get("cache_hit") is True:
+            return True
+    return False
+
+
+def _pick_quota_int(data: Mapping[str, Any] | None, *keys: str) -> int | None:
+    if not isinstance(data, Mapping):
+        return None
+    billing = data.get("billing") if isinstance(data.get("billing"), Mapping) else {}
+    raw_qc = data.get("quota_consumed")
+    qc = raw_qc if isinstance(raw_qc, Mapping) else {}
+    meta = data.get("meta") if isinstance(data.get("meta"), Mapping) else {}
+    for container in (billing, qc, meta, data):
+        for key in keys:
+            parsed = _to_int_or_none(container.get(key))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def build_quota_summary(
+    data: Mapping[str, Any] | None = None,
+    billing: Mapping[str, Any] | None = None,
+    *,
+    mode: str = "free",
+    is_status_query: bool = False,
+) -> dict[str, Any]:
+    """构建统一的算力预占/释放/实扣三元组（reserved / released / actual）。"""
+    payload: Mapping[str, Any] = data if isinstance(data, Mapping) else {}
+    bill: Mapping[str, Any] = billing if isinstance(billing, Mapping) else {}
+
+    cache_hit = is_cache_hit_payload(payload)
+    replayed = _is_idempotent_replayed(payload, bill)
+    raw_reserved = _to_non_negative_int_or_none(_pick_quota_int(payload, "reserved", "quota_reserved"))
+    raw_released = _to_non_negative_int_or_none(
+        _pick_quota_int(payload, "released", "quota_released", "refunded")
+    )
+    raw_actual = _to_non_negative_int_or_none(
+        bill.get("total_quota")
+        if bill.get("total_quota") is not None
+        else _pick_quota_int(
+            payload,
+            "actual",
+            "compute_quota_charged",
+            "quota_charged",
+            "quota_cost",
+            "total_quota",
+            "amount",
+        )
+    )
+    if raw_actual is None:
+        raw_qc = payload.get("quota_consumed")
+        if not isinstance(raw_qc, Mapping):
+            raw_actual = _to_non_negative_int_or_none(raw_qc)
+
+    raw_balance = _to_non_negative_int_or_none(
+        bill.get("balance_after")
+        if bill.get("balance_after") is not None
+        else _pick_quota_int(payload, "balance_after", "remaining", "remaining_quota")
+    )
+
+    if mode == "free":
+        return {
+            "reserved": 0,
+            "released": 0,
+            "actual": 0,
+            "status": "free",
+            "cache_hit": False,
+            "balance_after": None,
+        }
+
+    if mode == "reserved_pending":
+        return {
+            "reserved": raw_reserved,
+            "released": 0,
+            "actual": None,
+            "status": "reserved_pending",
+            "cache_hit": False,
+            "balance_after": None,
+        }
+
+    if mode == "refunded":
+        released = raw_released if raw_released is not None else raw_reserved
+        return {
+            "reserved": raw_reserved,
+            "released": released,
+            "actual": 0,
+            "status": "refunded",
+            "cache_hit": False,
+            "balance_after": raw_balance,
+        }
+
+    if replayed and not is_status_query:
+        return {
+            "reserved": 0,
+            "released": 0,
+            "actual": 0,
+            "status": "idempotent_replay",
+            "cache_hit": False,
+            "balance_after": raw_balance,
+        }
+
+    if cache_hit and (raw_actual is None or raw_actual == 0):
+        return {
+            "reserved": 0,
+            "released": 0,
+            "actual": 0,
+            "status": "cache_hit",
+            "cache_hit": True,
+            "balance_after": None,
+        }
+
+    if mode == "historical" or is_status_query:
+        out_hist: dict[str, Any] = {
+            "reserved": 0,
+            "released": 0,
+            "actual": 0,
+            "status": "historical_settled" if raw_actual is not None else "historical_unknown",
+            "cache_hit": False,
+            "balance_after": raw_balance,
+        }
+        if raw_actual is not None:
+            out_hist["historical_actual"] = raw_actual
+        return out_hist
+
+    if raw_actual is None:
+        return {
+            "reserved": raw_reserved,
+            "released": raw_released,
+            "actual": None,
+            "status": "historical_unknown",
+            "cache_hit": False,
+            "balance_after": raw_balance,
+        }
+    reserved = raw_reserved if raw_reserved is not None else raw_actual
+    released = raw_released if raw_released is not None else max(reserved - raw_actual, 0)
+    return {
+        "reserved": reserved,
+        "released": released,
+        "actual": raw_actual,
+        "status": "settled",
+        "cache_hit": False,
+        "balance_after": raw_balance,
+    }
+
+
 def _format_icir_billing_output(billing: Mapping[str, Any]) -> dict[str, Any]:
     if billing.get("total_quota") is not None:
         return dict(billing)
@@ -2271,6 +2448,9 @@ def _summarize_query_data(
     missing = data.get("missing") if isinstance(data.get("missing"), list) else []
     cost = billing.get("total_quota")
     bal = billing.get("balance_after")
+    is_cache = is_cache_hit_payload(data) and (cost is None or cost == 0)
+    if is_cache:
+        bal = None
     bal_part = f"，扣后余额 {bal}" if bal is not None else ""
     replay_part = "（幂等重放，未重复扣费）" if _is_idempotent_replayed(data, billing) else ""
     clean_unit_note = str(unit_note or "").strip().rstrip("。 \t\r\n")
@@ -2297,7 +2477,7 @@ def _summarize_query_data(
             return f"无可用数据（0 行，如非交易日或停牌），本次实扣 {cost} 算力{bal_part}{replay_part}{mc_part}。"
         return f"无可用数据（0 行，扣 0 算力{bal_part}）{replay_part}{mc_part}。"
 
-    cost_part = f"，本次扣 {cost} 算力" if cost is not None else ""
+    cost_part = "，命中缓存，本次扣 0 算力" if is_cache else (f"，本次扣 {cost} 算力" if cost is not None else "")
     trunc_part = (
         f"（共 {data.get('total_rows')} 行，已预览前 {data.get('returned_rows')} 行）"
         if data.get("truncated")
@@ -2650,7 +2830,10 @@ def _summarize_extract_data(
 
     cost = billing.get("total_quota")
     bal = billing.get("balance_after")
-    cost_part = f"，本次扣 {cost} 算力" if cost is not None else ""
+    is_cache = is_cache_hit_payload(data) and (cost is None or cost == 0)
+    if is_cache:
+        bal = None
+    cost_part = "，命中缓存，本次扣 0 算力" if is_cache else (f"，本次扣 {cost} 算力" if cost is not None else "")
     bal_part = f"，扣后余额 {bal}" if bal is not None else ""
     replay_part = "（幂等重放，未重复扣费）" if _is_idempotent_replayed(data, billing) else ""
     ref_part = f"（extract_id={extract_id}，可用 get-extract-detail 免费分页回读）" if extract_id else ""
@@ -2722,8 +2905,13 @@ def _summarize_report(
     s_quota = billing.get("search_quota")
     s_calls = billing.get("search_calls")
     bal = billing.get("balance_after")
+    is_cache = is_cache_hit_payload(data) and (cost is None or cost == 0)
+    if is_cache:
+        bal = None
     cost_bits: list[str] = []
-    if cost is not None:
+    if is_cache:
+        cost_bits.append("命中缓存，本次查询扣 0 算力" if is_status_query else "命中缓存，本次扣 0 算力")
+    elif cost is not None:
         if is_status_query:
             cost_bits.append(f"该任务历史结算 {cost} 算力（本次查询扣 0）")
         else:
@@ -2849,6 +3037,14 @@ def _summarize_factor_icir(
             "严禁自动重发创建请求以防重复扣费；请凭 task_id 免费执行 factor-icir-progress "
             "（POST /quant/calIcr/progress/）或执行 stop-factor-icir（POST /quant/calIcr/stop/）取消（取消退还全部预留算力，扣 0 算力）。"
         )
+    if status == "poll_error":
+        err_text = str(data.get("error") or "").strip()
+        err_part = f"（{err_text}）" if err_text else ""
+        return (
+            f"轮询异常：因子 IC/IR 任务已创建（task_id={task_id}），查询进度中途发生异常{err_part}，"
+            "严禁自动重发创建请求以防重复扣费；请凭 task_id 免费执行 factor-icir-progress "
+            "（POST /quant/calIcr/progress/）或执行 stop-factor-icir（POST /quant/calIcr/stop/）取消（取消退还全部预留算力，扣 0 算力）。"
+        )
     summary = data.get("summary") if isinstance(data.get("summary"), Mapping) else {}
     ic_mean = _format_metric_value(summary.get("ic_mean"))
     ir_val = _format_metric_value(summary.get("ir"))
@@ -2858,8 +3054,13 @@ def _summarize_factor_icir(
 
     cost = billing.get("total_quota")
     bal = billing.get("balance_after")
+    is_cache = is_cache_hit_payload(data) and (cost is None or cost == 0)
+    if is_cache:
+        bal = None
     cost_bits: list[str] = []
-    if cost is not None:
+    if is_cache:
+        cost_bits.append("命中缓存，本次查询扣 0 算力" if is_status_query else "命中缓存，本次扣 0 算力")
+    elif cost is not None:
         if is_status_query:
             cost_bits.append(f"该任务历史结算 {cost} 算力（本次查询扣 0）")
         else:
@@ -2876,6 +3077,66 @@ def _summarize_factor_icir(
     return (
         f"完整完成：因子 IC/IR 检验已完成{ref_str}，"
         f"IC均值={ic_mean}，IR={ir_val}，IC>0占比={pos_prob}，{ls_dir}={ls_ret}{cost_str}{replay_part}。"
+    )
+
+
+def _build_icir_terminal_failure_payload(
+    task_id: str,
+    status: str,
+    data: Mapping[str, Any],
+    api_key: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    st = status.strip().lower()
+    err_detail = str(data.get("error") or data.get("message") or "").strip()
+    err_part = f"（{redact_secrets(err_detail, api_key)}）" if err_detail else ""
+    if st in {"cancelled", "stopped"}:
+        summary = (
+            f"已取消：因子 IC/IR 任务（task_id={task_id}）状态为 {st}{err_part}，"
+            "预占算力已退回或正在异步退回；如需重新计算请确认后再发起新任务。"
+        )
+        return summary, build_quota_summary(data, mode="refunded")
+    if st == "expired":
+        summary = (
+            f"状态已过期或待确认：因子 IC/IR 任务（task_id={task_id}）未查到有效结果{err_part}。"
+            "若刚执行过取消，请勿盲目重提，请先核对任务状态或算力余额后再决定是否发起新任务。"
+        )
+        return summary, build_quota_summary(data, mode="free")
+    fail_bill = build_billing_summary(data, default_search_zero=True)
+    cost = fail_bill.get("total_quota")
+    if isinstance(cost, int) and not isinstance(cost, bool) and cost > 0:
+        summary = f"任务失败：因子 IC/IR 任务（task_id={task_id}）状态为 {st}{err_part}，实扣 {cost} 算力。"
+        return summary, build_quota_summary(data, fail_bill, mode="settled")
+    summary = (
+        f"任务失败：因子 IC/IR 任务（task_id={task_id}）状态为 {st}{err_part}，"
+        "预占算力已退回或将异步退回（扣 0 算力）。"
+    )
+    return summary, build_quota_summary(data, fail_bill, mode="refunded")
+
+
+def _summarize_stop_factor_icir(task_id: str, data: Mapping[str, Any], api_key: str | None = None) -> str:
+    raw_cancelled = data.get("cancelled")
+    st = str(data.get("status") or "").strip().lower()
+    reason = str(data.get("message") or data.get("error") or data.get("reason") or "").strip()
+    reason_safe = redact_secrets(reason, api_key) if reason else ""
+    reason_part = f"（{reason_safe}）" if reason_safe else ""
+    if raw_cancelled is False:
+        if st in {"done", "succeeded", "completed"}:
+            return f"未取消：因子 IC/IR 任务（task_id={task_id}）已完成，无法取消{reason_part}（本次取消请求扣 0；实际扣费可通过 balance / get_quota_balance 核对）。"
+        if st in {"not_found", "expired"}:
+            return (
+                f"未取消：未找到可取消的因子 IC/IR 任务（task_id={task_id}，状态={st}）{reason_part}"
+                "（本次取消请求扣 0；若刚执行过取消请勿盲目重提，请先核对任务状态）。"
+            )
+        if st in {"cancelled", "stopped"}:
+            return f"已取消：因子 IC/IR 任务（task_id={task_id}）此前已取消{reason_part}（预占算力已退还或异步退回，可通过 balance / get_quota_balance 核对）。"
+        return f"未取消：停止因子 IC/IR 任务（task_id={task_id}）未生效{reason_part}（本次取消请求扣 0；请执行 factor-icir-progress 确认状态）。"
+    if st in {"done", "succeeded", "completed"}:
+        return f"未取消：因子 IC/IR 任务（task_id={task_id}）已完成，无法取消{reason_part}（本次取消请求扣 0；实际扣费可通过 balance / get_quota_balance 核对）。"
+    if st == "not_found":
+        return f"未取消：未找到因子 IC/IR 任务（task_id={task_id}）{reason_part}（本次取消请求扣 0）。"
+    return (
+        f"完整完成：停止因子 IC/IR 任务（task_id={task_id}）已受理，"
+        "未消耗算力将异步退回（稍后可通过 balance / get_quota_balance 核对）。"
     )
 
 
@@ -3653,6 +3914,7 @@ def run_cli(
             status_summary = "完整完成：" + ("；".join(parts) if parts else "已获取算力余额") + "（免费只读）。"
             return 0, {
                 "status_summary": status_summary,
+                "quota_summary": build_quota_summary(mode="free"),
                 "ok": True,
                 "operation": "balance",
                 "data": data,
@@ -3711,6 +3973,7 @@ def run_cli(
                 status_summary = "无可用数据：未匹配到目录条目，请调整 --keyword/--category 后重试。"
             return 0, {
                 "status_summary": status_summary,
+                "quota_summary": build_quota_summary(mode="free"),
                 "ok": True,
                 "operation": "list-catalog",
                 "code_format_hint": code_format_hint,
@@ -3730,6 +3993,7 @@ def run_cli(
             )
             return 0, {
                 "status_summary": status_summary,
+                "quota_summary": build_quota_summary(mode="free"),
                 "ok": True,
                 "operation": "list-strategies",
                 "data": data,
@@ -3748,6 +4012,7 @@ def run_cli(
             status_summary = f"完整完成：已读取策略详情（id501={clean_id501}{name_part}）（免费只读）。"
             return 0, {
                 "status_summary": status_summary,
+                "quota_summary": build_quota_summary(mode="free"),
                 "ok": True,
                 "operation": "load-strategy",
                 "detail_level": level,
@@ -3771,6 +4036,7 @@ def run_cli(
                 status_summary = f"无可用数据：第 {args.page} 页无回测历史记录（免费只读）。"
             return 0, {
                 "status_summary": status_summary,
+                "quota_summary": build_quota_summary(mode="free"),
                 "ok": True,
                 "operation": "backtest-history",
                 "data": data,
@@ -3789,6 +4055,7 @@ def run_cli(
             return 0, {
                 "status_summary": status_summary,
                 "metrics_summary": metrics,
+                "quota_summary": build_quota_summary(mode="free"),
                 "ok": True,
                 "operation": "backtest-detail",
                 "detail_level": level,
@@ -3807,11 +4074,13 @@ def run_cli(
                 final_data = {"task_id": clean_tid, **data, "status": "done"}
                 billing = build_billing_summary(final_data, default_search_zero=True)
                 billing_out = _format_icir_billing_output(billing)
+                quota_summary = build_quota_summary(final_data, billing, mode="historical", is_status_query=True)
                 status_summary = _summarize_factor_icir(final_data, billing, is_status_query=True)
                 slimmed = slim_factor_icir(final_data, level)
                 return 0, {
                     "status_summary": status_summary,
                     "billing_summary": billing_out,
+                    "quota_summary": quota_summary,
                     "ok": True,
                     "operation": "factor-icir-progress",
                     "task_id": clean_tid,
@@ -3822,20 +4091,45 @@ def run_cli(
                 }
             if p_status in {"running", "pending", "queued"}:
                 status_summary = f"执行中：因子 IC/IR 任务（task_id={clean_tid}）当前状态：{p_status}（免费只读，请稍后重试）。"
+                quota_summary = build_quota_summary(data, mode="free")
             elif p_status == "expired":
-                status_summary = f"任务已过期：因子 IC/IR 任务（task_id={clean_tid}）结果已过期清理，请重新发起检验（免费只读）。"
+                status_summary = (
+                    f"状态已过期或待确认：因子 IC/IR 任务（task_id={clean_tid}）未查到有效结果（免费只读，本次查询扣 0）。"
+                    "若刚执行过取消，请勿盲目重提，请先核对任务状态或算力余额后再决定是否发起新任务。"
+                )
+                quota_summary = build_quota_summary(data, mode="free")
             elif p_status == "not_found":
                 status_summary = f"任务不存在：未找到因子 IC/IR 任务（task_id={clean_tid}），可能不存在或已清理（免费只读）。"
-            elif p_status in {"failed", "error", "cancelled", "stopped"}:
+                quota_summary = build_quota_summary(data, mode="free")
+            elif p_status in {"cancelled", "stopped"}:
                 err_detail = str(data.get("error") or data.get("message") or "").strip()
                 err_part = f"（{redact_secrets(err_detail, api_key)}）" if err_detail else ""
-                status_summary = f"任务已结束：因子 IC/IR 任务（task_id={clean_tid}）状态为 {p_status}{err_part}（免费只读）。"
+                status_summary = (
+                    f"已取消：因子 IC/IR 任务（task_id={clean_tid}）状态为 {p_status}{err_part}，"
+                    "预占算力已退回或正在异步退回（本次查询扣 0）；如需重新计算请确认后再发起新任务。"
+                )
+                quota_summary = build_quota_summary(data, mode="refunded")
+            elif p_status in {"failed", "error"}:
+                err_detail = str(data.get("error") or data.get("message") or "").strip()
+                err_part = f"（{redact_secrets(err_detail, api_key)}）" if err_detail else ""
+                fail_bill = build_billing_summary(data, default_search_zero=True)
+                hist_cost = fail_bill.get("total_quota")
+                if isinstance(hist_cost, int) and not isinstance(hist_cost, bool) and hist_cost > 0:
+                    refund_note = f"历史记录扣 {hist_cost} 算力（本次查询扣 0）"
+                    quota_summary = build_quota_summary(data, fail_bill, mode="historical", is_status_query=True)
+                else:
+                    refund_note = "预占算力已退回或将异步退回（本次查询扣 0）"
+                    quota_summary = build_quota_summary(data, fail_bill, mode="refunded")
+                status_summary = f"任务失败：因子 IC/IR 任务（task_id={clean_tid}）状态为 {p_status}{err_part}，{refund_note}（免费只读）。"
             elif not p_status:
                 status_summary = f"状态未知：服务端未返回因子 IC/IR 任务（task_id={clean_tid}）的状态字段，请核对 task_id 或稍后重试（免费只读）。"
+                quota_summary = build_quota_summary(data, mode="free")
             else:
                 status_summary = f"因子 IC/IR 任务（task_id={clean_tid}）当前状态：{p_status}（免费只读）。"
+                quota_summary = build_quota_summary(data, mode="free")
             return 0, {
                 "status_summary": status_summary,
+                "quota_summary": quota_summary,
                 "ok": True,
                 "operation": "factor-icir-progress",
                 "task_id": clean_tid,
@@ -3849,12 +4143,18 @@ def run_cli(
             if not clean_tid:
                 raise CliError("validation_error", "INVALID_TASK_ID", "task-id 不能为空。")
             data = _unwrap_data(call("POST", "/quant/calIcr/stop/", json_body={"task_id": clean_tid}, timeout=args.timeout))
-            status_summary = (
-                f"完整完成：停止因子 IC/IR 任务（task_id={clean_tid}）已受理，"
-                "未消耗算力将异步退回（稍后可通过 balance / get_quota_balance 核对）。"
+            status_summary = _summarize_stop_factor_icir(clean_tid, data, api_key)
+            stop_st = str(data.get("status") or "").strip().lower()
+            has_refund_triplet = (
+                _pick_quota_int(data, "reserved", "quota_reserved", "released", "quota_released", "refunded") is not None
             )
+            if (data.get("cancelled") is True or stop_st in {"cancelled", "stopped"}) and has_refund_triplet:
+                quota_summary = build_quota_summary(data, mode="refunded")
+            else:
+                quota_summary = build_quota_summary(data, mode="free")
             return 0, {
                 "status_summary": status_summary,
+                "quota_summary": quota_summary,
                 "ok": True,
                 "operation": "stop-factor-icir",
                 "task_id": clean_tid,
@@ -3872,11 +4172,13 @@ def run_cli(
                 final_data = {**data, "status": "done"}
                 billing = build_billing_summary(final_data, default_search_zero=True)
                 billing_out = _format_icir_billing_output(billing)
+                quota_summary = build_quota_summary(final_data, billing, mode="settled")
                 status_summary = _summarize_factor_icir(final_data, billing)
                 slimmed = slim_factor_icir(final_data, level)
                 return 0, {
                     "status_summary": status_summary,
                     "billing_summary": billing_out,
+                    "quota_summary": quota_summary,
                     "ok": True,
                     "operation": "factor-icir",
                     "task_id": str(final_data.get("task_id") or ""),
@@ -3886,14 +4188,18 @@ def run_cli(
                     "data": slimmed,
                     "attribution": build_attribution(),
                 }
-            if status in {"failed", "cancelled", "error"}:
+            if status in {"failed", "cancelled", "stopped", "expired", "error"}:
+                f_tid = str(data.get("task_id") or "").strip()
+                f_summary, f_quota = _build_icir_terminal_failure_payload(f_tid, status, data, api_key)
                 return 1, {
+                    "status_summary": f_summary,
+                    "quota_summary": f_quota,
                     "ok": False,
                     "operation": "factor-icir",
                     "category": "job_failed",
-                    "task_id": str(data.get("task_id") or ""),
+                    "task_id": f_tid,
                     "status": status,
-                    "message": redact_secrets(str(data.get("error") or data.get("message") or f"因子 IC/IR 任务失败：{status}（已退还预留算力，扣 0）"), api_key),
+                    "message": f_summary,
                     "data": data,
                 }
 
@@ -3909,6 +4215,7 @@ def run_cli(
                 pending_summary = _summarize_factor_icir({"status": init_status, "task_id": task_id}, {})
                 return 0, {
                     "status_summary": pending_summary,
+                    "quota_summary": build_quota_summary(data, mode="reserved_pending"),
                     "ok": True,
                     "operation": "factor-icir",
                     "task_id": task_id,
@@ -3939,11 +4246,13 @@ def run_cli(
                         final_data = {"task_id": task_id, **prog, "status": "done"}
                         billing = build_billing_summary(final_data, default_search_zero=True)
                         billing_out = _format_icir_billing_output(billing)
+                        quota_summary = build_quota_summary(final_data, billing, mode="settled")
                         status_summary = _summarize_factor_icir(final_data, billing)
                         slimmed = slim_factor_icir(final_data, level)
                         return 0, {
                             "status_summary": status_summary,
                             "billing_summary": billing_out,
+                            "quota_summary": quota_summary,
                             "ok": True,
                             "operation": "factor-icir",
                             "task_id": task_id,
@@ -3953,20 +4262,28 @@ def run_cli(
                             "data": slimmed,
                             "attribution": build_attribution(),
                         }
-                    if p_status in {"failed", "cancelled", "error"}:
+                    if p_status in {"failed", "cancelled", "stopped", "expired", "error"}:
+                        f_summary, f_quota = _build_icir_terminal_failure_payload(task_id, p_status, prog, api_key)
                         return 1, {
+                            "status_summary": f_summary,
+                            "quota_summary": f_quota,
                             "ok": False,
                             "operation": "factor-icir",
                             "category": "job_failed",
                             "task_id": task_id,
                             "status": p_status,
-                            "message": redact_secrets(str(prog.get("error") or prog.get("message") or f"因子 IC/IR 任务失败：{p_status}（已退还预留算力，扣 0）"), api_key),
+                            "message": f_summary,
                             "data": {"task_id": task_id, **prog},
                         }
                     sleep_fn(poll_interval)
             except CliError as exc:
                 err = exc.to_dict(api_key)
                 err.update({
+                    "status_summary": _summarize_factor_icir(
+                        {"status": "poll_error", "task_id": task_id, "error": err.get("message")},
+                        {},
+                    ),
+                    "quota_summary": build_quota_summary(mode="reserved_pending"),
                     "operation": "factor-icir",
                     "status": "poll_error",
                     "task_id": task_id,
@@ -3979,6 +4296,7 @@ def run_cli(
             timeout_summary = _summarize_factor_icir({"status": "timeout", "task_id": task_id}, {})
             return 1, {
                 "status_summary": timeout_summary,
+                "quota_summary": build_quota_summary(mode="reserved_pending"),
                 "ok": False,
                 "operation": "factor-icir",
                 "category": "timeout",
@@ -4011,6 +4329,7 @@ def run_cli(
             out_q: dict[str, Any] = {
                 "status_summary": status_summary,
                 "billing_summary": billing,
+                "quota_summary": build_quota_summary(data, billing, mode="settled"),
                 "ok": True,
                 "operation": "query-data",
                 "idempotency_key": active_idem_key,
@@ -4035,6 +4354,7 @@ def run_cli(
             out_e: dict[str, Any] = {
                 "status_summary": status_summary,
                 "billing_summary": billing,
+                "quota_summary": build_quota_summary(data, billing, mode="settled"),
                 "ok": True,
                 "operation": "extract-data",
                 "idempotency_key": active_idem_key,
@@ -4089,6 +4409,7 @@ def run_cli(
             status_summary = append_actual_date_to_summary(status_summary, resp)
             return 0, {
                 "status_summary": status_summary,
+                "quota_summary": build_quota_summary(mode="free"),
                 "ok": True,
                 "operation": "get-extract-detail",
                 "data": resp,
@@ -4139,6 +4460,7 @@ def run_cli(
                 "preview_rows": preview_rows,
                 "truncated": summary_info["truncated"],
                 "quota_cost": 0,
+                "quota_summary": build_quota_summary(mode="free"),
                 "attribution": build_attribution(),
             }
 
@@ -4146,6 +4468,7 @@ def run_cli(
             exp = do_export(args.report_id, args.format, args.output, timeout=args.timeout)
             return 0, {
                 "status_summary": exp["status_summary"],
+                "quota_summary": build_quota_summary(mode="free"),
                 "ok": True,
                 "operation": "export-report",
                 **exp,
@@ -4172,6 +4495,7 @@ def run_cli(
                 status_summary = f"无可用数据：暂无历史报告记录（limit={args.limit}，免费只读）。"
             return 0, {
                 "status_summary": status_summary,
+                "quota_summary": build_quota_summary(mode="free"),
                 "ok": True,
                 "operation": "list-reports",
                 "count": len(reports),
@@ -4201,6 +4525,7 @@ def run_cli(
                 out_st: dict[str, Any] = {
                     "status_summary": status_summary,
                     "billing_summary": billing,
+                    "quota_summary": build_quota_summary(hydrated, billing, mode="historical", is_status_query=True),
                     "execution_summary": execution_summary,
                     "ok": True,
                     "operation": args.command,
@@ -4215,8 +4540,15 @@ def run_cli(
             execution_summary = build_execution_summary(job)
             projected = project_agent_task_payload(job, is_terminal_success=False)
             if status in TERMINAL_FAILURE_STATES:
+                fail_bill = build_billing_summary(job)
+                hist_cost = fail_bill.get("total_quota")
+                if isinstance(hist_cost, int) and not isinstance(hist_cost, bool) and hist_cost > 0:
+                    fail_quota_summary = build_quota_summary(job, fail_bill, mode="historical", is_status_query=True)
+                else:
+                    fail_quota_summary = build_quota_summary(job, fail_bill, mode="refunded")
                 return 0, {
                     "status_summary": f"任务失败：智桥投研智能体任务 {clean_tid} 状态为 {status}（免费查询）。",
+                    "quota_summary": fail_quota_summary,
                     "execution_summary": execution_summary,
                     "ok": True,
                     "operation": args.command,
@@ -4227,6 +4559,7 @@ def run_cli(
                 }
             return 0, {
                 "status_summary": f"执行中：智桥投研智能体任务 {clean_tid} 当前状态为 {status or 'running'}（免费查询，请稍后重试 agent-status）。",
+                "quota_summary": build_quota_summary(job, mode="free"),
                 "execution_summary": execution_summary,
                 "ok": True,
                 "operation": args.command,
@@ -4257,6 +4590,7 @@ def run_cli(
                     "ok": True, "operation": args.command, "task_id": task_id,
                     "conversation_id": active_conv_id,
                     "conversation_tip": CONVERSATION_TIP,
+                    "quota_summary": build_quota_summary(accepted_data, mode="reserved_pending"),
                     "execution_summary": build_execution_summary({**accepted_data, "status": init_status}),
                     "idempotency_key": active_idem_key, "status": init_status,
                     "poll_path": status_path,
@@ -4301,6 +4635,7 @@ def run_cli(
                         out_res: dict[str, Any] = {
                             "status_summary": status_summary,
                             "billing_summary": billing,
+                            "quota_summary": build_quota_summary(job, billing, mode="settled"),
                             "execution_summary": execution_summary,
                             "conversation_id": active_conv_id,
                             "conversation_tip": CONVERSATION_TIP,
@@ -4323,6 +4658,7 @@ def run_cli(
                             "ok": False, "operation": args.command, "category": "job_failed", "task_id": task_id,
                             "conversation_id": active_conv_id,
                             "conversation_tip": CONVERSATION_TIP,
+                            "quota_summary": build_quota_summary(job, mode="refunded"),
                             "execution_summary": build_execution_summary(job),
                             "status": status, "message": redact_secrets(str(job.get("error_message") or f"任务以失败状态结束：{status}"), api_key),
                             "data": project_agent_task_payload(job, is_terminal_success=False),
@@ -4334,6 +4670,7 @@ def run_cli(
                     "operation": args.command, "status": "poll_error", "task_id": task_id,
                     "conversation_id": active_conv_id,
                     "conversation_tip": CONVERSATION_TIP,
+                    "quota_summary": build_quota_summary(mode="reserved_pending"),
                     "execution_summary": build_execution_summary(
                         {"status": "poll_error", "task_id": task_id, "error_message": err.get("message")}
                     ),
@@ -4347,6 +4684,7 @@ def run_cli(
                 "task_id": task_id,
                 "conversation_id": active_conv_id,
                 "conversation_tip": CONVERSATION_TIP,
+                "quota_summary": build_quota_summary(mode="reserved_pending"),
                 "execution_summary": build_execution_summary({"status": "timeout", "task_id": task_id}),
                 "poll_path": status_path,
                 "message": "轮询任务超时；任务可能仍在服务端执行，严禁自动重发创建请求以防重复扣费。",

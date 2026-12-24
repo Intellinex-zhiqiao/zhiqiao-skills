@@ -682,6 +682,19 @@ class ZhiqiaoOpenClient:
             quota_code=quota_code,
         )
 
+    _QUOTA_PASSTHROUGH_KEYS = (
+        "quota_cost",
+        "storage_tier",
+        "export_url",
+        "cache_hit",
+        "reserved",
+        "released",
+        "actual",
+        "compute_quota_charged",
+        "billing_source",
+        "balance_after",
+    )
+
     @staticmethod
     def _data(payload: Mapping[str, Any]) -> dict[str, Any]:
         if "data" in payload:
@@ -689,7 +702,7 @@ class ZhiqiaoOpenClient:
             out = dict(data) if isinstance(data, Mapping) else {"result": data}
             if isinstance(payload.get("code_names"), Mapping) and "code_names" not in out:
                 out["code_names"] = dict(payload["code_names"])
-            for passthrough_key in ("quota_cost", "storage_tier", "export_url"):
+            for passthrough_key in ZhiqiaoOpenClient._QUOTA_PASSTHROUGH_KEYS:
                 if passthrough_key in payload and payload[passthrough_key] is not None and passthrough_key not in out:
                     out[passthrough_key] = payload[passthrough_key]
             return out
@@ -952,7 +965,7 @@ class ZhiqiaoOpenClient:
         status = str(data.get("status") or "").strip().lower()
         if status in {"done", "succeeded", "completed"} or (not status and isinstance(data.get("summary"), Mapping)):
             return {**data, "status": "done"}
-        if status in {"failed", "cancelled", "error"}:
+        if status in {"failed", "cancelled", "stopped", "expired", "error"}:
             raise JobFailedError(data)
 
         task_id = str(data.get("task_id") or data.get("job_id") or "").strip()
@@ -995,7 +1008,7 @@ class ZhiqiaoOpenClient:
                 )
                 if p_status in {"done", "succeeded", "completed"}:
                     return {"task_id": task_id, **prog, "status": "done"}
-                if p_status in {"failed", "cancelled", "error"}:
+                if p_status in {"failed", "cancelled", "stopped", "expired", "error"}:
                     raise JobFailedError({"task_id": task_id, **prog})
                 await asyncio.sleep(self.poll.interval_seconds)
         except (JobFailedError, asyncio.CancelledError):
@@ -1069,16 +1082,24 @@ def build_billing_summary(
     total_quota = _pick(
         billing.get("total_quota"),
         billing.get("quota_charged"),
+        billing.get("compute_quota_charged"),
+        billing.get("actual"),
         billing.get("quota_cost"),
         billing.get("amount"),
         qc.get("total_quota"),
+        qc.get("compute_quota_charged"),
+        qc.get("actual"),
         qc.get("amount"),
         scalar_qc,
         meta.get("quota_charged"),
+        meta.get("compute_quota_charged"),
+        meta.get("actual"),
         meta.get("quota_cost"),
         meta.get("total_quota"),
         data.get("quota_cost"),
         data.get("quota_charged"),
+        data.get("compute_quota_charged"),
+        data.get("actual"),
         data.get("total_quota"),
     )
     search_quota = _pick(
@@ -1122,6 +1143,182 @@ def build_billing_summary(
     ):
         out["idempotent_replayed"] = True
     return out
+
+
+def _to_non_negative_int_or_none(val: Any) -> int | None:
+    parsed = _to_int_or_none(val)
+    if parsed is None or parsed < 0:
+        return None
+    return parsed
+
+
+def is_cache_hit_payload(data: Mapping[str, Any] | None) -> bool:
+    """判定响应是否明确标记为缓存命中（仅认布尔 True）。"""
+    if not isinstance(data, Mapping):
+        return False
+    if data.get("cache_hit") is True:
+        return True
+    for nested_key in ("billing", "quota_consumed", "meta"):
+        nested = data.get(nested_key)
+        if isinstance(nested, Mapping) and nested.get("cache_hit") is True:
+            return True
+    return False
+
+
+def _pick_quota_int(data: Mapping[str, Any] | None, *keys: str) -> int | None:
+    if not isinstance(data, Mapping):
+        return None
+    billing = data.get("billing") if isinstance(data.get("billing"), Mapping) else {}
+    raw_qc = data.get("quota_consumed")
+    qc = raw_qc if isinstance(raw_qc, Mapping) else {}
+    meta = data.get("meta") if isinstance(data.get("meta"), Mapping) else {}
+    for container in (billing, qc, meta, data):
+        for key in keys:
+            parsed = _to_int_or_none(container.get(key))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _is_quota_replayed(data: Mapping[str, Any], billing: Mapping[str, Any]) -> bool:
+    if data.get("idempotent_replayed") is True or billing.get("idempotent_replayed") is True:
+        return True
+    meta = data.get("meta")
+    return isinstance(meta, Mapping) and meta.get("idempotent_replayed") is True
+
+
+def build_quota_summary(
+    data: Mapping[str, Any] | None = None,
+    billing: Mapping[str, Any] | None = None,
+    *,
+    mode: str = "free",
+    is_status_query: bool = False,
+) -> dict[str, Any]:
+    """构建统一的算力预占/释放/实扣三元组（reserved / released / actual）。
+
+    mode 取值：
+      - "free"：免费只读、免费导出、非终态查询
+      - "reserved_pending"：异步任务已提交/排队/轮询超时/轮询异常（尚未结算）
+      - "settled"：收费同步请求或异步任务实时到达完成终态
+      - "refunded"：已取消/已停止/执行失败且无实扣（退还预占）
+      - "historical"：免费查询已结束历史任务的状态/结果
+    """
+    payload: Mapping[str, Any] = data if isinstance(data, Mapping) else {}
+    bill: Mapping[str, Any] = billing if isinstance(billing, Mapping) else {}
+
+    cache_hit = is_cache_hit_payload(payload)
+    replayed = _is_quota_replayed(payload, bill)
+    raw_reserved = _to_non_negative_int_or_none(_pick_quota_int(payload, "reserved", "quota_reserved"))
+    raw_released = _to_non_negative_int_or_none(
+        _pick_quota_int(payload, "released", "quota_released", "refunded")
+    )
+    raw_actual = _to_non_negative_int_or_none(
+        bill.get("total_quota")
+        if bill.get("total_quota") is not None
+        else _pick_quota_int(
+            payload,
+            "actual",
+            "compute_quota_charged",
+            "quota_charged",
+            "quota_cost",
+            "total_quota",
+            "amount",
+        )
+    )
+    if raw_actual is None:
+        raw_qc = payload.get("quota_consumed")
+        if not isinstance(raw_qc, Mapping):
+            raw_actual = _to_non_negative_int_or_none(raw_qc)
+
+    raw_balance = _to_non_negative_int_or_none(
+        bill.get("balance_after")
+        if bill.get("balance_after") is not None
+        else _pick_quota_int(payload, "balance_after", "remaining", "remaining_quota")
+    )
+
+    if mode == "free":
+        return {
+            "reserved": 0,
+            "released": 0,
+            "actual": 0,
+            "status": "free",
+            "cache_hit": False,
+            "balance_after": None,
+        }
+
+    if mode == "reserved_pending":
+        return {
+            "reserved": raw_reserved,
+            "released": 0,
+            "actual": None,
+            "status": "reserved_pending",
+            "cache_hit": False,
+            "balance_after": None,
+        }
+
+    if mode == "refunded":
+        released = raw_released if raw_released is not None else raw_reserved
+        return {
+            "reserved": raw_reserved,
+            "released": released,
+            "actual": 0,
+            "status": "refunded",
+            "cache_hit": False,
+            "balance_after": raw_balance,
+        }
+
+    if replayed and not is_status_query:
+        return {
+            "reserved": 0,
+            "released": 0,
+            "actual": 0,
+            "status": "idempotent_replay",
+            "cache_hit": False,
+            "balance_after": raw_balance,
+        }
+
+    if cache_hit and (raw_actual is None or raw_actual == 0):
+        return {
+            "reserved": 0,
+            "released": 0,
+            "actual": 0,
+            "status": "cache_hit",
+            "cache_hit": True,
+            "balance_after": None,
+        }
+
+    if mode == "historical" or is_status_query:
+        out_hist: dict[str, Any] = {
+            "reserved": 0,
+            "released": 0,
+            "actual": 0,
+            "status": "historical_settled" if raw_actual is not None else "historical_unknown",
+            "cache_hit": False,
+            "balance_after": raw_balance,
+        }
+        if raw_actual is not None:
+            out_hist["historical_actual"] = raw_actual
+        return out_hist
+
+    if raw_actual is None:
+        return {
+            "reserved": raw_reserved,
+            "released": raw_released,
+            "actual": None,
+            "status": "historical_unknown",
+            "cache_hit": False,
+            "balance_after": raw_balance,
+        }
+    reserved = raw_reserved if raw_reserved is not None else raw_actual
+    released = raw_released if raw_released is not None else max(reserved - raw_actual, 0)
+    return {
+        "reserved": reserved,
+        "released": released,
+        "actual": raw_actual,
+        "status": "settled",
+        "cache_hit": False,
+        "balance_after": raw_balance,
+    }
 
 
 def build_execution_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -1873,6 +2070,8 @@ def slim_factor_icir(data: Mapping[str, Any], detail_level: str = "summary") -> 
         "progress", "message", "hint", "poll_path", "stop_path", "poll_tool", "stop_tool",
         "ic_mean", "ir", "ic_positive_prob", "win_rate", "long_short_direction", "long_short_return",
         "rank_ic_mean", "rank_ic_ir", "layer_summary", "group_summary",
+        "cache_hit", "billing_source", "compute_quota_charged", "quota_cost", "quota_charged",
+        "total_quota", "reserved", "released", "actual", "balance_after",
     })
     slimmed = _slim_mapping_recursive(
         data,
