@@ -566,6 +566,7 @@ def test_no_dlp_sk_placeholder_tokens_in_public_files() -> None:
     ]
     public_files = [
         REPO_ROOT / "README.md",
+        REPO_ROOT / "mcp-server/README.md",
         REPO_ROOT / "AGENTS.md",
         REPO_ROOT / "llms.txt",
         REPO_ROOT / ".env.example",
@@ -797,3 +798,45 @@ def test_version_0_2_0_and_update_check_rule_contracts() -> None:
         "NOT FOR",
     ):
         assert tok in changelog, tok
+
+
+def test_mcp_pyproject_readme_and_mcp_version_pin() -> None:
+    """锁定 mcp-server/pyproject.toml 的 readme 不越界且位于同目录，并限制 mcp<2。"""
+    import sys
+
+    from packaging.requirements import Requirement
+    from packaging.version import Version
+
+    pyproject_dir = REPO_ROOT / "mcp-server"
+    raw = (pyproject_dir / "pyproject.toml").read_text(encoding="utf-8")
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+
+        project = tomllib.loads(raw)["project"]
+        readme_val = project["readme"]
+        dependencies = project["dependencies"]
+    else:
+        readme_match = re.search(r'(?m)^readme\s*=\s*"([^"]+)"', raw)
+        assert readme_match, "missing project.readme in pyproject.toml"
+        readme_val = readme_match.group(1)
+        deps_match = re.search(r"(?ms)^dependencies\s*=\s*\[(.*?)\]", raw)
+        assert deps_match, "missing project.dependencies in pyproject.toml"
+        dependencies = re.findall(r'"([^"]+)"', deps_match.group(1))
+
+    assert isinstance(readme_val, str) and readme_val, readme_val
+    assert ".." not in Path(readme_val).parts, f"readme must not escape project dir: {readme_val}"
+    assert not Path(readme_val).is_absolute(), f"readme must be relative: {readme_val}"
+    readme_path = (pyproject_dir / readme_val).resolve()
+    assert readme_path.parent == pyproject_dir.resolve(), f"readme must stay in mcp-server/: {readme_val}"
+    assert readme_path.is_file(), f"readme file missing: {readme_path}"
+
+    mcp_reqs = [Requirement(dep) for dep in dependencies if Requirement(dep).name.lower() == "mcp"]
+    assert len(mcp_reqs) == 1, f"expected single mcp dependency, got {dependencies}"
+    spec = mcp_reqs[0].specifier
+    assert spec.contains(Version("1.0.0")), f"mcp specifier must allow 1.x: {mcp_reqs[0]}"
+    assert not spec.contains(Version("2.0.0")), f"mcp specifier must reject 2.x: {mcp_reqs[0]}"
+    assert any(
+        s.operator == "<" and Version(s.version) <= Version("2")
+        for s in spec
+    ), f"mcp dependency must declare <2 upper bound: {mcp_reqs[0]}"
