@@ -875,6 +875,12 @@ components:
           properties:
             final_result: {type: [string, 'null']}
             error_message: {type: [string, 'null']}
+            report_id:
+              type: [string, 'null']
+              description: 已保存报告的 ID（当 saved_to_report 为 true 时返回；为 false 时为 null）
+            saved_to_report:
+              type: [boolean, 'null']
+              description: 是否已将结果保存至报告中心（true=报告已保存；false=仅气泡答复，无报告文件；null 或省略=非终态或旧版后端未提供该字段）
     LoadStrategyRequest:
       type: object
       required: [id501]

@@ -812,8 +812,12 @@ def build_execution_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
             summary["analysis_type"] = cand.strip()
             break
 
+    raw_saved = payload.get("saved_to_report")
+    if isinstance(raw_saved, bool):
+        summary["saved_to_report"] = raw_saved
+
     raw_rid = payload.get("report_id")
-    if isinstance(raw_rid, str) and raw_rid.strip():
+    if raw_saved is not False and isinstance(raw_rid, str) and raw_rid.strip():
         summary["exportable_report_id"] = raw_rid.strip()
 
     review = payload.get("review_artifact")
@@ -1639,7 +1643,7 @@ def _suggest_catalog_keyword(bad_ids: list[str]) -> str:
 _AGENT_BASE_WHITELIST: tuple[str, ...] = (
     "task_id", "status", "progress", "stage", "message", "error_message", "error",
     "created_at", "updated_at", "completed_at", "finished_at",
-    "conversation_id", "report_id", "title", "analysis_type", "intent", "intent_chinese_name",
+    "conversation_id", "report_id", "saved_to_report", "title", "analysis_type", "intent", "intent_chinese_name",
     "speed_mode", "enable_search", "idempotent_replayed",
 )
 
@@ -1813,6 +1817,10 @@ def project_agent_task_payload(
     for key in _AGENT_BASE_WHITELIST:
         if key in source and source[key] is not None:
             val = source[key]
+            if key == "saved_to_report" and not isinstance(val, bool):
+                continue
+            if key == "report_id" and source.get("saved_to_report") is False:
+                continue
             if key in ("error_message", "error") and isinstance(val, str):
                 val = redact_secrets(val)
             out[key] = val
@@ -2897,8 +2905,17 @@ def _summarize_report(
     status = str(data.get("status") or "").strip().lower()
     task_id = str(data.get("task_id") or "").strip()
     report_id = str(data.get("report_id") or "").strip()
+    raw_saved = data.get("saved_to_report")
+    saved_to_report = raw_saved if isinstance(raw_saved, bool) else None
     prefix = "部分完成" if status == "partial" else "完整完成"
-    refs = [p for p in (f"task_id={task_id}" if task_id else "", f"report_id={report_id}" if report_id else "") if p]
+    refs = [
+        p
+        for p in (
+            f"task_id={task_id}" if task_id else "",
+            f"report_id={report_id}" if (report_id and saved_to_report is not False) else "",
+        )
+        if p
+    ]
     ref_str = f"（{'，'.join(refs)}）" if refs else ""
 
     cost = billing.get("total_quota")
@@ -2926,7 +2943,13 @@ def _summarize_report(
     export_str = ""
     if export_info and export_info.get("output_path"):
         export_str = f"，已导出 {str(export_info.get('format') or '').upper()} 至 {export_info['output_path']}"
-    return f"{prefix}：AI 投研分析报告已生成{ref_str}{cost_str}{replay_part}{export_str}。"
+    if saved_to_report is False:
+        outcome = "仅气泡答复，无报告文件"
+    elif saved_to_report is True:
+        outcome = "AI 投研分析报告已保存"
+    else:
+        outcome = "AI 投研分析报告已生成"
+    return f"{prefix}：{outcome}{ref_str}{cost_str}{replay_part}{export_str}。"
 
 
 def _format_metric_value(val: Any) -> str:
@@ -3849,42 +3872,44 @@ def run_cli(
         def hydrate_report_job(job_in: Mapping[str, Any], tid: str) -> dict[str, Any]:
             job_out = dict(job_in)
             report_id = str(job_out.get("report_id") or "").strip()
-            if not report_id and tid:
-                try:
-                    rep_list_resp = call("GET", "/zhiqiaoAgent/api/reports", query_params={"limit": 20})
-                    rep_list = rep_list_resp.get("data") if isinstance(rep_list_resp.get("data"), list) else []
-                    for item in rep_list:
-                        if isinstance(item, Mapping) and str(item.get("task_id") or "").strip() == tid:
-                            cand = str(item.get("report_id") or "").strip()
-                            if cand:
-                                report_id = cand
-                                break
-                except Exception:
-                    pass
-            if report_id:
-                job_out["report_id"] = report_id
-                try:
-                    safe_rid = urllib.parse.quote(validate_report_id(report_id), safe="")
-                    detail = _unwrap_data(call("GET", f"/zhiqiaoAgent/api/reports/{safe_rid}"))
-                    raw_body = detail.get("final_result") or detail.get("markdown") or detail.get("content") or ""
-                    cards = detail.get("cards") if isinstance(detail.get("cards"), list) else []
-                    if raw_body:
-                        expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
-                        job_out["final_result"] = expanded
-                        job_out["expanded_cards_count"] = replaced_cnt
-                    if cards:
-                        if job_out.get("expanded_cards_count", 0) > 0:
-                            job_out.pop("cards", None)
-                            job_out["card_count"] = len(cards)
-                            job_out["cards_inlined"] = True
-                        else:
-                            job_out["cards"] = cards
-                            job_out["card_count"] = len(cards)
-                            job_out["cards_inlined"] = False
-                    if isinstance(detail.get("quota_consumed"), Mapping) and not job_out.get("quota_consumed"):
-                        job_out["quota_consumed"] = dict(detail["quota_consumed"])
-                except Exception:
-                    pass
+            saved_to_report = job_out.get("saved_to_report")
+            if saved_to_report is not False:
+                if not report_id and tid:
+                    try:
+                        rep_list_resp = call("GET", "/zhiqiaoAgent/api/reports", query_params={"limit": 20})
+                        rep_list = rep_list_resp.get("data") if isinstance(rep_list_resp.get("data"), list) else []
+                        for item in rep_list:
+                            if isinstance(item, Mapping) and str(item.get("task_id") or "").strip() == tid:
+                                cand = str(item.get("report_id") or "").strip()
+                                if cand:
+                                    report_id = cand
+                                    break
+                    except Exception:
+                        pass
+                if report_id:
+                    job_out["report_id"] = report_id
+                    try:
+                        safe_rid = urllib.parse.quote(validate_report_id(report_id), safe="")
+                        detail = _unwrap_data(call("GET", f"/zhiqiaoAgent/api/reports/{safe_rid}"))
+                        raw_body = detail.get("final_result") or detail.get("markdown") or detail.get("content") or ""
+                        cards = detail.get("cards") if isinstance(detail.get("cards"), list) else []
+                        if raw_body:
+                            expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
+                            job_out["final_result"] = expanded
+                            job_out["expanded_cards_count"] = replaced_cnt
+                        if cards:
+                            if job_out.get("expanded_cards_count", 0) > 0:
+                                job_out.pop("cards", None)
+                                job_out["card_count"] = len(cards)
+                                job_out["cards_inlined"] = True
+                            else:
+                                job_out["cards"] = cards
+                                job_out["card_count"] = len(cards)
+                                job_out["cards_inlined"] = False
+                        if isinstance(detail.get("quota_consumed"), Mapping) and not job_out.get("quota_consumed"):
+                            job_out["quota_consumed"] = dict(detail["quota_consumed"])
+                    except Exception:
+                        pass
             if "expanded_cards_count" not in job_out:
                 raw_body = job_out.get("final_result") or job_out.get("markdown") or job_out.get("content") or ""
                 cards = job_out.get("cards") if isinstance(job_out.get("cards"), list) else []
@@ -4534,7 +4559,7 @@ def run_cli(
                     "data": projected,
                     "attribution": build_attribution(),
                 }
-                if hydrated.get("report_id"):
+                if hydrated.get("report_id") and hydrated.get("saved_to_report") is not False:
                     out_st["report_id"] = str(hydrated["report_id"])
                 return 0, out_st
             execution_summary = build_execution_summary(job)
@@ -4616,6 +4641,8 @@ def run_cli(
                         execution_summary = build_execution_summary(job)
                         export_info: dict[str, Any] | None = None
                         if args.export_format and args.output_path:
+                            if job.get("saved_to_report") is False:
+                                raise CliError("http_error", "NO_REPORT_FILE", "本轮仅气泡答复，无报告文件，无法自动导出文件。")
                             if not report_id:
                                 raise CliError("http_error", "MISSING_REPORT_ID", "报告已生成但未返回 report_id，无法自动导出文件。")
                             cand_md = job.get("final_result") or job.get("markdown") or job.get("content") or ""
@@ -4647,7 +4674,7 @@ def run_cli(
                             "data": projected_job,
                             "attribution": build_attribution(),
                         }
-                        if report_id:
+                        if report_id and job.get("saved_to_report") is not False:
                             out_res["report_id"] = report_id
                         if export_info:
                             out_res["export"] = export_info

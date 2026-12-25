@@ -555,8 +555,17 @@ def _summarize_report(
     status = str(data.get("status") or "").strip().lower()
     task_id = str(data.get("task_id") or "").strip()
     report_id = str(data.get("report_id") or "").strip()
+    raw_saved = data.get("saved_to_report")
+    saved_to_report = raw_saved if isinstance(raw_saved, bool) else None
     prefix = "部分完成" if status == "partial" else "完整完成"
-    refs = [p for p in (f"task_id={task_id}" if task_id else "", f"report_id={report_id}" if report_id else "") if p]
+    refs = [
+        p
+        for p in (
+            f"task_id={task_id}" if task_id else "",
+            f"report_id={report_id}" if (report_id and saved_to_report is not False) else "",
+        )
+        if p
+    ]
     ref_str = f"（{'，'.join(refs)}）" if refs else ""
 
     cost = billing.get("total_quota")
@@ -585,7 +594,13 @@ def _summarize_report(
     export_str = ""
     if export_info and export_info.get("output_path"):
         export_str = f"，已导出 {str(export_info.get('format') or '').upper()} 至 {export_info['output_path']}"
-    return f"{prefix}：AI 投研分析报告已生成{ref_str}{cost_str}{replay_part}{export_str}。"
+    if saved_to_report is False:
+        outcome = "仅气泡答复，无报告文件"
+    elif saved_to_report is True:
+        outcome = "AI 投研分析报告已保存"
+    else:
+        outcome = "AI 投研分析报告已生成"
+    return f"{prefix}：{outcome}{ref_str}{cost_str}{replay_part}{export_str}。"
 
 
 def _summarize_backtest_detail(task_id: str, data: Mapping[str, Any]) -> str:
@@ -1435,45 +1450,47 @@ async def _hydrate_report_content(client: ZhiqiaoOpenClient, job: dict[str, Any]
     enriched = dict(job)
     task_id = str(enriched.get("task_id") or "").strip()
     report_id = str(enriched.get("report_id") or "").strip()
+    saved_to_report = enriched.get("saved_to_report")
 
-    if not report_id and task_id:
-        try:
-            rep_list_resp = await client.request("GET", "/zhiqiaoAgent/api/reports", params={"limit": 20})
-            rep_list = rep_list_resp.get("data") if isinstance(rep_list_resp.get("data"), list) else []
-            for item in rep_list:
-                if isinstance(item, Mapping) and str(item.get("task_id") or "").strip() == task_id:
-                    cand = str(item.get("report_id") or "").strip()
-                    if cand:
-                        report_id = cand
-                        break
-        except Exception:
-            pass
+    if saved_to_report is not False:
+        if not report_id and task_id:
+            try:
+                rep_list_resp = await client.request("GET", "/zhiqiaoAgent/api/reports", params={"limit": 20})
+                rep_list = rep_list_resp.get("data") if isinstance(rep_list_resp.get("data"), list) else []
+                for item in rep_list:
+                    if isinstance(item, Mapping) and str(item.get("task_id") or "").strip() == task_id:
+                        cand = str(item.get("report_id") or "").strip()
+                        if cand:
+                            report_id = cand
+                            break
+            except Exception:
+                pass
 
-    if report_id:
-        enriched["report_id"] = report_id
-        try:
-            safe_rid = urllib.parse.quote(validate_report_id(report_id), safe="")
-            detail_resp = await client.request("GET", f"/zhiqiaoAgent/api/reports/{safe_rid}")
-            detail = client._data(detail_resp)
-            raw_body = detail.get("final_result") or detail.get("markdown") or detail.get("content") or ""
-            cards = detail.get("cards") if isinstance(detail.get("cards"), list) else []
-            if raw_body:
-                expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
-                enriched["final_result"] = expanded
-                enriched["expanded_cards_count"] = replaced_cnt
-            if cards:
-                if enriched.get("expanded_cards_count", 0) > 0:
-                    enriched.pop("cards", None)
-                    enriched["card_count"] = len(cards)
-                    enriched["cards_inlined"] = True
-                else:
-                    enriched["cards"] = cards
-                    enriched["card_count"] = len(cards)
-                    enriched["cards_inlined"] = False
-            if isinstance(detail.get("quota_consumed"), Mapping) and not enriched.get("quota_consumed"):
-                enriched["quota_consumed"] = dict(detail["quota_consumed"])
-        except Exception:
-            pass
+        if report_id:
+            enriched["report_id"] = report_id
+            try:
+                safe_rid = urllib.parse.quote(validate_report_id(report_id), safe="")
+                detail_resp = await client.request("GET", f"/zhiqiaoAgent/api/reports/{safe_rid}")
+                detail = client._data(detail_resp)
+                raw_body = detail.get("final_result") or detail.get("markdown") or detail.get("content") or ""
+                cards = detail.get("cards") if isinstance(detail.get("cards"), list) else []
+                if raw_body:
+                    expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
+                    enriched["final_result"] = expanded
+                    enriched["expanded_cards_count"] = replaced_cnt
+                if cards:
+                    if enriched.get("expanded_cards_count", 0) > 0:
+                        enriched.pop("cards", None)
+                        enriched["card_count"] = len(cards)
+                        enriched["cards_inlined"] = True
+                    else:
+                        enriched["cards"] = cards
+                        enriched["card_count"] = len(cards)
+                        enriched["cards_inlined"] = False
+                if isinstance(detail.get("quota_consumed"), Mapping) and not enriched.get("quota_consumed"):
+                    enriched["quota_consumed"] = dict(detail["quota_consumed"])
+            except Exception:
+                pass
 
     if "expanded_cards_count" not in enriched:
         raw_body = enriched.get("final_result") or enriched.get("markdown") or enriched.get("content") or ""
@@ -1842,6 +1859,8 @@ async def ask_zhiqiao_agent(
 
     export_info: dict[str, Any] | None = None
     if export_format and output_path:
+        if enriched.get("saved_to_report") is False:
+            raise GatewayError("本轮仅气泡答复，无报告文件，无法自动导出文件。")
         rid = str(enriched.get("report_id") or "").strip()
         if not rid:
             raise GatewayError("报告已生成但未返回 report_id，无法自动导出文件。")

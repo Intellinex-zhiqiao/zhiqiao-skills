@@ -1341,8 +1341,12 @@ def build_execution_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
             summary["analysis_type"] = cand.strip()
             break
 
+    raw_saved = payload.get("saved_to_report")
+    if isinstance(raw_saved, bool):
+        summary["saved_to_report"] = raw_saved
+
     raw_rid = payload.get("report_id")
-    if isinstance(raw_rid, str) and raw_rid.strip():
+    if raw_saved is not False and isinstance(raw_rid, str) and raw_rid.strip():
         summary["exportable_report_id"] = raw_rid.strip()
 
     review = payload.get("review_artifact")
@@ -2361,6 +2365,7 @@ _AGENT_BASE_WHITELIST: tuple[str, ...] = (
     "finished_at",
     "conversation_id",
     "report_id",
+    "saved_to_report",
     "title",
     "analysis_type",
     "intent",
@@ -2547,6 +2552,10 @@ def project_agent_task_payload(
     for key in _AGENT_BASE_WHITELIST:
         if key in source and source[key] is not None:
             val = source[key]
+            if key == "saved_to_report" and not isinstance(val, bool):
+                continue
+            if key == "report_id" and source.get("saved_to_report") is False:
+                continue
             if key in ("error_message", "error") and isinstance(val, str):
                 val = _redact_secrets(val)
             out[key] = val
