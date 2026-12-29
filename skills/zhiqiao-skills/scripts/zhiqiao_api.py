@@ -865,9 +865,47 @@ def build_execution_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
         if cleaned_limits:
             summary["limitations"] = cleaned_limits
 
-    raw_incomplete = review_dict.get("has_failed_required")
+    hard_gate = review_dict.get("hard_gate")
+    hard_gate_dict = hard_gate if isinstance(hard_gate, Mapping) else {}
+    incomplete_items = hard_gate_dict.get("incomplete_items")
+
+    raw_incomplete = payload.get("has_incomplete_data")
+    if not isinstance(raw_incomplete, bool):
+        raw_incomplete = review_dict.get("has_incomplete_data")
+    if not isinstance(raw_incomplete, bool):
+        raw_incomplete = hard_gate_dict.get("has_incomplete_data")
+    if not isinstance(raw_incomplete, bool) and isinstance(incomplete_items, list) and incomplete_items:
+        raw_incomplete = True
     if isinstance(raw_incomplete, bool):
         summary["has_incomplete_data"] = raw_incomplete
+
+    if raw_incomplete is True:
+        inc_reason = ""
+        for cand in (
+            payload.get("incomplete_reason"),
+            review_dict.get("incomplete_reason"),
+            hard_gate_dict.get("incomplete_reason"),
+        ):
+            if isinstance(cand, str) and cand.strip():
+                inc_reason = cand.strip()
+                break
+        if not inc_reason and isinstance(incomplete_items, list):
+            parts = list(
+                dict.fromkeys(
+                    str(it.get("reason") or "").strip()
+                    for it in incomplete_items
+                    if isinstance(it, Mapping) and str(it.get("reason") or "").strip()
+                )
+            )
+            inc_reason = "；".join(parts)
+        if inc_reason:
+            summary["incomplete_reason"] = inc_reason
+
+    raw_failed_required = review_dict.get("has_failed_required")
+    if not isinstance(raw_failed_required, bool):
+        raw_failed_required = hard_gate_dict.get("has_failed_required")
+    if isinstance(raw_failed_required, bool):
+        summary["has_failed_required"] = raw_failed_required
 
     norm_status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
     is_terminal_status = norm_status in (TERMINAL_SUCCESS_STATES | TERMINAL_FAILURE_STATES)
