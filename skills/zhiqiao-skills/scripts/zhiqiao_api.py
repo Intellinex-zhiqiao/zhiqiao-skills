@@ -160,16 +160,19 @@ def redact_secrets(text: str, api_key: str | None = None) -> str:
 
 class CliError(RuntimeError):
     def __init__(self, category: str, code: str, message: str, *, status_code: int | None = None,
-                 request_id: str | None = None, retry_after: int | None = None, quota_code: int | None = None) -> None:
+                 request_id: str | None = None, retry_after: int | None = None, quota_code: int | None = None,
+                 task_id: str | None = None) -> None:
         self.category, self.code, self.message = category, code, message
         self.status_code, self.request_id, self.retry_after, self.quota_code = status_code, request_id, retry_after, quota_code
-        super().__init__(message)
+        self.task_id = task_id
+        suffix = f" (task_id={task_id})" if task_id and task_id not in message else ""
+        super().__init__(f"{message}{suffix}")
 
     def to_dict(self, api_key: str | None = None) -> dict[str, Any]:
         out: dict[str, Any] = {"ok": False, "category": self.category, "code": redact_secrets(self.code, api_key), "message": redact_secrets(self.message, api_key)}
-        for field, val in (("status_code", self.status_code), ("request_id", self.request_id), ("retry_after", self.retry_after), ("quota_code", self.quota_code)):
+        for field, val in (("status_code", self.status_code), ("request_id", self.request_id), ("retry_after", self.retry_after), ("quota_code", self.quota_code), ("task_id", self.task_id)):
             if val is not None and val != "":
-                out[field] = val
+                out[field] = redact_secrets(val, api_key) if field == "task_id" else val
         return out
 
 
@@ -372,6 +375,31 @@ def _unwrap_error_node(
     return None, None, quota_code
 
 
+_ERROR_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_.\-:]{1,128}$")
+
+
+def extract_error_task_id(node: Any, *, depth: int = 0) -> str | None:
+    if depth > 8 or not isinstance(node, Mapping):
+        return None
+    raw_tid = node.get("task_id")
+    if isinstance(raw_tid, (str, int)) and not isinstance(raw_tid, bool):
+        clean_tid = str(raw_tid).strip()
+        if clean_tid and _ERROR_TASK_ID_RE.fullmatch(clean_tid):
+            return clean_tid
+    for nested_key in ("detail", "error", "message", "msg", "error_message", "data"):
+        nested = node.get(nested_key)
+        if not isinstance(nested, Mapping):
+            continue
+        if nested_key == "data" and not any(
+            k in nested for k in ("task_id", "error", "message", "msg", "detail", "code", "error_code", "error_message")
+        ):
+            continue
+        sub_tid = extract_error_task_id(nested, depth=depth + 1)
+        if sub_tid:
+            return sub_tid
+    return None
+
+
 def extract_error_fields(status_code: int, body: Any) -> tuple[str, str, int | None]:
     default_msg = f"HTTP {status_code}"
     if not isinstance(body, Mapping):
@@ -513,6 +541,8 @@ def http_request(
         except Exception:
             body = None
         code, message, quota_code = extract_error_fields(exc.code, body)
+        raw_task_id = extract_error_task_id(body)
+        task_id = redact_secrets(raw_task_id, api_key) if raw_task_id else None
         category = classify_error(exc.code, code, message, quota_code)
         if category == "quota_insufficient" and QUOTA_INSUFFICIENT_GUIDANCE not in message:
             clean_msg = message.strip()
@@ -529,6 +559,7 @@ def http_request(
             request_id=request_id,
             retry_after=retry_after,
             quota_code=quota_code,
+            task_id=task_id,
         ) from None
     except (TimeoutError, socket.timeout):
         raise CliError("timeout", "REQUEST_TIMEOUT", f"请求超时（>{timeout:g}s）。") from None
@@ -592,6 +623,8 @@ def http_request_bytes(
         except Exception:
             body = None
         code, message, quota_code = extract_error_fields(exc.code, body)
+        raw_task_id = extract_error_task_id(body)
+        task_id = redact_secrets(raw_task_id, api_key) if raw_task_id else None
         category = classify_error(exc.code, code, message, quota_code)
         if category == "quota_insufficient" and QUOTA_INSUFFICIENT_GUIDANCE not in message:
             clean_msg = message.strip()
@@ -608,6 +641,7 @@ def http_request_bytes(
             request_id=request_id,
             retry_after=retry_after,
             quota_code=quota_code,
+            task_id=task_id,
         ) from None
     except (TimeoutError, socket.timeout):
         raise CliError("timeout", "REQUEST_TIMEOUT", f"请求超时（>{timeout:g}s）。") from None
@@ -695,6 +729,8 @@ def http_stream_to_file(
         except Exception:
             body = None
         code, message, quota_code = extract_error_fields(exc.code, body)
+        raw_task_id = extract_error_task_id(body)
+        task_id = redact_secrets(raw_task_id, api_key) if raw_task_id else None
         category = classify_error(exc.code, code, message, quota_code)
         if category == "quota_insufficient" and QUOTA_INSUFFICIENT_GUIDANCE not in message:
             clean_msg = message.strip()
@@ -711,6 +747,7 @@ def http_stream_to_file(
             request_id=request_id,
             retry_after=retry_after,
             quota_code=quota_code,
+            task_id=task_id,
         ) from None
     except (TimeoutError, socket.timeout):
         raise CliError("timeout", "REQUEST_TIMEOUT", f"请求超时（>{timeout:g}s）。") from None

@@ -177,6 +177,7 @@ class ApiError(GatewayError):
         category: str = "http_error",
         retry_after: int | None = None,
         quota_code: int | None = None,
+        task_id: str | None = None,
     ):
         self.status_code = status_code
         self.code = code
@@ -185,7 +186,9 @@ class ApiError(GatewayError):
         self.category = category
         self.retry_after = retry_after
         self.quota_code = quota_code
-        super().__init__(f"[{status_code} {category}] {code}: {message}")
+        self.task_id = task_id
+        suffix = f" (task_id={task_id})" if task_id and task_id not in message else ""
+        super().__init__(f"[{status_code} {category}] {code}: {message}{suffix}")
 
 
 def _parse_retry_after(raw: str | None) -> int | None:
@@ -359,6 +362,32 @@ def _unwrap_error_node(
             return d_str, d_str, quota_code
         return local_code or "HTTP_ERROR", local_msg or local_code or default_msg, quota_code
     return None, None, quota_code
+
+
+_ERROR_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_.\-:]{1,128}$")
+
+
+def _extract_error_task_id(node: Any, *, depth: int = 0) -> str | None:
+    """递归提取错误响应中的安全标量 task_id（兼容 detail.task_id 等嵌套结构，防注入与信息泄露）。"""
+    if depth > 8 or not isinstance(node, Mapping):
+        return None
+    raw_tid = node.get("task_id")
+    if isinstance(raw_tid, (str, int)) and not isinstance(raw_tid, bool):
+        clean_tid = str(raw_tid).strip()
+        if clean_tid and _ERROR_TASK_ID_RE.fullmatch(clean_tid):
+            return clean_tid
+    for nested_key in ("detail", "error", "message", "msg", "error_message", "data"):
+        nested = node.get(nested_key)
+        if not isinstance(nested, Mapping):
+            continue
+        if nested_key == "data" and not any(
+            k in nested for k in ("task_id", "error", "message", "msg", "detail", "code", "error_code", "error_message")
+        ):
+            continue
+        sub_tid = _extract_error_task_id(nested, depth=depth + 1)
+        if sub_tid:
+            return sub_tid
+    return None
 
 
 def _extract_error_fields(
@@ -660,6 +689,8 @@ class ZhiqiaoOpenClient:
         except ValueError:
             body = None
         code, message, quota_code = _extract_error_fields(response.status_code, body)
+        raw_task_id = _extract_error_task_id(body)
+        task_id = _redact_secrets(raw_task_id, self._api_key) if raw_task_id else None
         category = _classify_error(response.status_code, code, message, quota_code)
         if category == "quota_insufficient" and QUOTA_INSUFFICIENT_GUIDANCE not in message:
             clean_msg = message.strip()
@@ -680,6 +711,7 @@ class ZhiqiaoOpenClient:
             category=category,
             retry_after=retry_after,
             quota_code=quota_code,
+            task_id=task_id,
         )
 
     _QUOTA_PASSTHROUGH_KEYS = (
