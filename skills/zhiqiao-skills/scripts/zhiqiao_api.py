@@ -984,7 +984,40 @@ def render_card_to_markdown(card: Mapping[str, Any]) -> str:
             tbl_rows = [[x.get("label") or x.get("name") or x.get("k"), x.get("value") if x.get("value") is not None else x.get("v")] for x in m_items]
             return _render_md_table(["指标", "数值"], tbl_rows, title=title)
 
-    x_labels = card.get("x_labels") or card.get("labels") or card.get("categories")
+    x_labels = card.get("x_labels") or card.get("x") or card.get("labels") or card.get("categories")
+    bar_series = card.get("bar_series")
+    line_series = card.get("line_series")
+    if (
+        isinstance(x_labels, list)
+        and x_labels
+        and (kind == "combo" or isinstance(bar_series, list) or isinstance(line_series, list))
+    ):
+        bar_dicts = [s for s in bar_series if isinstance(s, Mapping)] if isinstance(bar_series, list) else []
+        line_dicts = [s for s in line_series if isinstance(s, Mapping)] if isinstance(line_series, list) else []
+        if bar_dicts or line_dicts:
+            left_axis = card.get("left_axis") if isinstance(card.get("left_axis"), Mapping) else {}
+            right_axis = card.get("right_axis") if isinstance(card.get("right_axis"), Mapping) else {}
+            l_unit = str(left_axis.get("unit") or "").strip()
+            r_unit = str(right_axis.get("unit") or "").strip()
+
+            def _col_title(name: str, unit: str) -> str:
+                return f"{name}({unit})" if unit and unit not in name else name
+
+            cols = (
+                ["项目"]
+                + [_col_title(str(b.get("name") or f"柱系列{i + 1}"), l_unit) for i, b in enumerate(bar_dicts)]
+                + [_col_title(str(ln.get("name") or f"线系列{i + 1}"), r_unit) for i, ln in enumerate(line_dicts)]
+            )
+            all_s = [*bar_dicts, *line_dicts]
+            tbl_rows = []
+            for idx, x_lbl in enumerate(x_labels):
+                vals: list[Any] = []
+                for s in all_s:
+                    raw_vals = s.get("values") if isinstance(s.get("values"), list) and s.get("values") else s.get("data")
+                    vals.append(raw_vals[idx] if isinstance(raw_vals, list) and idx < len(raw_vals) else "")
+                tbl_rows.append([x_lbl, *vals])
+            return _render_md_table(cols, tbl_rows, title=title)
+
     series = card.get("series")
     if isinstance(x_labels, list) and x_labels and isinstance(series, list) and series:
         s_dicts = [s for s in series if isinstance(s, Mapping)]
@@ -1980,11 +2013,18 @@ def rerank_catalog_items(
 _RATIO_COLUMN_KEYWORDS: tuple[str, ...] = (
     "涨跌幅", "涨幅", "换手率", "乖离率", "pct_chg", "change_pct", "turnover_rate",
 )
+_RATIO_COLUMN_EXCLUDE_KEYWORDS: tuple[str, ...] = (
+    "排名", "名次", "rank", "排序", "位次", "序号",
+)
 
 
 def _is_ratio_col_name(col_name: Any) -> bool:
     s = str(col_name or "").strip().lower()
-    return bool(s) and any(tok in s for tok in _RATIO_COLUMN_KEYWORDS)
+    if not s:
+        return False
+    if any(tok in s for tok in _RATIO_COLUMN_EXCLUDE_KEYWORDS):
+        return False
+    return any(tok in s for tok in _RATIO_COLUMN_KEYWORDS)
 
 
 def _classify_explicit_unit(raw: Any) -> str | None:
@@ -2888,6 +2928,7 @@ def _summarize_extract_data(
     total_rows = 0
     any_group_truncated = False
     total_groups = 0
+    failed_group_count = 0
     failed_group_titles: list[str] = []
     partial_group_titles: list[str] = []
     failed_statuses = {"error", "failed", "timeout", "not_ready"}
@@ -2898,6 +2939,7 @@ def _summarize_extract_data(
         g_status = str(g.get("status") or "").strip().lower()
         g_title = str(g.get("title") or g.get("item_key") or "未知项").strip() or "未知项"
         if g_status in failed_statuses:
+            failed_group_count += 1
             if g_title not in failed_group_titles:
                 failed_group_titles.append(g_title)
             continue
@@ -2913,7 +2955,6 @@ def _summarize_extract_data(
         if g.get("truncated") is True or g.get("has_more") is True or g_total_int > g_shown_int:
             any_group_truncated = True
 
-    failed_group_count = len(failed_group_titles)
     succeeded_group_count = max(0, total_groups - failed_group_count)
     err_titles: list[str] = []
     for e in partial_errors:

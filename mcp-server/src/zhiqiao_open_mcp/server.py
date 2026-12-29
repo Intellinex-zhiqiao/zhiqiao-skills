@@ -464,6 +464,7 @@ def _summarize_extract_data(
     total_rows = 0
     any_group_truncated = False
     total_groups = 0
+    failed_group_count = 0
     failed_group_titles: list[str] = []
     partial_group_titles: list[str] = []
     failed_statuses = {"error", "failed", "timeout", "not_ready"}
@@ -474,6 +475,7 @@ def _summarize_extract_data(
         g_status = str(g.get("status") or "").strip().lower()
         g_title = str(g.get("title") or g.get("item_key") or "未知项").strip() or "未知项"
         if g_status in failed_statuses:
+            failed_group_count += 1
             if g_title not in failed_group_titles:
                 failed_group_titles.append(g_title)
             continue
@@ -489,7 +491,6 @@ def _summarize_extract_data(
         if g.get("truncated") is True or g.get("has_more") is True or g_total_int > g_shown_int:
             any_group_truncated = True
 
-    failed_group_count = len(failed_group_titles)
     succeeded_group_count = max(0, total_groups - failed_group_count)
     err_titles: list[str] = []
     for e in partial_errors:
