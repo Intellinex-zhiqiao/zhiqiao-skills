@@ -1574,9 +1574,81 @@ def render_card_to_markdown(card: Mapping[str, Any]) -> str:
     return f"> [{title or kind or '数据卡片'}]"
 
 
+_ARTIFACT_COMBINED_RE = re.compile(
+    r"\[\[artifact:(?P<inner>[^\r\n\]]*?)\]\]|\[\[artifact:[^\r\n\]]*",
+    re.IGNORECASE,
+)
+
+
+def _transform_outside_code(text: str, transform: Any) -> str:
+    """仅对 Markdown 围栏/行内代码之外的正文执行替换，避免破坏代码示例。"""
+    if not text:
+        return text
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    plain_buf: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    def _flush_plain() -> None:
+        if not plain_buf:
+            return
+        chunk = "".join(plain_buf)
+        plain_buf.clear()
+        parts = re.split(r"(`+[^`\r\n]*?`+)", chunk)
+        for idx, part in enumerate(parts):
+            out.append(part if idx % 2 == 1 else transform(part))
+
+    for line in lines:
+        stripped = line.lstrip(" ")
+        m = re.match(r"^(`{3,}|~{3,})", stripped)
+        if m:
+            tok = m.group(1)
+            if not in_fence:
+                _flush_plain()
+                in_fence = True
+                fence_char = tok[0]
+                fence_len = len(tok)
+                out.append(line)
+                continue
+            if tok[0] == fence_char and len(tok) >= fence_len and not stripped[len(tok):].strip():
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                out.append(line)
+                continue
+        if in_fence:
+            out.append(line)
+        else:
+            plain_buf.append(line)
+    _flush_plain()
+    return "".join(out)
+
+
+def unwrap_artifact_refs(text: str) -> str:
+    """将报告正文中的 ``[[artifact:<key>|<显示名>]]`` 剥离还原为纯文本显示名，并清除截断/畸形残留。"""
+    if not isinstance(text, str) or not text or "[[artifact:" not in text.lower():
+        return text or ""
+
+    def _replace_segment(seg: str) -> str:
+        def _sub(match: re.Match[str]) -> str:
+            if not match.group(0).endswith("]]"):
+                return ""
+            inner = match.group("inner")
+            if not inner or "|" not in inner:
+                return ""
+            parts = inner.split("|")
+            return parts[-1].strip()
+
+        return _ARTIFACT_COMBINED_RE.sub(_sub, seg)
+
+    return _transform_outside_code(text, _replace_segment)
+
+
 def expand_report_cards(markdown: str, cards: list[Mapping[str, Any]] | None) -> tuple[str, int]:
-    """将报告正文中的 [[CARD:n]] 锚点替换为真实 Markdown 表格/结构化内容。"""
-    text = str(markdown or "").replace("\r\n", "\n").replace("\r", "\n")
+    """将报告正文中的 [[CARD:n]] 锚点替换为真实 Markdown 表格/结构化内容，并剥离 [[artifact:...]] 标记。"""
+    text = unwrap_artifact_refs(str(markdown or "").replace("\r\n", "\n").replace("\r", "\n"))
     if "[[CARD:" not in text:
         return text, 0
 

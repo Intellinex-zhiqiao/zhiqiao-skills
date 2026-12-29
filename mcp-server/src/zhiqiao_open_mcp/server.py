@@ -48,6 +48,7 @@ from .client import (
     slim_report_text,
     slim_strategy_detail,
     summarize_csv_file,
+    unwrap_artifact_refs,
     validate_conversation_id,
     validate_csv_export_path,
     validate_detail_level,
@@ -462,9 +463,22 @@ def _summarize_extract_data(
     shown_rows = 0
     total_rows = 0
     any_group_truncated = False
+    total_groups = 0
+    failed_group_titles: list[str] = []
+    partial_group_titles: list[str] = []
+    failed_statuses = {"error", "failed", "timeout", "not_ready"}
     for g in groups:
         if not isinstance(g, Mapping):
             continue
+        total_groups += 1
+        g_status = str(g.get("status") or "").strip().lower()
+        g_title = str(g.get("title") or g.get("item_key") or "未知项").strip() or "未知项"
+        if g_status in failed_statuses:
+            if g_title not in failed_group_titles:
+                failed_group_titles.append(g_title)
+            continue
+        if g_status == "partial" and g_title not in partial_group_titles:
+            partial_group_titles.append(g_title)
         res_list = g.get("results") if isinstance(g.get("results"), list) else []
         g_shown = g.get("returned_rows")
         g_shown_int = g_shown if isinstance(g_shown, int) and not isinstance(g_shown, bool) and g_shown >= 0 else len(res_list)
@@ -474,6 +488,21 @@ def _summarize_extract_data(
         total_rows += max(g_total_int, g_shown_int)
         if g.get("truncated") is True or g.get("has_more") is True or g_total_int > g_shown_int:
             any_group_truncated = True
+
+    failed_group_count = len(failed_group_titles)
+    succeeded_group_count = max(0, total_groups - failed_group_count)
+    err_titles: list[str] = []
+    for e in partial_errors:
+        if not isinstance(e, Mapping):
+            continue
+        et = str(e.get("title") or e.get("item_key") or "未知项").strip() or "未知项"
+        if et not in err_titles:
+            err_titles.append(et)
+    for ft in failed_group_titles:
+        if ft not in err_titles:
+            err_titles.append(ft)
+    has_incomplete_flag = data.get("has_incomplete_data") is True
+    incomplete_reason = str(data.get("incomplete_reason") or "").strip()
 
     top_total = data.get("total_rows")
     if isinstance(top_total, int) and not isinstance(top_total, bool) and top_total > total_rows:
@@ -504,15 +533,16 @@ def _summarize_extract_data(
             summary = f"无可用数据（0 行，扣 0 算力{bal_part}）{replay_part}{ref_part}{mc_part}。"
         return append_actual_date_to_summary(summary, data)
 
-    if partial_errors or mc_note:
+    if err_titles or partial_group_titles or mc_note or has_incomplete_flag or incomplete_reason:
         notes: list[str] = []
-        if partial_errors:
-            err_titles = [
-                str(e.get("title") or e.get("item_key") or "未知项")
-                for e in partial_errors
-                if isinstance(e, Mapping)
-            ]
+        if err_titles:
             notes.append(f"失败项：{'、'.join(err_titles)}")
+        if partial_group_titles:
+            extra_partial = [pt for pt in partial_group_titles if pt not in err_titles]
+            if extra_partial:
+                notes.append(f"部分缺失项：{'、'.join(extra_partial)}")
+        if incomplete_reason and not err_titles and not partial_group_titles:
+            notes.append(incomplete_reason)
         if mc_note:
             notes.append(mc_note)
         if is_paginated:
@@ -520,7 +550,13 @@ def _summarize_extract_data(
                 notes.append(f"共 {total_rows} 条，当前展示前 {shown_rows} 条，可免费调用 get_extract_detail 查看剩余 {remaining_rows} 条")
             else:
                 notes.append("存在分页截断，可免费调用 get_extract_detail 分页拉取全量")
-        summary = f"部分完成：返回 {len(groups)} 组共 {shown_rows} 行（{'；'.join(notes)}）{cost_part}{bal_part}{replay_part}{ref_part}。"
+        group_desc = (
+            f"成功 {succeeded_group_count}/{total_groups} 组共 {shown_rows} 行"
+            if failed_group_count > 0
+            else f"返回 {total_groups} 组共 {shown_rows} 行"
+        )
+        note_clause = f"（{'；'.join(notes)}）" if notes else ""
+        summary = f"部分完成：{group_desc}{note_clause}{cost_part}{bal_part}{replay_part}{ref_part}。"
         summary = append_actual_date_to_summary(summary, data)
         return f"{summary[:-1]}{unit_part}。" if (unit_part and summary.endswith("。")) else f"{summary}{unit_part}"
 
@@ -1495,7 +1531,7 @@ async def _hydrate_report_content(client: ZhiqiaoOpenClient, job: dict[str, Any]
     if "expanded_cards_count" not in enriched:
         raw_body = enriched.get("final_result") or enriched.get("markdown") or enriched.get("content") or ""
         cards = enriched.get("cards") if isinstance(enriched.get("cards"), list) else []
-        if raw_body and "[[CARD:" in str(raw_body):
+        if raw_body and ("[[CARD:" in str(raw_body) or "[[artifact:" in str(raw_body).lower()):
             expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
             enriched["final_result"] = expanded
             enriched["expanded_cards_count"] = replaced_cnt
@@ -1522,13 +1558,14 @@ async def _do_export_report(
 
     if norm_fmt == "markdown":
         if prefetched_markdown is not None:
-            md_text = prefetched_markdown
+            md_text = unwrap_artifact_refs(prefetched_markdown)
         else:
             detail_resp = await client.request("GET", spec["path"].format(report_id=safe_rid))
             detail = client._data(detail_resp)
             raw_body = detail.get("final_result") or detail.get("markdown") or detail.get("content") or ""
             cards = detail.get("cards") if isinstance(detail.get("cards"), list) else []
             md_text, _ = expand_report_cards(str(raw_body), cards)
+            md_text = unwrap_artifact_refs(md_text)
         data_bytes = md_text.encode("utf-8")
     else:
         data_bytes, _, _ = await client.request_bytes(

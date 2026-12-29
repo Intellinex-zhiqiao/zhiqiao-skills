@@ -1038,8 +1038,79 @@ def render_card_to_markdown(card: Mapping[str, Any]) -> str:
     return f"> [{title or kind or '数据卡片'}]"
 
 
+_ARTIFACT_COMBINED_RE = re.compile(
+    r"\[\[artifact:(?P<inner>[^\r\n\]]*?)\]\]|\[\[artifact:[^\r\n\]]*",
+    re.IGNORECASE,
+)
+
+
+def _transform_outside_code(text: str, transform: Any) -> str:
+    if not text:
+        return text
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    plain_buf: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    def _flush_plain() -> None:
+        if not plain_buf:
+            return
+        chunk = "".join(plain_buf)
+        plain_buf.clear()
+        parts = re.split(r"(`+[^`\r\n]*?`+)", chunk)
+        for idx, part in enumerate(parts):
+            out.append(part if idx % 2 == 1 else transform(part))
+
+    for line in lines:
+        stripped = line.lstrip(" ")
+        m = re.match(r"^(`{3,}|~{3,})", stripped)
+        if m:
+            tok = m.group(1)
+            if not in_fence:
+                _flush_plain()
+                in_fence = True
+                fence_char = tok[0]
+                fence_len = len(tok)
+                out.append(line)
+                continue
+            if tok[0] == fence_char and len(tok) >= fence_len and not stripped[len(tok):].strip():
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                out.append(line)
+                continue
+        if in_fence:
+            out.append(line)
+        else:
+            plain_buf.append(line)
+    _flush_plain()
+    return "".join(out)
+
+
+def unwrap_artifact_refs(text: str) -> str:
+    """将报告正文中的 ``[[artifact:<key>|<显示名>]]`` 剥离还原为纯文本显示名，并清除截断/畸形残留。"""
+    if not isinstance(text, str) or not text or "[[artifact:" not in text.lower():
+        return text or ""
+
+    def _replace_segment(seg: str) -> str:
+        def _sub(match: re.Match[str]) -> str:
+            if not match.group(0).endswith("]]"):
+                return ""
+            inner = match.group("inner")
+            if not inner or "|" not in inner:
+                return ""
+            parts = inner.split("|")
+            return parts[-1].strip()
+
+        return _ARTIFACT_COMBINED_RE.sub(_sub, seg)
+
+    return _transform_outside_code(text, _replace_segment)
+
+
 def expand_report_cards(markdown: str, cards: list[Mapping[str, Any]] | None) -> tuple[str, int]:
-    text = str(markdown or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = unwrap_artifact_refs(str(markdown or "").replace("\r\n", "\n").replace("\r", "\n"))
     if "[[CARD:" not in text:
         return text, 0
     card_by_key: dict[str, Mapping[str, Any]] = {}
@@ -2816,9 +2887,22 @@ def _summarize_extract_data(
     shown_rows = 0
     total_rows = 0
     any_group_truncated = False
+    total_groups = 0
+    failed_group_titles: list[str] = []
+    partial_group_titles: list[str] = []
+    failed_statuses = {"error", "failed", "timeout", "not_ready"}
     for g in groups:
         if not isinstance(g, Mapping):
             continue
+        total_groups += 1
+        g_status = str(g.get("status") or "").strip().lower()
+        g_title = str(g.get("title") or g.get("item_key") or "未知项").strip() or "未知项"
+        if g_status in failed_statuses:
+            if g_title not in failed_group_titles:
+                failed_group_titles.append(g_title)
+            continue
+        if g_status == "partial" and g_title not in partial_group_titles:
+            partial_group_titles.append(g_title)
         res_list = g.get("results") if isinstance(g.get("results"), list) else []
         g_shown = g.get("returned_rows")
         g_shown_int = g_shown if isinstance(g_shown, int) and not isinstance(g_shown, bool) and g_shown >= 0 else len(res_list)
@@ -2828,6 +2912,21 @@ def _summarize_extract_data(
         total_rows += max(g_total_int, g_shown_int)
         if g.get("truncated") is True or g.get("has_more") is True or g_total_int > g_shown_int:
             any_group_truncated = True
+
+    failed_group_count = len(failed_group_titles)
+    succeeded_group_count = max(0, total_groups - failed_group_count)
+    err_titles: list[str] = []
+    for e in partial_errors:
+        if not isinstance(e, Mapping):
+            continue
+        et = str(e.get("title") or e.get("item_key") or "未知项").strip() or "未知项"
+        if et not in err_titles:
+            err_titles.append(et)
+    for ft in failed_group_titles:
+        if ft not in err_titles:
+            err_titles.append(ft)
+    has_incomplete_flag = data.get("has_incomplete_data") is True
+    incomplete_reason = str(data.get("incomplete_reason") or "").strip()
 
     top_total = data.get("total_rows")
     if isinstance(top_total, int) and not isinstance(top_total, bool) and top_total > total_rows:
@@ -2858,11 +2957,16 @@ def _summarize_extract_data(
             summary = f"无可用数据（0 行，扣 0 算力{bal_part}）{replay_part}{ref_part}{mc_part}。"
         return append_actual_date_to_summary(summary, data)
 
-    if partial_errors or mc_note:
+    if err_titles or partial_group_titles or mc_note or has_incomplete_flag or incomplete_reason:
         notes: list[str] = []
-        if partial_errors:
-            err_titles = [str(e.get("title") or e.get("item_key") or "未知项") for e in partial_errors if isinstance(e, Mapping)]
+        if err_titles:
             notes.append(f"失败项：{'、'.join(err_titles)}")
+        if partial_group_titles:
+            extra_partial = [pt for pt in partial_group_titles if pt not in err_titles]
+            if extra_partial:
+                notes.append(f"部分缺失项：{'、'.join(extra_partial)}")
+        if incomplete_reason and not err_titles and not partial_group_titles:
+            notes.append(incomplete_reason)
         if mc_note:
             notes.append(mc_note)
         if is_paginated:
@@ -2870,7 +2974,13 @@ def _summarize_extract_data(
                 notes.append(f"共 {total_rows} 条，当前展示前 {shown_rows} 条，可免费调用 get-extract-detail 查看剩余 {remaining_rows} 条")
             else:
                 notes.append("存在分页截断，可免费调用 get-extract-detail 分页拉取全量")
-        summary = f"部分完成：返回 {len(groups)} 组共 {shown_rows} 行（{'；'.join(notes)}）{cost_part}{bal_part}{replay_part}{ref_part}。"
+        group_desc = (
+            f"成功 {succeeded_group_count}/{total_groups} 组共 {shown_rows} 行"
+            if failed_group_count > 0
+            else f"返回 {total_groups} 组共 {shown_rows} 行"
+        )
+        note_clause = f"（{'；'.join(notes)}）" if notes else ""
+        summary = f"部分完成：{group_desc}{note_clause}{cost_part}{bal_part}{replay_part}{ref_part}。"
         summary = append_actual_date_to_summary(summary, data)
         return f"{summary[:-1]}{unit_part}。" if (unit_part and summary.endswith("。")) else f"{summary}{unit_part}"
 
@@ -3844,12 +3954,13 @@ def run_cli(
             spec = EXPORT_FORMAT_SPECS[norm_fmt]
             if norm_fmt == "markdown":
                 if prefetched_markdown is not None:
-                    md_text = prefetched_markdown
+                    md_text = unwrap_artifact_refs(prefetched_markdown)
                 else:
                     detail = _unwrap_data(call("GET", spec["path"].format(report_id=safe_rid), timeout=timeout))
                     raw_body = detail.get("final_result") or detail.get("markdown") or detail.get("content") or ""
                     cards = detail.get("cards") if isinstance(detail.get("cards"), list) else []
                     md_text, _ = expand_report_cards(str(raw_body), cards)
+                    md_text = unwrap_artifact_refs(md_text)
                 data_bytes = md_text.encode("utf-8")
             else:
                 data_bytes, _, _ = call_bytes(
@@ -3913,7 +4024,7 @@ def run_cli(
             if "expanded_cards_count" not in job_out:
                 raw_body = job_out.get("final_result") or job_out.get("markdown") or job_out.get("content") or ""
                 cards = job_out.get("cards") if isinstance(job_out.get("cards"), list) else []
-                if raw_body and "[[CARD:" in str(raw_body):
+                if raw_body and ("[[CARD:" in str(raw_body) or "[[artifact:" in str(raw_body).lower()):
                     expanded, replaced_cnt = expand_report_cards(str(raw_body), cards)
                     job_out["final_result"] = expanded
                     job_out["expanded_cards_count"] = replaced_cnt
