@@ -1979,6 +1979,498 @@ def _extract_agent_screen_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+_EXTRACT_FAILED_STATUSES: frozenset[str] = frozenset({"error", "failed", "timeout", "not_ready"})
+_MAX_EXTRACT_DETAILS = 50
+_EXTRACT_DETAIL_OUTPUT_KEYS: tuple[str, ...] = (
+    "task_id",
+    "round",
+    "task_index",
+    "item_key",
+    "title",
+    "total_rows",
+    "stored_rows",
+    "preview_rows",
+    "has_more",
+    "truncated",
+    "storage_tier",
+    "has_detail",
+    "detail_omitted_reason",
+    "detail_url",
+    "export_url",
+)
+
+
+def _clean_non_empty_str(val: Any) -> str:
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, list):
+        parts = [str(x).strip() for x in val if isinstance(x, str) and x.strip()]
+        return "、".join(parts)
+    return ""
+
+
+def _clean_url_str(val: Any) -> str:
+    if not isinstance(val, str):
+        return ""
+    cleaned = val.strip()
+    return redact_secrets(cleaned) if cleaned else ""
+
+
+def _parse_row_count_metric(val: Any) -> int | None:
+    if not isinstance(val, str):
+        return None
+    s = val.strip().replace(",", "")
+    if s.endswith("行"):
+        s = s[:-1].strip()
+    if s.isdigit():
+        return int(s)
+    return None
+
+
+def _build_extract_detail_urls(
+    task_id: str,
+    round_no: int,
+    task_index: int,
+    item_key: str,
+) -> tuple[str, str]:
+    safe_tid = urllib.parse.quote(task_id, safe="")
+    ik_q = f"&item_key={urllib.parse.quote(item_key, safe='')}" if item_key else ""
+    detail_url = (
+        f"/zhiqiaoAgent/api/task/{safe_tid}/extract_detail"
+        f"?round={round_no}&task_index={task_index}{ik_q}&page=1&page_size=50"
+    )
+    export_url = (
+        f"/zhiqiaoAgent/api/task/{safe_tid}/extract_detail/export"
+        f"?format=csv&round={round_no}&task_index={task_index}{ik_q}"
+    )
+    return detail_url, export_url
+
+
+def _extract_agent_extract_details(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """从 artifacts / display_tables / execution_results 提取精简去重的 extract_detail 分页句柄（不含行数组）。"""
+    top_task_id = _clean_non_empty_str(payload.get("task_id"))
+    raw_cur_round = _to_non_negative_int_or_none(payload.get("current_round"))
+    default_round = raw_cur_round if (raw_cur_round is not None and raw_cur_round > 0) else 1
+
+    merged: dict[tuple[str, int, int, str], dict[str, Any]] = {}
+    order: list[tuple[str, int, int, str]] = []
+
+    def _record(cand: dict[str, Any]) -> None:
+        eff_tid = _clean_non_empty_str(cand.get("task_id")) or top_task_id
+        rnd = cand.get("round")
+        eff_round = rnd if isinstance(rnd, int) and not isinstance(rnd, bool) and rnd >= 0 else default_round
+        tidx = cand.get("task_index")
+        eff_tidx = tidx if isinstance(tidx, int) and not isinstance(tidx, bool) and tidx >= 0 else 0
+        eff_ik = _clean_non_empty_str(cand.get("item_key"))
+        key = (eff_tid, eff_round, eff_tidx, eff_ik)
+
+        entry = merged.get(key)
+        if entry is None:
+            if len(order) >= _MAX_EXTRACT_DETAILS * 2:
+                return
+            entry = {
+                "task_id": eff_tid,
+                "round": eff_round,
+                "task_index": eff_tidx,
+                "item_key": eff_ik,
+                "title": "",
+                "total_rows": None,
+                "stored_rows": None,
+                "preview_rows": None,
+                "has_more": None,
+                "truncated": None,
+                "storage_tier": "",
+                "has_detail": None,
+                "detail_omitted_reason": "",
+                "detail_url": "",
+                "export_url": "",
+            }
+            merged[key] = entry
+            order.append(key)
+
+        for str_key in ("title", "storage_tier", "detail_omitted_reason", "detail_url", "export_url"):
+            val = cand.get(str_key)
+            if not entry[str_key] and isinstance(val, str) and val.strip():
+                entry[str_key] = val.strip()
+        for int_key in ("total_rows", "stored_rows", "preview_rows"):
+            val = cand.get(int_key)
+            if entry[int_key] is None and isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                entry[int_key] = val
+        for bool_key in ("has_more", "truncated"):
+            val = cand.get(bool_key)
+            if isinstance(val, bool):
+                if entry[bool_key] is None or (entry[bool_key] is False and val is True):
+                    entry[bool_key] = val
+        hd = cand.get("has_detail")
+        if isinstance(hd, bool):
+            if entry["has_detail"] is None:
+                entry["has_detail"] = hd
+
+    def _from_meta(
+        meta: Mapping[str, Any],
+        *,
+        task_id: str,
+        round_no: int | None,
+        task_index: int | None,
+        fallback_title: str = "",
+        preview_rows_fallback: int | None = None,
+    ) -> None:
+        status = str(meta.get("status") or "").strip().lower()
+        explicit_hd = meta.get("has_detail") if isinstance(meta.get("has_detail"), bool) else None
+        if status in _EXTRACT_FAILED_STATUSES and explicit_hd is not True:
+            return
+        total_rows = _to_non_negative_int_or_none(meta.get("total_rows"))
+        if total_rows is None:
+            total_rows = _to_non_negative_int_or_none(meta.get("row_total"))
+        stored_rows = _to_non_negative_int_or_none(meta.get("stored_rows"))
+        preview_rows = _to_non_negative_int_or_none(meta.get("preview_rows"))
+        if preview_rows is None:
+            preview_rows = _to_non_negative_int_or_none(meta.get("returned_rows"))
+        if preview_rows is None and preview_rows_fallback is not None:
+            preview_rows = preview_rows_fallback
+        trunc = meta.get("truncated") if isinstance(meta.get("truncated"), bool) else None
+        trunc_store = meta.get("truncated_for_store") if isinstance(meta.get("truncated_for_store"), bool) else None
+        eff_trunc: bool | None = True if (trunc is True or trunc_store is True) else (False if (trunc is False or trunc_store is False) else None)
+        explicit_hm = meta.get("has_more") if isinstance(meta.get("has_more"), bool) else None
+        storage_tier = _clean_non_empty_str(meta.get("storage_tier"))
+        omitted_reason = _clean_non_empty_str(meta.get("detail_omitted_reason"))
+        detail_url = _clean_url_str(meta.get("detail_url"))
+        export_url = _clean_url_str(meta.get("export_url"))
+        eff_hd = explicit_hd
+        if eff_hd is None:
+            if stored_rows is not None:
+                eff_hd = stored_rows > 0
+            elif detail_url or export_url:
+                eff_hd = True
+            elif omitted_reason or storage_tier == "omitted_too_large":
+                eff_hd = False
+        _record({
+            "task_id": task_id,
+            "round": round_no,
+            "task_index": task_index,
+            "item_key": _clean_non_empty_str(meta.get("item_key")),
+            "title": _clean_non_empty_str(meta.get("title") or meta.get("label") or meta.get("name")) or fallback_title,
+            "total_rows": total_rows,
+            "stored_rows": stored_rows,
+            "preview_rows": preview_rows,
+            "has_more": explicit_hm,
+            "truncated": eff_trunc,
+            "storage_tier": storage_tier,
+            "has_detail": eff_hd,
+            "detail_omitted_reason": omitted_reason,
+            "detail_url": detail_url,
+            "export_url": export_url,
+        })
+
+    def _consume_display_tables(tables: Any, *, default_rnd: int, default_idx: int | None) -> None:
+        if not isinstance(tables, list):
+            return
+        for tbl in tables:
+            if not isinstance(tbl, Mapping):
+                continue
+            dc = tbl.get("drilldown_context") if isinstance(tbl.get("drilldown_context"), Mapping) else {}
+            item_meta = tbl.get("item_meta") if isinstance(tbl.get("item_meta"), Mapping) else None
+            row_meta = tbl.get("row_meta") if isinstance(tbl.get("row_meta"), list) else None
+            is_extract_table = (
+                bool(dc)
+                or item_meta is not None
+                or row_meta is not None
+                or tbl.get("route_key") == "extract_detail"
+                or tbl.get("kind") == "extract_detail"
+            )
+            if not is_extract_table:
+                continue
+            tbl_tid = _clean_non_empty_str(dc.get("task_id") or tbl.get("task_id")) or top_task_id
+            tbl_rnd = _to_non_negative_int_or_none(dc.get("round"))
+            if tbl_rnd is None:
+                tbl_rnd = _to_non_negative_int_or_none(dc.get("round_no"))
+            if tbl_rnd is None:
+                tbl_rnd = default_rnd
+            tbl_idx = _to_non_negative_int_or_none(dc.get("task_index"))
+            if tbl_idx is None:
+                tbl_idx = default_idx if default_idx is not None else 0
+            tbl_title = _clean_non_empty_str(tbl.get("title"))
+
+            if item_meta is not None:
+                rows_obj = tbl.get("rows")
+                preview_fb = len(rows_obj) if isinstance(rows_obj, list) else None
+                _from_meta(
+                    item_meta,
+                    task_id=tbl_tid,
+                    round_no=tbl_rnd,
+                    task_index=tbl_idx,
+                    fallback_title=tbl_title,
+                    preview_rows_fallback=preview_fb,
+                )
+            elif row_meta is not None:
+                for rm in row_meta:
+                    if not isinstance(rm, Mapping):
+                        continue
+                    _from_meta(
+                        rm,
+                        task_id=tbl_tid,
+                        round_no=tbl_rnd,
+                        task_index=tbl_idx,
+                        fallback_title=tbl_title,
+                        preview_rows_fallback=0,
+                    )
+            else:
+                _from_meta(
+                    tbl,
+                    task_id=tbl_tid,
+                    round_no=tbl_rnd,
+                    task_index=tbl_idx,
+                    fallback_title=tbl_title,
+                )
+
+    def _has_extract_url(obj: Any) -> bool:
+        if not isinstance(obj, Mapping):
+            return False
+        for k in ("detail_url", "export_url"):
+            v = obj.get(k)
+            if isinstance(v, str) and "/extract_detail" in v:
+                return True
+        return False
+
+    def _consume_exec_api_results(exec_results: Any, *, default_rnd: int) -> None:
+        if not isinstance(exec_results, list):
+            return
+        for ex_idx, ex_item in enumerate(exec_results):
+            if not isinstance(ex_item, Mapping):
+                continue
+            exec_skill = _clean_non_empty_str(ex_item.get("skill") or ex_item.get("skill_name"))
+            api_results = ex_item.get("api_results")
+            if not isinstance(api_results, list):
+                continue
+            for api_item in api_results:
+                if not isinstance(api_item, Mapping) or api_item.get("success") is False:
+                    continue
+                api_skill = _clean_non_empty_str(api_item.get("skill_name")) or exec_skill
+                api_data = api_item.get("data")
+                if not isinstance(api_data, Mapping):
+                    continue
+                api_tid = _clean_non_empty_str(api_data.get("task_id") or api_data.get("extract_id")) or top_task_id
+                groups = api_data.get("groups")
+                is_extract_skill = api_skill == "data-extract"
+                if isinstance(groups, list):
+                    for grp in groups:
+                        if not isinstance(grp, Mapping):
+                            continue
+                        if not is_extract_skill and not _has_extract_url(grp):
+                            continue
+                        g_results = grp.get("results")
+                        is_raw_group = isinstance(g_results, list) and any(
+                            isinstance(r, Mapping)
+                            and (
+                                ("data" in r and isinstance(r.get("data"), list))
+                                or "row_total" in r
+                                or "req_id" in r
+                                or "parts" in r
+                            )
+                            for r in g_results
+                        )
+                        if is_raw_group:
+                            for res in g_results:
+                                if not isinstance(res, Mapping):
+                                    continue
+                                raw_data_list = res.get("data")
+                                total_fb = (
+                                    _to_non_negative_int_or_none(res.get("row_total"))
+                                    if res.get("row_total") is not None
+                                    else _to_non_negative_int_or_none(res.get("total_rows"))
+                                )
+                                if total_fb is None and isinstance(raw_data_list, list):
+                                    total_fb = len(raw_data_list)
+                                enriched_res = dict(res)
+                                if total_fb is not None and enriched_res.get("total_rows") is None:
+                                    enriched_res["total_rows"] = total_fb
+                                _from_meta(
+                                    enriched_res,
+                                    task_id=api_tid,
+                                    round_no=default_rnd,
+                                    task_index=ex_idx,
+                                    fallback_title=_clean_non_empty_str(grp.get("title")),
+                                )
+                        else:
+                            preview_fb = len(g_results) if isinstance(g_results, list) else None
+                            _from_meta(
+                                grp,
+                                task_id=api_tid,
+                                round_no=default_rnd,
+                                task_index=ex_idx,
+                                preview_rows_fallback=preview_fb,
+                            )
+                elif (is_extract_skill or _has_extract_url(api_data)) and (
+                    api_data.get("item_key") or _has_extract_url(api_data)
+                ):
+                    _from_meta(
+                        api_data,
+                        task_id=api_tid,
+                        round_no=default_rnd,
+                        task_index=ex_idx,
+                    )
+
+    _consume_display_tables(payload.get("display_tables"), default_rnd=default_round, default_idx=0)
+    exec_sources: list[tuple[int, Any]] = [(default_round, payload.get("execution_results"))]
+    plan_rounds = payload.get("plan_rounds")
+    if isinstance(plan_rounds, list):
+        for r_idx in range(len(plan_rounds) - 1, -1, -1):
+            rnd = plan_rounds[r_idx]
+            if not isinstance(rnd, Mapping):
+                continue
+            r_no = _to_non_negative_int_or_none(rnd.get("round"))
+            eff_r = r_no if (r_no is not None and r_no > 0) else (r_idx + 1)
+            exec_sources.append((eff_r, rnd.get("execution_results")))
+
+    for eff_r, ex_list in exec_sources:
+        if not isinstance(ex_list, list):
+            continue
+        for ex_idx, ex_item in enumerate(ex_list):
+            if isinstance(ex_item, Mapping):
+                _consume_display_tables(ex_item.get("display_tables"), default_rnd=eff_r, default_idx=ex_idx)
+
+    for eff_r, ex_list in exec_sources:
+        _consume_exec_api_results(ex_list, default_rnd=eff_r)
+
+    raw_artifacts = payload.get("artifacts")
+    if isinstance(raw_artifacts, list):
+        for art in raw_artifacts:
+            if not isinstance(art, Mapping):
+                continue
+            route_key = _clean_non_empty_str(art.get("route_key"))
+            kind = _clean_non_empty_str(art.get("kind"))
+            if route_key != "extract_detail" and kind != "extract_detail":
+                continue
+            status = str(art.get("status") or "").strip().lower()
+            if status in _EXTRACT_FAILED_STATUSES:
+                continue
+            rp = art.get("route_params") if isinstance(art.get("route_params"), Mapping) else {}
+            art_tid = _clean_non_empty_str(rp.get("task_id") or art.get("task_id")) or top_task_id
+            art_rnd = _to_non_negative_int_or_none(rp.get("round"))
+            if art_rnd is None:
+                art_rnd = _to_non_negative_int_or_none(rp.get("round_no"))
+            if art_rnd is None:
+                art_rnd = default_round
+            art_idx = _to_non_negative_int_or_none(rp.get("task_index"))
+            if art_idx is None:
+                art_idx = 0
+            art_ik = _clean_non_empty_str(art.get("item_key") or rp.get("item_key"))
+            total_rows = _to_non_negative_int_or_none(art.get("total_rows"))
+            if total_rows is None:
+                total_rows = _to_non_negative_int_or_none(art.get("row_total"))
+            if total_rows is None:
+                total_rows = _parse_row_count_metric(art.get("primary_metric"))
+            stored_rows = _to_non_negative_int_or_none(art.get("stored_rows"))
+            preview_rows = _to_non_negative_int_or_none(art.get("preview_rows"))
+            if preview_rows is None:
+                preview_rows = _to_non_negative_int_or_none(art.get("returned_rows"))
+            detail_url = _clean_url_str(art.get("detail_url"))
+            export_url = _clean_url_str(art.get("export_url"))
+            omitted_reason = _clean_non_empty_str(art.get("detail_omitted_reason"))
+            explicit_hd = art.get("has_detail") if isinstance(art.get("has_detail"), bool) else None
+            if explicit_hd is None:
+                if stored_rows is not None:
+                    explicit_hd = stored_rows > 0
+                elif detail_url or export_url:
+                    explicit_hd = True
+                elif status == "ready" and route_key == "extract_detail" and art.get("jumpable") is not False:
+                    explicit_hd = True
+                elif omitted_reason:
+                    explicit_hd = False
+            trunc_raw = art.get("truncated") if isinstance(art.get("truncated"), bool) else art.get("truncated_for_store")
+            _record({
+                "task_id": art_tid,
+                "round": art_rnd,
+                "task_index": art_idx,
+                "item_key": art_ik,
+                "title": _clean_non_empty_str(art.get("title") or art.get("label")),
+                "total_rows": total_rows,
+                "stored_rows": stored_rows,
+                "preview_rows": preview_rows,
+                "has_more": art.get("has_more") if isinstance(art.get("has_more"), bool) else None,
+                "truncated": trunc_raw if isinstance(trunc_raw, bool) else None,
+                "storage_tier": _clean_non_empty_str(art.get("storage_tier")),
+                "has_detail": explicit_hd,
+                "detail_omitted_reason": omitted_reason,
+                "detail_url": detail_url,
+                "export_url": export_url,
+            })
+
+    specific_slots = {(k[0], k[1], k[2]) for k in order if k[3] != ""}
+    out: list[dict[str, Any]] = []
+    for key in order:
+        if key[3] == "" and (key[0], key[1], key[2]) in specific_slots:
+            continue
+        item = merged[key]
+        total_rows = item["total_rows"]
+        stored_rows = item["stored_rows"]
+        preview_rows = item["preview_rows"]
+        has_detail = item["has_detail"]
+        omitted_reason = item["detail_omitted_reason"]
+
+        if (
+            (has_detail is False or total_rows == 0)
+            and (total_rows is None or total_rows == 0)
+            and not stored_rows
+            and not omitted_reason
+            and not item["detail_url"]
+            and not item["export_url"]
+        ):
+            continue
+
+        truncated = bool(item["truncated"]) or item["storage_tier"] == "truncated" or (
+            total_rows is not None and stored_rows is not None and 0 < stored_rows < total_rows
+        )
+        has_more: bool | None = item["has_more"]
+        if has_detail is False or stored_rows == 0:
+            has_more = False
+        elif has_more is None and total_rows is not None and preview_rows is not None:
+            has_more = total_rows > preview_rows
+
+        detail_url = item["detail_url"]
+        export_url = item["export_url"]
+        can_synthesize = (
+            bool(item["task_id"])
+            and has_detail is not False
+            and stored_rows != 0
+        )
+        if can_synthesize and (not detail_url or not export_url):
+            synth_detail, synth_export = _build_extract_detail_urls(
+                item["task_id"], item["round"], item["task_index"], item["item_key"]
+            )
+            if not detail_url:
+                detail_url = synth_detail
+            if not export_url:
+                export_url = synth_export
+
+        normalized: dict[str, Any] = {
+            "task_id": item["task_id"],
+            "round": item["round"],
+            "task_index": item["task_index"],
+            "item_key": item["item_key"],
+            "title": item["title"],
+            "total_rows": total_rows,
+            "stored_rows": stored_rows,
+            "preview_rows": preview_rows,
+            "has_more": has_more,
+            "truncated": truncated,
+            "storage_tier": item["storage_tier"],
+            "has_detail": has_detail,
+            "detail_omitted_reason": omitted_reason,
+            "detail_url": detail_url,
+            "export_url": export_url,
+        }
+        cleaned = {
+            k: normalized[k]
+            for k in _EXTRACT_DETAIL_OUTPUT_KEYS
+            if normalized[k] is not None and normalized[k] != ""
+        }
+        out.append(cleaned)
+        if len(out) >= _MAX_EXTRACT_DETAILS:
+            break
+    return out
+
+
 def project_agent_task_payload(
     data: Mapping[str, Any],
     *,
@@ -2021,6 +2513,10 @@ def project_agent_task_payload(
         for key in ("picks", "pick_count", "id701"):
             if key in screen_fields:
                 out[key] = screen_fields[key]
+
+        extract_details = _extract_agent_extract_details(source)
+        if extract_details:
+            out["extract_details"] = extract_details
     return out
 
 
@@ -3065,12 +3561,40 @@ def _summarize_extract_data(
     mc_info = extract_missing_codes_info(data)
     mc_note = format_missing_codes_note(mc_info) if mc_info else ""
 
+    top_status = str(data.get("status") or meta.get("status") or "").strip().lower()
+    raw_http_status = data.get("http_status") if data.get("http_status") is not None else data.get("status_code")
+    if raw_http_status is None:
+        raw_http_status = meta.get("http_status") if meta.get("http_status") is not None else meta.get("status_code")
+    is_http_err = (
+        isinstance(raw_http_status, int)
+        and not isinstance(raw_http_status, bool)
+        and raw_http_status >= 400
+    )
+    raw_code = data.get("code")
+    is_code_err = (
+        isinstance(raw_code, int)
+        and not isinstance(raw_code, bool)
+        and raw_code >= 400
+    )
+    is_error_empty = (
+        top_status in (failed_statuses | {"unsupported"})
+        or is_http_err
+        or is_code_err
+        or failed_group_count > 0
+        or bool(err_titles)
+        or bool(data.get("error"))
+        or bool(data.get("error_message"))
+    )
+
     if shown_rows == 0 and total_rows == 0:
+        effective_ref = "" if is_error_empty else ref_part
         mc_part = f"；{mc_note}" if mc_note else ""
         if cost is not None and cost > 0:
-            summary = f"无可用数据（0 行），本次实扣 {cost} 算力{bal_part}{replay_part}{ref_part}{mc_part}。"
+            summary = f"无可用数据（0 行），本次实扣 {cost} 算力{bal_part}{replay_part}{effective_ref}{mc_part}。"
         else:
-            summary = f"无可用数据（0 行，扣 0 算力{bal_part}）{replay_part}{ref_part}{mc_part}。"
+            summary = f"无可用数据（0 行，扣 0 算力{bal_part}）{replay_part}{effective_ref}{mc_part}。"
+        if is_error_empty:
+            return summary
         return append_actual_date_to_summary(summary, data)
 
     if err_titles or partial_group_titles or mc_note or has_incomplete_flag or incomplete_reason:
@@ -3121,12 +3645,95 @@ def _summarize_extract_data(
     return f"{summary[:-1]}{unit_part}。" if (unit_part and summary.endswith("。")) else f"{summary}{unit_part}"
 
 
+def _extract_detail_needs_full_read(item: Mapping[str, Any]) -> bool:
+    if item.get("has_detail") is False or item.get("stored_rows") == 0:
+        return False
+    total = item.get("total_rows")
+    preview = item.get("preview_rows")
+    total_int = total if isinstance(total, int) and not isinstance(total, bool) else None
+    preview_int = preview if isinstance(preview, int) and not isinstance(preview, bool) else 0
+    return (
+        item.get("has_more") is True
+        or item.get("truncated") is True
+        or (total_int is not None and (total_int > preview_int or total_int > 30))
+    )
+
+
+def _format_extract_details_guidance(
+    extract_details: Any,
+    *,
+    default_task_id: str = "",
+) -> str:
+    if not isinstance(extract_details, list) or not extract_details:
+        return ""
+    valid_items = [it for it in extract_details if isinstance(it, Mapping)]
+    if not valid_items:
+        return ""
+    descs: list[str] = []
+    for it in valid_items[:3]:
+        label = str(it.get("title") or it.get("item_key") or "提取数据表").strip() or "提取数据表"
+        total = it.get("total_rows")
+        preview = it.get("preview_rows")
+        total_ok = isinstance(total, int) and not isinstance(total, bool)
+        preview_ok = isinstance(preview, int) and not isinstance(preview, bool)
+        if total_ok and preview_ok and total > preview:
+            descs.append(f"{label}（共 {total} 行，当前预览 {preview} 行）")
+        elif total_ok:
+            descs.append(f"{label}（共 {total} 行）")
+        else:
+            descs.append(label)
+    items_desc = "、".join(descs) + (f" 等共 {len(valid_items)} 份" if len(valid_items) > 3 else "")
+
+    readable = [it for it in valid_items if it.get("has_detail") is not False and it.get("stored_rows") != 0]
+    if not readable:
+        reason = next(
+            (str(it.get("detail_omitted_reason") or "").strip() for it in valid_items if str(it.get("detail_omitted_reason") or "").strip()),
+            "明细未缓存，无法分页回读",
+        )
+        return f"附 {len(valid_items)} 份明细表元数据（{items_desc}；{reason}）。"
+
+    target = next((it for it in readable if _extract_detail_needs_full_read(it)), readable[0])
+    needs_full = any(_extract_detail_needs_full_read(it) for it in readable)
+    tid = str(target.get("task_id") or default_task_id or "").strip()
+    ik = str(target.get("item_key") or "").strip()
+    rnd = target.get("round")
+    tidx = target.get("task_index")
+    if tid:
+        call_args = [f"--task-id {tid}"]
+        if isinstance(rnd, int) and not isinstance(rnd, bool) and rnd != 1:
+            call_args.append(f"--round {rnd}")
+        if isinstance(tidx, int) and not isinstance(tidx, bool) and tidx != 0:
+            call_args.append(f"--task-index {tidx}")
+        if ik:
+            call_args.append(f"--item-key {ik}")
+        arg_str = " ".join(call_args)
+        detail_call = f"get-extract-detail {arg_str} --page 1 --page-size 50"
+        export_call = f"export-extract-csv {arg_str}"
+    else:
+        detail_call = "get-extract-detail"
+        export_call = "export-extract-csv"
+
+    omitted_cnt = len(valid_items) - len(readable)
+    count_label = (
+        f"附 {len(readable)} 份可回读结构化明细表（另有 {omitted_cnt} 份未缓存；{items_desc}）"
+        if omitted_cnt > 0
+        else f"附 {len(valid_items)} 份结构化明细表（{items_desc}）"
+    )
+    action_tail = (
+        f"可免费调用 {detail_call} 或 {export_call} 读取全量（最高 10,000 行）。"
+        if needs_full
+        else f"可免费调用 {detail_call} 或 {export_call} 读取或导出 CSV（最高 10,000 行）。"
+    )
+    return f"{count_label}，{action_tail}"
+
+
 def _summarize_report(
     data: Mapping[str, Any],
     billing: Mapping[str, Any],
     *,
     export_info: Mapping[str, Any] | None = None,
     is_status_query: bool = False,
+    extract_details: list[dict[str, Any]] | None = None,
 ) -> str:
     status = str(data.get("status") or "").strip().lower()
     task_id = str(data.get("task_id") or "").strip()
@@ -3175,7 +3782,8 @@ def _summarize_report(
         outcome = "AI 投研分析报告已保存"
     else:
         outcome = "AI 投研分析报告已生成"
-    return f"{prefix}：{outcome}{ref_str}{cost_str}{replay_part}{export_str}。"
+    detail_suffix = _format_extract_details_guidance(extract_details, default_task_id=task_id)
+    return f"{prefix}：{outcome}{ref_str}{cost_str}{replay_part}{export_str}。{detail_suffix}"
 
 
 def _format_metric_value(val: Any) -> str:
@@ -4135,6 +4743,8 @@ def run_cli(
                                 job_out["cards_inlined"] = False
                         if isinstance(detail.get("quota_consumed"), Mapping) and not job_out.get("quota_consumed"):
                             job_out["quota_consumed"] = dict(detail["quota_consumed"])
+                        if isinstance(detail.get("artifacts"), list) and not job_out.get("artifacts"):
+                            job_out["artifacts"] = detail["artifacts"]
                     except Exception:
                         pass
             if "expanded_cards_count" not in job_out:
@@ -4773,7 +5383,12 @@ def run_cli(
                     include_full_text=args.include_full_text,
                     is_terminal_success=True,
                 )
-                status_summary = _summarize_report(hydrated, billing, is_status_query=True)
+                status_summary = _summarize_report(
+                    hydrated,
+                    billing,
+                    is_status_query=True,
+                    extract_details=projected.get("extract_details"),
+                )
                 out_st: dict[str, Any] = {
                     "status_summary": status_summary,
                     "billing_summary": billing,
@@ -4877,7 +5492,6 @@ def run_cli(
                             export_info = do_export(report_id, args.export_format, args.output_path, prefetched_markdown=prefetched_md)
                             job["export"] = export_info
 
-                        status_summary = _summarize_report(job, billing, export_info=export_info)
                         job["conversation_id"] = active_conv_id
                         projected_job = project_agent_task_payload(
                             job,
@@ -4886,6 +5500,12 @@ def run_cli(
                             is_terminal_success=True,
                         )
                         projected_job["conversation_id"] = active_conv_id
+                        status_summary = _summarize_report(
+                            job,
+                            billing,
+                            export_info=export_info,
+                            extract_details=projected_job.get("extract_details"),
+                        )
                         out_res: dict[str, Any] = {
                             "status_summary": status_summary,
                             "billing_summary": billing,

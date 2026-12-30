@@ -526,12 +526,40 @@ def _summarize_extract_data(
     mc_info = extract_missing_codes_info(data)
     mc_note = format_missing_codes_note(mc_info) if mc_info else ""
 
+    top_status = str(data.get("status") or meta.get("status") or "").strip().lower()
+    raw_http_status = data.get("http_status") if data.get("http_status") is not None else data.get("status_code")
+    if raw_http_status is None:
+        raw_http_status = meta.get("http_status") if meta.get("http_status") is not None else meta.get("status_code")
+    is_http_err = (
+        isinstance(raw_http_status, int)
+        and not isinstance(raw_http_status, bool)
+        and raw_http_status >= 400
+    )
+    raw_code = data.get("code")
+    is_code_err = (
+        isinstance(raw_code, int)
+        and not isinstance(raw_code, bool)
+        and raw_code >= 400
+    )
+    is_error_empty = (
+        top_status in (failed_statuses | {"unsupported"})
+        or is_http_err
+        or is_code_err
+        or failed_group_count > 0
+        or bool(err_titles)
+        or bool(data.get("error"))
+        or bool(data.get("error_message"))
+    )
+
     if shown_rows == 0 and total_rows == 0:
+        effective_ref = "" if is_error_empty else ref_part
         mc_part = f"；{mc_note}" if mc_note else ""
         if cost is not None and cost > 0:
-            summary = f"无可用数据（0 行），本次实扣 {cost} 算力{bal_part}{replay_part}{ref_part}{mc_part}。"
+            summary = f"无可用数据（0 行），本次实扣 {cost} 算力{bal_part}{replay_part}{effective_ref}{mc_part}。"
         else:
-            summary = f"无可用数据（0 行，扣 0 算力{bal_part}）{replay_part}{ref_part}{mc_part}。"
+            summary = f"无可用数据（0 行，扣 0 算力{bal_part}）{replay_part}{effective_ref}{mc_part}。"
+        if is_error_empty:
+            return summary
         return append_actual_date_to_summary(summary, data)
 
     if err_titles or partial_group_titles or mc_note or has_incomplete_flag or incomplete_reason:
@@ -582,12 +610,95 @@ def _summarize_extract_data(
     return f"{summary[:-1]}{unit_part}。" if (unit_part and summary.endswith("。")) else f"{summary}{unit_part}"
 
 
+def _extract_detail_needs_full_read(item: Mapping[str, Any]) -> bool:
+    if item.get("has_detail") is False or item.get("stored_rows") == 0:
+        return False
+    total = item.get("total_rows")
+    preview = item.get("preview_rows")
+    total_int = total if isinstance(total, int) and not isinstance(total, bool) else None
+    preview_int = preview if isinstance(preview, int) and not isinstance(preview, bool) else 0
+    return (
+        item.get("has_more") is True
+        or item.get("truncated") is True
+        or (total_int is not None and (total_int > preview_int or total_int > 30))
+    )
+
+
+def _format_extract_details_guidance(
+    extract_details: Any,
+    *,
+    default_task_id: str = "",
+) -> str:
+    if not isinstance(extract_details, list) or not extract_details:
+        return ""
+    valid_items = [it for it in extract_details if isinstance(it, Mapping)]
+    if not valid_items:
+        return ""
+    descs: list[str] = []
+    for it in valid_items[:3]:
+        label = str(it.get("title") or it.get("item_key") or "提取数据表").strip() or "提取数据表"
+        total = it.get("total_rows")
+        preview = it.get("preview_rows")
+        total_ok = isinstance(total, int) and not isinstance(total, bool)
+        preview_ok = isinstance(preview, int) and not isinstance(preview, bool)
+        if total_ok and preview_ok and total > preview:
+            descs.append(f"{label}（共 {total} 行，当前预览 {preview} 行）")
+        elif total_ok:
+            descs.append(f"{label}（共 {total} 行）")
+        else:
+            descs.append(label)
+    items_desc = "、".join(descs) + (f" 等共 {len(valid_items)} 份" if len(valid_items) > 3 else "")
+
+    readable = [it for it in valid_items if it.get("has_detail") is not False and it.get("stored_rows") != 0]
+    if not readable:
+        reason = next(
+            (str(it.get("detail_omitted_reason") or "").strip() for it in valid_items if str(it.get("detail_omitted_reason") or "").strip()),
+            "明细未缓存，无法分页回读",
+        )
+        return f"附 {len(valid_items)} 份明细表元数据（{items_desc}；{reason}）。"
+
+    target = next((it for it in readable if _extract_detail_needs_full_read(it)), readable[0])
+    needs_full = any(_extract_detail_needs_full_read(it) for it in readable)
+    tid = str(target.get("task_id") or default_task_id or "").strip()
+    ik = str(target.get("item_key") or "").strip()
+    rnd = target.get("round")
+    tidx = target.get("task_index")
+    if tid:
+        call_args = [f'task_id="{tid}"']
+        if isinstance(rnd, int) and not isinstance(rnd, bool) and rnd != 1:
+            call_args.append(f"round={rnd}")
+        if isinstance(tidx, int) and not isinstance(tidx, bool) and tidx != 0:
+            call_args.append(f"task_index={tidx}")
+        if ik:
+            call_args.append(f'item_key="{ik}"')
+        arg_str = ", ".join(call_args)
+        detail_call = f"get_extract_detail({arg_str}, page=1, page_size=50)"
+        export_call = f"export_extract_csv({arg_str})"
+    else:
+        detail_call = "get_extract_detail"
+        export_call = "export_extract_csv"
+
+    omitted_cnt = len(valid_items) - len(readable)
+    count_label = (
+        f"附 {len(readable)} 份可回读结构化明细表（另有 {omitted_cnt} 份未缓存；{items_desc}）"
+        if omitted_cnt > 0
+        else f"附 {len(valid_items)} 份结构化明细表（{items_desc}）"
+    )
+    action_tail = (
+        f"可免费调用 {detail_call} 或 {export_call} 读取全量（最高 10,000 行）。"
+        if needs_full
+        else f"可免费调用 {detail_call} 或 {export_call} 读取或导出 CSV（最高 10,000 行）。"
+    )
+    return f"{count_label}，{action_tail}"
+
+
 def _summarize_report(
     data: Mapping[str, Any],
     billing: Mapping[str, Any],
     *,
     export_info: Mapping[str, Any] | None = None,
     is_status_query: bool = False,
+    extract_details: list[dict[str, Any]] | None = None,
 ) -> str:
     status = str(data.get("status") or "").strip().lower()
     task_id = str(data.get("task_id") or "").strip()
@@ -637,7 +748,8 @@ def _summarize_report(
         outcome = "AI 投研分析报告已保存"
     else:
         outcome = "AI 投研分析报告已生成"
-    return f"{prefix}：{outcome}{ref_str}{cost_str}{replay_part}{export_str}。"
+    detail_suffix = _format_extract_details_guidance(extract_details, default_task_id=task_id)
+    return f"{prefix}：{outcome}{ref_str}{cost_str}{replay_part}{export_str}。{detail_suffix}"
 
 
 def _summarize_backtest_detail(task_id: str, data: Mapping[str, Any]) -> str:
@@ -1526,6 +1638,8 @@ async def _hydrate_report_content(client: ZhiqiaoOpenClient, job: dict[str, Any]
                         enriched["cards_inlined"] = False
                 if isinstance(detail.get("quota_consumed"), Mapping) and not enriched.get("quota_consumed"):
                     enriched["quota_consumed"] = dict(detail["quota_consumed"])
+                if isinstance(detail.get("artifacts"), list) and not enriched.get("artifacts"):
+                    enriched["artifacts"] = detail["artifacts"]
             except Exception:
                 pass
 
@@ -1671,7 +1785,12 @@ async def get_agent_task_status(
             include_full_text=include_full_text,
             is_terminal_success=True,
         )
-        status_summary = _summarize_report(enriched, billing, is_status_query=True)
+        status_summary = _summarize_report(
+            enriched,
+            billing,
+            is_status_query=True,
+            extract_details=projected.get("extract_details"),
+        )
         result: dict[str, Any] = {
             "status_summary": status_summary,
             "billing_summary": billing,
@@ -1915,13 +2034,18 @@ async def ask_zhiqiao_agent(
         enriched["export"] = export_info
 
     await _safe_report_progress(ctx, 100.0, 100.0, "智桥金融投研智能体任务已完成")
-    status_summary = _summarize_report(enriched, billing, export_info=export_info)
     enriched["conversation_id"] = active_conv_id
     projected = project_agent_task_payload(
         enriched,
         include_full_text=include_full_text,
         exported_file=str(export_info["output_path"]) if export_info else None,
         is_terminal_success=True,
+    )
+    status_summary = _summarize_report(
+        enriched,
+        billing,
+        export_info=export_info,
+        extract_details=projected.get("extract_details"),
     )
     out_done: dict[str, Any] = {
         "status_summary": status_summary,
