@@ -1315,15 +1315,18 @@ def test_generate_conversation_id_and_build_execution_summary() -> None:
     assert re.fullmatch(r"conv_[0-9a-f]{16}", cid)
     assert cid != generate_conversation_id()
 
-    # 真实字段完整提取（对外字段名不含内部架构词）
+    # 真实字段完整提取（对外字段名不含内部架构词；has_incomplete_data 与 has_failed_required 独立提取）
     rich = build_execution_summary(
         {
             "status": "partial",
             "report_id": "rpt_sum_1",
+            "has_incomplete_data": True,
+            "incomplete_reason": "缺少最新季报现金流明细",
             "planner_output": {"intent": "stock_diagnosis", "intent_chinese_name": "个股财务体检"},
             "review_artifact": {
                 "limitations": ["缺少最新季报现金流明细"],
                 "has_failed_required": True,
+                "has_incomplete_data": True,
             },
             "quota_consumed": {"amount": 0, "skipped": True, "msg": "早退未扣费"},
         }
@@ -1333,6 +1336,8 @@ def test_generate_conversation_id_and_build_execution_summary() -> None:
     assert rich["exportable_report_id"] == "rpt_sum_1"
     assert rich["limitations"] == ["缺少最新季报现金流明细"]
     assert rich["has_incomplete_data"] is True
+    assert rich["incomplete_reason"] == "缺少最新季报现金流明细"
+    assert rich["has_failed_required"] is True
     assert rich["zero_quota_early_exit"] is True
     assert rich.get("quota_note")
     assert all("planner" not in k.lower() for k in rich)
@@ -1349,7 +1354,104 @@ def test_generate_conversation_id_and_build_execution_summary() -> None:
     assert "exportable_report_id" not in minimal
     assert "limitations" not in minimal
     assert "has_incomplete_data" not in minimal
+    assert "incomplete_reason" not in minimal
+    assert "has_failed_required" not in minimal
     assert "zero_quota_early_exit" not in minimal
+
+    # 1) 仅 has_failed_required=True 时绝不误写 has_incomplete_data
+    failed_only = build_execution_summary(
+        {"status": "partial", "review_artifact": {"has_failed_required": True}}
+    )
+    assert failed_only["has_failed_required"] is True
+    assert "has_incomplete_data" not in failed_only
+    assert "incomplete_reason" not in failed_only
+
+    # 2) has_failed_required=True 与 has_incomplete_data=False 独立不混淆（且不输出 incomplete_reason）
+    independent_a = build_execution_summary(
+        {
+            "status": "partial",
+            "has_incomplete_data": False,
+            "incomplete_reason": "不应输出",
+            "review_artifact": {"has_failed_required": True, "has_incomplete_data": False},
+        }
+    )
+    assert independent_a["has_failed_required"] is True
+    assert independent_a["has_incomplete_data"] is False
+    assert "incomplete_reason" not in independent_a
+
+    # 3) has_failed_required=False 与 has_incomplete_data=True 独立不混淆（顶层优先且跳过纯空白原因）
+    independent_b = build_execution_summary(
+        {
+            "status": "partial",
+            "has_incomplete_data": True,
+            "incomplete_reason": "   ",
+            "review_artifact": {
+                "has_failed_required": False,
+                "has_incomplete_data": False,
+                "incomplete_reason": "要求前10只，实际仅返回8只",
+            },
+        }
+    )
+    assert independent_b["has_failed_required"] is False
+    assert independent_b["has_incomplete_data"] is True
+    assert independent_b["incomplete_reason"] == "要求前10只，实际仅返回8只"
+
+    # 4) review_artifact.hard_gate.has_incomplete_data 与 incomplete_items 回退 + 去重拼接
+    hg_flag = build_execution_summary(
+        {
+            "status": "partial",
+            "review_artifact": {
+                "hard_gate": {
+                    "has_failed_required": True,
+                    "has_incomplete_data": True,
+                    "incomplete_reason": "部分标的缺失",
+                }
+            },
+        }
+    )
+    assert hg_flag["has_incomplete_data"] is True
+    assert hg_flag["incomplete_reason"] == "部分标的缺失"
+    assert hg_flag["has_failed_required"] is True
+
+    hg_items = build_execution_summary(
+        {
+            "status": "partial",
+            "review_artifact": {
+                "hard_gate": {
+                    "incomplete_items": [
+                        {"reason": "缺收盘价"},
+                        {"reason": "缺收盘价"},
+                        {"reason": "缺成交额"},
+                    ]
+                }
+            },
+        }
+    )
+    assert hg_items["has_incomplete_data"] is True
+    assert hg_items["incomplete_reason"] == "缺收盘价；缺成交额"
+
+    # 5) 正常分支、非 bool 脏值与空 incomplete_items 不臆造
+    normal = build_execution_summary(
+        {
+            "status": "completed",
+            "has_incomplete_data": False,
+            "review_artifact": {"has_failed_required": False, "has_incomplete_data": False},
+        }
+    )
+    assert normal["has_incomplete_data"] is False
+    assert normal["has_failed_required"] is False
+    assert "incomplete_reason" not in normal
+
+    dirty = build_execution_summary(
+        {
+            "status": "completed",
+            "has_incomplete_data": "true",
+            "review_artifact": {"has_failed_required": 1, "hard_gate": {"incomplete_items": []}},
+        }
+    )
+    assert "has_incomplete_data" not in dirty
+    assert "has_failed_required" not in dirty
+    assert "incomplete_reason" not in dirty
 
 
 @pytest.mark.asyncio
@@ -3019,3 +3121,119 @@ async def test_update_check_ttl_fallback_disable_errors_and_dedup(
         update_check.reset_notified_state()
     assert "_update_notice" in first and "v0.2.9" in first["_update_notice"]
     assert "_update_notice" not in second
+
+
+@pytest.mark.asyncio
+async def test_summarize_report_clarify_and_missing_report_id(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """澄清追问或无 report_id 时，绝不误报『AI 投研分析报告已生成』；合法旧版 report_id 仍兼容。"""
+    from zhiqiao_open_mcp import server
+
+    cases = [
+        (
+            "planner_clarify",
+            {
+                "task_id": "t_c1",
+                "status": "completed",
+                "planner_output": {"clarify": {"question": "请问您想查询哪只股票？"}},
+            },
+            "需补充信息：需要进一步澄清，尚未生成完整报告",
+            True,
+        ),
+        (
+            "top_level_clarify",
+            {"task_id": "t_c2", "status": "completed", "clarify": {"question": "请明确时间范围"}},
+            "需补充信息：需要进一步澄清，尚未生成完整报告",
+            True,
+        ),
+        (
+            "context_history_clarify",
+            {
+                "task_id": "t_c3",
+                "status": "completed",
+                "context_history": [{"role": "planner", "type": "clarify", "message": "请选择标的"}],
+            },
+            "需补充信息：需要进一步澄清，尚未生成完整报告",
+            True,
+        ),
+        (
+            "status_clarify",
+            {"task_id": "t_c4", "status": "clarify", "report_id": "stale_r"},
+            "需补充信息：需要进一步澄清，尚未生成完整报告",
+            True,
+        ),
+        (
+            "none_without_report_id",
+            {"task_id": "t_n1", "status": "completed", "saved_to_report": None},
+            "任务已返回答复，未保存报告文件",
+            True,
+        ),
+        (
+            "blank_clarify_no_report_id",
+            {"task_id": "t_n2", "status": "completed", "planner_output": {"clarify": {"question": "   "}}},
+            "任务已返回答复，未保存报告文件",
+            True,
+        ),
+        (
+            "bubble_false",
+            {"task_id": "t_b1", "status": "completed", "saved_to_report": False},
+            "仅气泡答复，无报告文件",
+            True,
+        ),
+        (
+            "saved_true",
+            {"task_id": "t_s1", "status": "completed", "report_id": "r1", "saved_to_report": True},
+            "AI 投研分析报告已保存",
+            False,
+        ),
+        (
+            "legacy_with_report_id",
+            {"task_id": "t_l1", "status": "completed", "report_id": "r_legacy", "saved_to_report": None},
+            "AI 投研分析报告已生成",
+            False,
+        ),
+    ]
+    for label, payload, expected, forbid_generated in cases:
+        summary = server._summarize_report(payload, {})
+        assert expected in summary, f"{label}: {summary}"
+        if forbid_generated:
+            assert "AI 投研分析报告已生成" not in summary, f"{label}: {summary}"
+        if label == "status_clarify":
+            assert "report_id=" not in summary
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/zhiqiaoAgent/api/task/create":
+            return httpx.Response(200, json={"task_id": "tsk_clarify_1", "status": "queued"})
+        if path == "/zhiqiaoAgent/api/task/tsk_clarify_1/status":
+            return httpx.Response(
+                200,
+                json={
+                    "task_id": "tsk_clarify_1",
+                    "status": "completed",
+                    "final_result": "请问您想查询哪只股票？",
+                    "planner_output": {"clarify": {"question": "请问您想查询哪只股票？"}},
+                },
+            )
+        if path == "/zhiqiaoAgent/api/reports":
+            return httpx.Response(200, json={"data": []})
+        raise AssertionError(path)
+
+    mock_client = ZhiqiaoOpenClient(
+        api_key=API_KEY,
+        transport=httpx.MockTransport(handler),
+        poll=PollConfig(interval_seconds=0, timeout_seconds=2),
+    )
+    monkeypatch.setattr(server, "_client", mock_client)
+    try:
+        res = await server.ask_zhiqiao_agent(query="看看它的估值")
+        assert "需要进一步澄清，尚未生成完整报告" in res["status_summary"]
+        assert "AI 投研分析报告已生成" not in res["status_summary"]
+        with pytest.raises(GatewayError, match="需进一步澄清"):
+            await server.ask_zhiqiao_agent(
+                query="看看它的估值",
+                export_format="markdown",
+                output_path=str(tmp_path / "clarify.md"),
+            )
+    finally:
+        await mock_client.aclose()
+        monkeypatch.setattr(server, "_client", None)

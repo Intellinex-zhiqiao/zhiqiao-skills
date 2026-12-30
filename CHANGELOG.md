@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **智能体澄清追问与无报告文件摘要口径修正（MCP & CLI 1:1 对齐）**：当任务返回体包含澄清追问信号（`status` 为 `clarify` / `needs_clarification` / `awaiting_clarification`、顶层 `clarify`、`planner_output.clarify` 或 `context_history` 中的 `clarify` 事件）时，`status_summary` 改为如实提示「需补充信息：需要进一步澄清，尚未生成完整报告」，并在自动导出前精准拦截报错；当 `saved_to_report` 为空且无 `report_id` 时改为提示「任务已返回答复，未保存报告文件」，不再误报「AI 投研分析报告已生成」（含真实 `report_id` 的旧版返回体保持兼容）。
+
 ## [0.2.0] - 2026-12-17
 
 ### Added & Changed

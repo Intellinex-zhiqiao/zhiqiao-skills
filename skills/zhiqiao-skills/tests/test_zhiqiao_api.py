@@ -1437,7 +1437,12 @@ def test_cli_ask_agent_status_list_reports_and_execution_summary(
                 "report_id": "rpt_ask_1",
                 "final_result": "# 快查结论",
                 "planner_output": {"intent": "stock_check", "intent_chinese_name": "个股财务体检"},
-                "review_artifact": {"limitations": ["部分季报未披露"], "has_failed_required": False},
+                "has_incomplete_data": False,
+                "review_artifact": {
+                    "limitations": ["部分季报未披露"],
+                    "has_failed_required": False,
+                    "has_incomplete_data": False,
+                },
                 "quota_consumed": {"amount": 0, "skipped": True},
             })
         if "/zhiqiaoAgent/api/reports/rpt_ask_1" in url:
@@ -1474,7 +1479,48 @@ def test_cli_ask_agent_status_list_reports_and_execution_summary(
     assert es["exportable_report_id"] == "rpt_ask_1"
     assert es["limitations"] == ["部分季报未披露"]
     assert es["has_incomplete_data"] is False
+    assert es["has_failed_required"] is False
+    assert "incomplete_reason" not in es
     assert es["zero_quota_early_exit"] is True
+
+    # has_incomplete_data 与 has_failed_required 独立不混淆（CLI 镜像与 MCP 对齐）
+    s_failed_only = cli.build_execution_summary(
+        {"status": "partial", "review_artifact": {"has_failed_required": True}}
+    )
+    assert s_failed_only["has_failed_required"] is True
+    assert "has_incomplete_data" not in s_failed_only
+    s_indep_false = cli.build_execution_summary(
+        {
+            "status": "partial",
+            "has_incomplete_data": False,
+            "incomplete_reason": "不应输出",
+            "review_artifact": {"has_failed_required": True, "has_incomplete_data": False},
+        }
+    )
+    assert s_indep_false["has_failed_required"] is True
+    assert s_indep_false["has_incomplete_data"] is False
+    assert "incomplete_reason" not in s_indep_false
+    s_indep_true = cli.build_execution_summary(
+        {
+            "status": "partial",
+            "has_incomplete_data": True,
+            "incomplete_reason": "要求前10只，实际仅返回8只",
+            "review_artifact": {"has_failed_required": False, "has_incomplete_data": False},
+        }
+    )
+    assert s_indep_true["has_failed_required"] is False
+    assert s_indep_true["has_incomplete_data"] is True
+    assert s_indep_true["incomplete_reason"] == "要求前10只，实际仅返回8只"
+    s_hg_items = cli.build_execution_summary(
+        {
+            "status": "partial",
+            "review_artifact": {
+                "hard_gate": {"incomplete_items": [{"reason": "缺收盘价"}, {"reason": "缺收盘价"}, {"reason": "缺成交额"}]}
+            },
+        }
+    )
+    assert s_hg_items["has_incomplete_data"] is True
+    assert s_hg_items["incomplete_reason"] == "缺收盘价；缺成交额"
 
     # 2. agent-status 返回 execution_summary
     c_st, o_st = cli.run_cli(["agent-status", "--task-id", "tsk_ask_1"], opener=fake_opener)
@@ -2580,3 +2626,101 @@ def test_cli_agent_picks_projection_nested_fallback_and_non_terminal_quota_note(
     assert o_done["data"]["picks"] == [{"code": "600519.SH", "name": "贵州茅台", "change_pct": 2.34, "rank": 1}]
     assert "execution_results" not in o_done["data"]
     assert o_done["execution_summary"]["id701"] == "701_cli_nested" and o_done["execution_summary"]["pick_count"] == 1
+
+
+def test_cli_summarize_report_clarify_and_missing_report_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """CLI 端与 MCP 1:1 对齐：澄清追问或无 report_id 时绝不误报『AI 投研分析报告已生成』。"""
+    monkeypatch.setenv("ZHIQIAO_API_KEY", TEST_KEY)
+    monkeypatch.setenv("ZHIQIAO_DISABLE_UPDATE_CHECK", "1")
+    monkeypatch.setattr(cli, "_read_env_float", lambda *_a, **_kw: 0.0 if "INTERVAL" in _a[0] else 2.0)
+
+    cases = [
+        (
+            {"task_id": "t_c1", "status": "completed", "planner_output": {"clarify": {"question": "请问查哪只股票？"}}},
+            "需补充信息：需要进一步澄清，尚未生成完整报告",
+            True,
+        ),
+        (
+            {"task_id": "t_c2", "status": "completed", "clarify": {"question": "请明确时间范围"}},
+            "需补充信息：需要进一步澄清，尚未生成完整报告",
+            True,
+        ),
+        (
+            {
+                "task_id": "t_c3",
+                "status": "completed",
+                "context_history": [{"role": "planner", "type": "clarify", "message": "请选择标的"}],
+            },
+            "需补充信息：需要进一步澄清，尚未生成完整报告",
+            True,
+        ),
+        (
+            {"task_id": "t_c4", "status": "clarify", "report_id": "stale_r"},
+            "需补充信息：需要进一步澄清，尚未生成完整报告",
+            True,
+        ),
+        (
+            {"task_id": "t_n1", "status": "completed", "saved_to_report": None},
+            "任务已返回答复，未保存报告文件",
+            True,
+        ),
+        (
+            {"task_id": "t_b1", "status": "completed", "saved_to_report": False},
+            "仅气泡答复，无报告文件",
+            True,
+        ),
+        (
+            {"task_id": "t_s1", "status": "completed", "report_id": "r1", "saved_to_report": True},
+            "AI 投研分析报告已保存",
+            False,
+        ),
+        (
+            {"task_id": "t_l1", "status": "completed", "report_id": "r_legacy", "saved_to_report": None},
+            "AI 投研分析报告已生成",
+            False,
+        ),
+    ]
+    for payload, expected, forbid_generated in cases:
+        summary = cli._summarize_report(payload, {})
+        assert expected in summary, summary
+        if forbid_generated:
+            assert "AI 投研分析报告已生成" not in summary, summary
+
+    def opener(req, timeout=None):
+        url = req.full_url
+        if "/zhiqiaoAgent/api/task/create" in url:
+            return FakeResponse({"task_id": "tsk_cli_clarify", "status": "queued"})
+        if "/zhiqiaoAgent/api/task/tsk_cli_clarify/status" in url:
+            return FakeResponse(
+                {
+                    "task_id": "tsk_cli_clarify",
+                    "status": "completed",
+                    "final_result": "请问您想查询哪只股票？",
+                    "planner_output": {"clarify": {"question": "请问您想查询哪只股票？"}},
+                }
+            )
+        if "/zhiqiaoAgent/api/reports" in url:
+            return FakeResponse({"data": []})
+        raise AssertionError(url)
+
+    code, out = cli.run_cli(["ask", "--query", "看看它的估值", "--confirm"], opener=opener)
+    assert code == 0
+    assert "需要进一步澄清，尚未生成完整报告" in out["status_summary"]
+    assert "AI 投研分析报告已生成" not in out["status_summary"]
+
+    exp_code, exp_out = cli.run_cli(
+        [
+            "ask",
+            "--query",
+            "看看它的估值",
+            "--export-format",
+            "markdown",
+            "--output",
+            str(tmp_path / "clarify.md"),
+            "--confirm",
+        ],
+        opener=opener,
+    )
+    assert exp_code != 0 and exp_out.get("code") == "NEEDS_CLARIFICATION"

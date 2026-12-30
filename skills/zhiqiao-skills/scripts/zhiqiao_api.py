@@ -3727,6 +3727,47 @@ def _format_extract_details_guidance(
     return f"{count_label}，{action_tail}"
 
 
+def _has_clarify_signal(raw: Any) -> bool:
+    """判定 clarify 字段是否包含有效追问内容。"""
+    if isinstance(raw, str):
+        return bool(raw.strip())
+    if isinstance(raw, Mapping):
+        if not raw:
+            return False
+        q = raw.get("question")
+        if isinstance(q, str) and q.strip():
+            return True
+        if isinstance(raw.get("card"), Mapping) and raw.get("card"):
+            return True
+        if isinstance(raw.get("options"), list) and raw.get("options"):
+            return True
+        return False
+    return False
+
+
+def _is_clarify_report_payload(data: Mapping[str, Any]) -> bool:
+    """判定智能体任务返回体是否为澄清追问（尚未生成完整报告）。"""
+    status = str(data.get("status") or "").strip().lower()
+    if status in {"clarify", "needs_clarification", "awaiting_clarification"}:
+        return True
+    if _has_clarify_signal(data.get("clarify")):
+        return True
+    raw_saved = data.get("saved_to_report")
+    saved_to_report = raw_saved if isinstance(raw_saved, bool) else None
+    report_id = str(data.get("report_id") or "").strip()
+    if saved_to_report is True or report_id:
+        return False
+    planner_output = data.get("planner_output")
+    if isinstance(planner_output, Mapping) and _has_clarify_signal(planner_output.get("clarify")):
+        return True
+    ctx_hist = data.get("context_history")
+    if isinstance(ctx_hist, list):
+        for ev in ctx_hist:
+            if isinstance(ev, Mapping) and str(ev.get("type") or "").strip().lower() == "clarify":
+                return True
+    return False
+
+
 def _summarize_report(
     data: Mapping[str, Any],
     billing: Mapping[str, Any],
@@ -3740,12 +3781,13 @@ def _summarize_report(
     report_id = str(data.get("report_id") or "").strip()
     raw_saved = data.get("saved_to_report")
     saved_to_report = raw_saved if isinstance(raw_saved, bool) else None
-    prefix = "部分完成" if status == "partial" else "完整完成"
+    is_clarify = _is_clarify_report_payload(data)
+    prefix = "需补充信息" if is_clarify else ("部分完成" if status == "partial" else "完整完成")
     refs = [
         p
         for p in (
             f"task_id={task_id}" if task_id else "",
-            f"report_id={report_id}" if (report_id and saved_to_report is not False) else "",
+            f"report_id={report_id}" if (report_id and saved_to_report is not False and not is_clarify) else "",
         )
         if p
     ]
@@ -3776,12 +3818,16 @@ def _summarize_report(
     export_str = ""
     if export_info and export_info.get("output_path"):
         export_str = f"，已导出 {str(export_info.get('format') or '').upper()} 至 {export_info['output_path']}"
-    if saved_to_report is False:
+    if is_clarify:
+        outcome = "需要进一步澄清，尚未生成完整报告"
+    elif saved_to_report is False:
         outcome = "仅气泡答复，无报告文件"
     elif saved_to_report is True:
         outcome = "AI 投研分析报告已保存"
-    else:
+    elif report_id:
         outcome = "AI 投研分析报告已生成"
+    else:
+        outcome = "任务已返回答复，未保存报告文件"
     detail_suffix = _format_extract_details_guidance(extract_details, default_task_id=task_id)
     return f"{prefix}：{outcome}{ref_str}{cost_str}{replay_part}{export_str}。{detail_suffix}"
 
@@ -5483,10 +5529,12 @@ def run_cli(
                         execution_summary = build_execution_summary(job)
                         export_info: dict[str, Any] | None = None
                         if args.export_format and args.output_path:
+                            if _is_clarify_report_payload(job):
+                                raise CliError("http_error", "NEEDS_CLARIFICATION", "本轮需进一步澄清，尚未生成报告文件，无法自动导出文件。")
                             if job.get("saved_to_report") is False:
                                 raise CliError("http_error", "NO_REPORT_FILE", "本轮仅气泡答复，无报告文件，无法自动导出文件。")
                             if not report_id:
-                                raise CliError("http_error", "MISSING_REPORT_ID", "报告已生成但未返回 report_id，无法自动导出文件。")
+                                raise CliError("http_error", "MISSING_REPORT_ID", "本轮未返回 report_id，无可用报告文件，无法自动导出文件。")
                             cand_md = job.get("final_result") or job.get("markdown") or job.get("content") or ""
                             prefetched_md = str(cand_md) if (args.export_format == "markdown" and str(cand_md).strip()) else None
                             export_info = do_export(report_id, args.export_format, args.output_path, prefetched_markdown=prefetched_md)
